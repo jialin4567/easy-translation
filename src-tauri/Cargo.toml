@@ -1,0 +1,45 @@
+[workspace]
+members = ["crates/subtitle-core"]
+resolver = "2"
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+rust-version = "1.77.2"
+license = "MIT"
+authors = ["Subtitle Master"]
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "fs", "macros", "process"] }
+
+[package]
+name = "subtitle-master"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+description = "字幕大师：本地四步字幕工作台（Tauri v2 桌面版）"
+default-run = "subtitle-master"
+build = "build.rs"
+
+[lib]
+name = "subtitle_master_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+subtitle-core = { path = "crates/subtitle-core" }
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"
+tauri-plugin-opener = "2"
+serde.workspace = true
+serde_json.workspace = true
+
+[features]
+# Tauri 默认以 custom-protocol 打包前端静态资源；`tauri dev` 走 devUrl 不启用。
+custom-protocol = ["tauri/custom-protocol"]

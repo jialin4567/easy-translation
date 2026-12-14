@@ -1,7 +1,7 @@
 'use client';
 
 import JSZip from 'jszip';
-import { useRouter } from 'next/navigation';
+import { useNavigate } from 'react-router-dom';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
 import { ToastContainer, useToast } from '@/components/Toast';
@@ -205,7 +205,7 @@ function splitPartLetter(index: number): string {
 }
 
 export function CleanerWorkspace() {
-  const router = useRouter();
+  const navigate = useNavigate();
   const { toasts, pushToast, dismissToast } = useToast();
   const { markStepStatus, setHeaderActions, clearHeaderActions } = usePipelineUi();
 
@@ -1425,9 +1425,9 @@ export function CleanerWorkspace() {
         `已将 ${pipelineFiles.length} 个文件（1A 清理 + 1B 审阅 + 手动修改 + 字幕分离 + 1C 歌词后置）送入${targetName}`,
         'ok',
       );
-      router.push(slot === 'translate' ? '/translate' : '/srt-to-ass');
+      navigate(slot === 'translate' ? '/translate' : '/srt-to-ass');
     },
-    [files, currentFile, processedByFileId, pushToast, router],
+    [files, currentFile, processedByFileId, pushToast, navigate],
   );
 
   const openInterjectionsModal = () => {

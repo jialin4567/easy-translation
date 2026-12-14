@@ -1,11 +1,8 @@
 # Dependencies
 node_modules/
 
-# Next.js build output
-.next/
-out/
+# Build output
 dist/
-next-env.d.ts
 *.tsbuildinfo
 
 # Tauri / Rust build output

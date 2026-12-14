@@ -1,5 +1,18 @@
 @import "tailwindcss";
 
+/* 与 Next.js localFont 等价的衬线字体：Noto Serif SC 700（子集） */
+@font-face {
+  font-family: "Noto Serif SC";
+  src: url("./assets/fonts/NotoSerifSC-700-subset.woff2") format("woff2");
+  font-weight: 700;
+  font-style: normal;
+  font-display: swap;
+}
+
+:root {
+  --font-noto-serif-sc: "Noto Serif SC", serif;
+}
+
 :root {
   --ui-scale: 1;
 

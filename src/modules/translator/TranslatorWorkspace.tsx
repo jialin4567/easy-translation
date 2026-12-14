@@ -1,7 +1,7 @@
 'use client';
 
 import JSZip from 'jszip';
-import { useRouter } from 'next/navigation';
+import { useNavigate } from 'react-router-dom';
 import { DragEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
 import { ToastContainer, useToast } from '@/components/Toast';
@@ -263,7 +263,7 @@ export function TranslatorWorkspace() {
   const logSeqRef = useRef(1);
   const incomingConsumedRef = useRef(false);
   const dragDepthRef = useRef(0);
-  const router = useRouter();
+  const navigate = useNavigate();
   const pipelineHydrated = usePipelineStore((state) => state.hydrated);
 
   // 任意模态弹窗打开时，工作区不接管文件拖拽，避免遮罩与画布高亮叠加。
@@ -1190,8 +1190,8 @@ export function TranslatorWorkspace() {
       }`,
       'ok',
     );
-    router.push('/srt-to-ass');
-  }, [jobs, currentJob, showToast, router, prefs.exportMode, formatOptions]);
+    navigate('/srt-to-ass');
+  }, [jobs, currentJob, showToast, navigate, prefs.exportMode, formatOptions]);
 
   const startInlineEdit = (cue: TranslateCue) => {
     if (isRunning) return;

@@ -498,7 +498,7 @@ export function cleanSubtitleBlocks(
       if (options.removeMusicNotesLine) {
         const stripped = trimmedLine
           .replace(/<[^>]*>/g, '')
-          .replace(/\{[^\}]*?\}/g, '')
+          .replace(/\{[^}]*?\}/g, '')
           .trim();
         if (/^[♪♫♬♩♭♮♯\s\u00A0\u3000]+$/.test(stripped)) {
           shouldDeleteLine = true;

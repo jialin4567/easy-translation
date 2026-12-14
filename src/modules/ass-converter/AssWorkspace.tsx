@@ -1,7 +1,7 @@
 'use client';
 
 import JSZip from 'jszip';
-import { useRouter } from 'next/navigation';
+import { useNavigate } from 'react-router-dom';
 import { CSSProperties, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
 import { ToastContainer, useToast } from '@/components/Toast';
@@ -572,7 +572,7 @@ function AccordionSection({
 export function AssWorkspace() {
   const { toasts, pushToast, dismissToast } = useToast();
   const { markStepStatus, setHeaderActions, clearHeaderActions } = usePipelineUi();
-  const router = useRouter();
+  const navigate = useNavigate();
 
   const [files, setFiles] = useState<ImportedAssFile[]>([]);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
@@ -1346,8 +1346,8 @@ export function AssWorkspace() {
       );
     }
     pushToast(`已将 ${pipelineFiles.length} 个 ASS 文件送入第 4 步 ASS 转 PGS`, 'ok');
-    router.push('/ass-to-pgs');
-  }, [config, currentFile, files, pushToast, router, sortByStartTime]);
+    navigate('/ass-to-pgs');
+  }, [config, currentFile, files, pushToast, navigate, sortByStartTime]);
 
   const resetDefaultStyles = useCallback(() => {
     const next = createDefaultAssConfig('default');

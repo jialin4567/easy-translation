@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import { Link } from 'react-router-dom';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
 import { ToastContainer, useToast } from '@/components/Toast';
@@ -270,7 +270,7 @@ export function AssToPgsWorkspace() {
       ownerPath: '/ass-to-pgs',
       primary: (
         <Link
-          href="/srt-to-ass"
+          to="/srt-to-ass"
           className="rounded-md border border-line bg-transparent px-3 py-1.5 text-[0.8125rem] font-semibold text-fg-dim transition-colors hover:border-accent/60 hover:text-accent"
         >
           ← 回到第 3 步

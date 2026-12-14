@@ -86,7 +86,7 @@ const DOTTED_ABBREVIATIONS = new Set(['a.m', 'p.m']);
 
 const TERMINAL_PUNCTUATION = /[.!?]/;
 // 仅保留左引号 / 左括号；右引号与重复项不再触发句首大写。
-const OPENING_MARKS = /["“„「『（(\[]/;
+const OPENING_MARKS = /["“„「『（([]/;
 // 只保护真正的 HTML / ASS 标签，避免把 `5 < 10 > 5` 之类比较符吞掉。
 const PROTECTED_TOKEN_PATTERN = /<\/?[A-Za-z][^>]*>|\{[^}]*\}|♪+/g;
 // 带点首字母缩写（U.S.A. / U.K. / D.C. / L.A. ...），a.m. / p.m. 等保持小写。

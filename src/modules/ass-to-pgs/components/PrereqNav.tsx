@@ -1,6 +1,6 @@
 'use client';
 
-import Link from 'next/link';
+import { Link } from 'react-router-dom';
 
 const PREREQUISITE_STEPS = [
   { num: '①', title: '清理与审阅', desc: '听障标记清理 · 歌词后置', href: '/clean' },
@@ -18,7 +18,7 @@ export function PrereqNav() {
         {PREREQUISITE_STEPS.map((step) => (
           <Link
             key={step.href}
-            href={step.href}
+            to={step.href}
             className="group flex items-start gap-2.5 rounded-lg border border-line-soft bg-elevated/40 px-2.5 py-2 transition-colors hover:border-line hover:bg-elevated"
           >
             <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-full border border-line bg-panel font-mono text-[0.75rem] text-fg-dim group-hover:text-accent">

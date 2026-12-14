@@ -1,7 +1,6 @@
 'use client';
 
-import Link from 'next/link';
-import { usePathname } from 'next/navigation';
+import { Link, useLocation } from 'react-router-dom';
 import { useEffect, useRef, useState } from 'react';
 import { ConfigBackupModal } from './ConfigBackupModal';
 import { StepKey, UiScale, usePipelineUi } from './PipelineUiContext';
@@ -56,7 +55,7 @@ const SCALE_OPTIONS: Array<{ value: UiScale; label: string }> = [
 ];
 
 export function PipelineHeader() {
-  const pathname = usePathname();
+  const pathname = useLocation().pathname;
   const { steps, uiScale, setUiScale, headerActions, clearHeaderActions } = usePipelineUi();
   const [configBackupOpen, setConfigBackupOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
@@ -118,7 +117,7 @@ export function PipelineHeader() {
         <div className="grid grid-cols-[auto_1fr_auto] items-center gap-6 px-6 py-3 compact:grid-cols-[1fr_auto] compact:gap-x-3 compact:gap-y-2.5 compact:px-4 compact:py-3">
           {/* 品牌：非 heading，保证每页只有一个 h1 */}
           <Link
-            href="/clean"
+            to="/clean"
             aria-label="字幕工坊 首页"
             onClick={() => setMenuOpen(false)}
             className="flex shrink-0 flex-col leading-tight"
@@ -172,7 +171,7 @@ export function PipelineHeader() {
                 return (
                   <li key={step.href} className="shrink-0 compact:snap-start">
                     <Link
-                      href={step.href}
+                      to={step.href}
                       aria-current={isCurrent ? 'step' : undefined}
                       title={`${step.title} · ${step.subtitle}（${stateLabel}）`}
                       onClick={() => setMenuOpen(false)}

@@ -1,0 +1,174 @@
+@import "tailwindcss";
+
+:root {
+  --ui-scale: 1;
+
+  /* 暖褐纸张暗色工作台（对比度：text 14:1，dim 7.6:1，faint ≥6:1） */
+  /* 面板层级 */
+  --bg: #15130f;
+  --panel: #1d1a14;
+  --elevated: #26221a;
+  --elevated-2: #2f2a20;
+  --border: #342e23;
+  --border-soft: #2a251b;
+  --border-strong: #4d4536;
+  /* 文字 */
+  --text: #ece5d5;
+  --text-dim: #b5ab96;
+  --text-faint: #a89e8a;
+  /* 哑金主色 */
+  --accent: #e3ad4f;
+  --accent-hover: #edbb62;
+  --accent-soft: #f0cb8a;
+  --accent-dim: #3a3020;
+  --accent-ink: #1a1408;
+  /* 语义色（暖色系） */
+  --ok: #8cb88f;
+  --ok-soft: #a9d0ac;
+  --ok-dim: #232c21;
+  --danger: #e08a6d;
+  --danger-soft: #eba78e;
+  --danger-strong: #f2c2b0;
+  --danger-dim: #3a2118;
+  --danger-solid: #b5502f;
+  --danger-solid-hover: #c65e3b;
+  --info: #bfb293;
+  --info-soft: #d6cbb0;
+  --info-dim: #2c2820;
+  --zh-tag: var(--accent);
+  --other-tag: var(--info);
+  --lyric: var(--ok-soft);
+  /* 过渡别名，codemod 完成后可删除 */
+  --teal: var(--ok);
+  --teal-dim: var(--ok-dim);
+  /* 舞台 / 遮罩 / 阴影 */
+  --scrim: rgb(10 8 5 / 0.74);
+  --stage: #0f0d0a;
+  --video-a: #1f1b15;
+  --video-b: #100e0a;
+  --video-c: #0a0907;
+  --grid-line: rgb(236 229 213 / 0.035);
+  --shadow-modal: 0 24px 64px -28px rgb(0 0 0 / 0.65);
+  --scroll-thumb: #3a3326;
+  --scroll-thumb-hover: #554a3a;
+  /* 形态与布局 */
+  --radius-ctl: 0.5rem;
+  --radius-card: 0.75rem;
+  --aside-w: 21.5rem;
+  --aside-w-wide: 22rem;
+  /* 衬线字体栈 */
+  --font-serif: var(--font-noto-serif-sc), "Songti SC", "STSong", "Source Han Serif SC",
+    "Noto Serif CJK SC", "SimSun", Georgia, serif;
+}
+
+html {
+  height: 100%;
+  color-scheme: dark;
+  font-synthesis: none;
+  /* 随窗口宽度平滑响应（1280px ≈ 14.5px，1920px ≈ 15.6px，2560px ≈ 16.6px），并叠加用户缩放倍率 */
+  font-size: calc(clamp(14px, 12.5px + 0.16vw, 17.5px) * var(--ui-scale, 1));
+}
+
+body {
+  height: 100%;
+  background-color: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei",
+    Helvetica, Arial, sans-serif;
+  font-size: 0.9375rem;
+  line-height: 1.6;
+}
+
+* {
+  box-sizing: border-box;
+}
+
+:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  * {
+    transition: none !important;
+    animation: none !important;
+  }
+}
+
+/* 暖色滚动条 */
+::-webkit-scrollbar {
+  width: 9px;
+  height: 9px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border-radius: 5px;
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+  border: 2px solid transparent;
+  background-clip: content-box;
+}
+
+/* 表单控件 */
+input[type="range"] {
+  accent-color: var(--accent);
+}
+input[type="checkbox"] {
+  accent-color: var(--accent);
+  width: 1rem;
+  height: 1rem;
+}
+input[type="color"] {
+  -webkit-appearance: none;
+  appearance: none;
+  padding: 0;
+  background: none;
+}
+input[type="color"]::-webkit-color-swatch-wrapper {
+  padding: 2px;
+}
+input[type="color"]::-webkit-color-swatch {
+  border-radius: 4px;
+  border: none;
+}
+
+/* 让 Tailwind v4 工具类直接使用 token：bg-accent/60、text-ok-soft 等 */
+@theme inline {
+  --color-bg: var(--bg);
+  --color-panel: var(--panel);
+  --color-elevated: var(--elevated);
+  --color-elevated-2: var(--elevated-2);
+  --color-line: var(--border);
+  --color-line-soft: var(--border-soft);
+  --color-line-strong: var(--border-strong);
+  --color-fg: var(--text);
+  --color-fg-dim: var(--text-dim);
+  --color-fg-faint: var(--text-faint);
+  --color-accent: var(--accent);
+  --color-accent-hover: var(--accent-hover);
+  --color-accent-soft: var(--accent-soft);
+  --color-accent-dim: var(--accent-dim);
+  --color-accent-ink: var(--accent-ink);
+  --color-ok: var(--ok);
+  --color-ok-soft: var(--ok-soft);
+  --color-ok-dim: var(--ok-dim);
+  --color-danger: var(--danger);
+  --color-danger-soft: var(--danger-soft);
+  --color-danger-strong: var(--danger-strong);
+  --color-danger-dim: var(--danger-dim);
+  --color-danger-solid: var(--danger-solid);
+  --color-danger-solid-hover: var(--danger-solid-hover);
+  --color-info: var(--info);
+  --color-info-soft: var(--info-soft);
+  --color-info-dim: var(--info-dim);
+  --font-serif: var(--font-serif);
+}
+
+/* ≤900px 响应式变体：compact:flex-col */
+@custom-variant compact (@media (max-width: 900px));

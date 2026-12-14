@@ -1,0 +1,49 @@
+# Dependencies
+node_modules/
+
+# Next.js build output
+.next/
+out/
+dist/
+next-env.d.ts
+*.tsbuildinfo
+
+# Tauri / Rust build output
+src-tauri/target/
+
+# Local env files
+.env
+.env.*
+!.env.example
+
+# Local real episode samples (must never be committed)
+tests/fixtures-local/
+
+# Pre-publish cleanup bucket (must never be committed)
+_to_delete_before_publish/
+
+# Local-only development notes and original assets (must never be committed)
+legacy/
+.ai/
+WORKLOG.md
+
+# User-provided custom fonts (keep the directory instructions only)
+fonts/*
+!fonts/README.md
+
+# Local third-party engine binaries (never commit downloaded executables)
+bin/mkvtool*
+bin/*.exe
+/mkvtool.exe
+/mkvtool
+/mkvtool-windows-*.exe
+/mkvtool-linux-*
+
+# Test coverage and logs
+coverage/
+*.log
+npm-debug.log*
+
+# OS files
+.DS_Store
+Thumbs.db

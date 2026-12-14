@@ -1,0 +1,24 @@
+node_modules
+.next
+.git
+.gitignore
+.env
+.env.*
+tests/
+tests/fixtures-local/
+# 宿主机自定义字幕字体只通过 compose 只读挂载，不应打进镜像
+fonts/
+# 注意：fonts-builtin/ 是镜像内置字体来源，必须保留在构建上下文中（勿加入本文件）
+legacy/
+.ai/
+_to_delete_before_publish/
+coverage/
+*.log
+tsconfig.tsbuildinfo
+Dockerfile
+docker-compose.yml
+WORKLOG.md
+AGENTS.md
+# LICENSE / THIRD_PARTY_NOTICES.md / licenses/ 为镜像合规声明，必须保留在构建上下文中
+# 当前构建不读取 README.md 故排除；若后续构建脚本需读取 README，请移除此行
+README.md

@@ -1,0 +1,57 @@
+services:
+  subtitle-pipeline:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    # 发布前请替换为你的 GitHub 用户名 / 仓库名（镜像名必须全小写）。
+    # 推送 v* tag 后由 .github/workflows/docker-publish.yml 自动构建并推送到 GHCR。
+    image: ghcr.io/your-username/subtitle-pipeline:latest
+    container_name: subtitle-pipeline
+    restart: unless-stopped
+    ports:
+      # BIND_HOST=127.0.0.1（默认）仅监听本机回环，适合 VPS + 反向代理；
+      # NAS / 局域网直连可设为 0.0.0.0（请确认网络环境可控）。
+      # PORT 是宿主机映射端口，容器内仍固定监听 3000。
+      - "${BIND_HOST:-127.0.0.1}:${PORT:-3080}:3000"
+    # Linux 下访问宿主机本地模型（Ollama / LM Studio）时，使用 host.docker.internal
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      - TZ=Asia/Shanghai
+      - NODE_ENV=production
+      # ── ASS → PGS 渲染（全部可选，均有默认值）────────────────────────────
+      # 镜像已内置静态 mkvtool；以下变量只在需要调优/切备引擎时使用：
+      # - PGS_ENABLED_ENGINES=mkvtool,ass2bdnxml   # 逗号分隔，默认探测全部
+      # - PGS_DEFAULT_ENGINE=mkvtool               # 请求未指定引擎时使用
+      # - PGS_MKVTOOL_BIN=/usr/local/bin/mkvtool   # 默认已指向镜像内二进制
+      # - PGS_ASS2BDNXML_BIN=/usr/local/bin/ass2bdnxml  # 备引擎需自行编译进镜像
+      # - PGS_FONT_DIR=/data/extra-fonts           # 额外字体目录，与内置/自定义合并
+      # - PGS_MAX_ASS_BYTES=10485760               # 单份 ASS 上限，默认 10 MB
+      # - PGS_MAX_QUEUE=5                          # 排队上限，默认 5
+      # - PGS_MAX_CONCURRENCY=1                    # 并发渲染数，默认 1
+      # - PGS_JOB_TIMEOUT_MS=600000                # 单任务超时，默认 10 分钟
+      # - PGS_JOB_TTL_MS=3600000                   # .sup 产物保留时长，默认 60 分钟
+      # - PGS_JOB_METADATA_TTL_MS=86400000         # 任务记录保留时长，默认 24 小时
+      # - PGS_MAX_TERMINAL_JOBS=50                 # 终态任务记录条数上限，默认 50
+      # 公网域名白名单（默认安全）：
+      # - 未设置：仅放行内置预设官方服务商域名
+      # - 逗号分隔域名：在内置预设基础上追加自定义中转站（如 relay.example.com）
+      # - 显式设为 "*"：放开所有通过 SSRF 校验的公网 HTTPS 域名（公网暴露时不推荐）
+      # - ALLOWED_PUBLIC_LLM_HOSTS=relay.example.com
+      # 局域网本地模型白名单（仅此处精确声明的 host:port 允许走 HTTP）：
+      # - ALLOWED_LOCAL_LLM_HOSTS=192.0.2.10:11434,host.docker.internal:1234  # 192.0.2.0/24 为 RFC 5737 文档示例地址
+      # 代理上限配置（均有默认值，可按需覆盖）：
+      # - LLM_PROXY_MAX_BODY_BYTES=2097152     # 单次请求体上限，默认 2MB
+      # - LLM_PROXY_TIMEOUT_MS=120000          # 上游非流式超时，默认 120 秒；
+      #                                        # 使用本地 Ollama/LM Studio 时建议调大至 300000（5 分钟）或在页面减小“每批条数”
+      # 代理说明：/api/llm-proxy 为防止 SSRF 采用固定 IP 直连目标，不读取 HTTP_PROXY / HTTPS_PROXY；
+      # 如需容器出网走代理，请自行在镜像内配置，或改用宿主机侧透明代理。
+    volumes:
+      # 宿主机 ./fonts 中的 .ttf/.otf/.woff2/.woff 会出现在“自定义字体”分组，
+      # 无需重打镜像；宿主机文件需对容器内 uid 1001 可读。
+      - ./fonts:/app/fonts/custom:ro
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

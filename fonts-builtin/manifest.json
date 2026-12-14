@@ -1,0 +1,27 @@
+{
+  "NotoSansSC-Medium.ttf": {
+    "family": "Noto Sans SC",
+    "label": "思源黑体 / Noto Sans SC (Medium)",
+    "langGroup": "zh"
+  },
+  "NotoSansJP-Medium.ttf": {
+    "family": "Noto Sans JP",
+    "label": "Noto Sans JP Medium（日文）",
+    "langGroup": "other"
+  },
+  "Pretendard-Medium.otf": {
+    "family": "Pretendard",
+    "label": "Pretendard Medium（韩文）",
+    "langGroup": "other"
+  },
+  "Roboto-Medium.ttf": {
+    "family": "Roboto",
+    "label": "Roboto Medium",
+    "langGroup": "other"
+  },
+  "RobotoCondensed-Regular.ttf": {
+    "family": "Roboto Condensed",
+    "label": "Roboto Condensed Regular（窄体）",
+    "langGroup": "other"
+  }
+}

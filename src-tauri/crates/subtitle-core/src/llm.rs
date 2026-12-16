@@ -45,6 +45,8 @@ pub struct LlmResponse {
     pub status: u16,
     pub content_type: String,
     pub body: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_after: Option<String>,
 }
 
 /// 代理错误。`status` / `code` 与 Node 版响应体 `{ error: { code, message } }` 对齐，
@@ -237,6 +239,14 @@ impl LlmClient {
             .map(str::to_string)
             .unwrap_or_else(|| "application/json; charset=utf-8".to_string());
 
+        let retry_after = response
+            .headers()
+            .get(reqwest::header::RETRY_AFTER)
+            .and_then(|value| value.to_str().ok())
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
         if let Some(length) = response.content_length() {
             if length > self.max_response_bytes as u64 {
                 return Err(LlmError::new(
@@ -264,6 +274,7 @@ impl LlmClient {
             status: status.as_u16(),
             content_type,
             body: String::from_utf8_lossy(&buffer).into_owned(),
+            retry_after,
         })
     }
 }
@@ -451,6 +462,7 @@ mod tests {
         assert_eq!(response.status, 200);
         assert_eq!(response.content_type, "application/json");
         assert_eq!(response.body, "{\"ok\":true}");
+        assert_eq!(response.retry_after, None);
 
         let captured = captured.lock().unwrap().clone().expect("captured request");
         assert!(captured
@@ -483,6 +495,30 @@ mod tests {
         assert_eq!(response.status, 429);
         assert_eq!(response.content_type, "application/json; charset=utf-8");
         assert_eq!(response.body, "{\"error\":\"rate limited\"}");
+        assert_eq!(response.retry_after.as_deref(), Some("1"));
+    }
+
+    #[tokio::test]
+    async fn extracts_retry_after_header_and_omits_when_absent() {
+        let (url, _) = spawn_mock(
+            "HTTP/1.1 429 Too Many Requests",
+            "Content-Type: application/json\r\nRetry-After:   7   \r\n",
+            "{}",
+            0,
+        )
+        .await;
+        let client = LlmClient::new(5_000, 1024).unwrap();
+        let response = client.request(sample_request(url)).await.unwrap();
+        assert_eq!(response.retry_after.as_deref(), Some("7"));
+
+        let serialized = serde_json::to_value(&LlmResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body: "{}".to_string(),
+            retry_after: None,
+        })
+        .unwrap();
+        assert!(serialized.get("retryAfter").is_none());
     }
 
     #[tokio::test]

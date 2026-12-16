@@ -38,9 +38,8 @@ import {
   loadAssSettingsSnapshot,
 } from './presets';
 import {
-  ensureServerFontLoaded,
+  ensureServerFontLoadedWithResult,
   fetchServerFonts,
-  isServerFontLoaded,
   refreshServerFonts,
   type ServerFontCatalogResponse,
 } from './fontLoader';
@@ -637,21 +636,30 @@ export function AssWorkspace() {
   });
   const [loadingServerFonts, setLoadingServerFonts] = useState(false);
   const [serverFontsError, setServerFontsError] = useState<string | null>(null);
+  const [fontLoadErrorState, setFontLoadErrorState] = useState<{
+    targetKey: string;
+    message: string;
+  } | null>(null);
   const [fontRenderVersion, setFontRenderVersion] = useState(0);
+  const fontCatalogRequestRef = useRef(0);
 
   const applyServerFontCatalog = useCallback((catalog: ServerFontCatalogResponse) => {
     setServerFonts(catalog.fonts);
     setServerFontCounts(catalog.dirs);
     setServerFontsError(null);
+    setFontLoadErrorState(null);
   }, []);
 
   const loadServerFonts = useCallback(
     async (options?: { force?: boolean; notify?: boolean }) => {
+      const requestId = ++fontCatalogRequestRef.current;
+      const isCurrent = () => requestId === fontCatalogRequestRef.current;
       setLoadingServerFonts(true);
       try {
         const catalog = options?.force
           ? await refreshServerFonts()
           : await fetchServerFonts();
+        if (!isCurrent()) return;
         applyServerFontCatalog(catalog);
         if (options?.notify) {
           pushToast(
@@ -660,11 +668,12 @@ export function AssWorkspace() {
           );
         }
       } catch (error) {
+        if (!isCurrent()) return;
         const message = error instanceof Error ? error.message : String(error);
         setServerFontsError(message);
         if (options?.notify) pushToast(`刷新字体失败：${message}`, 'err');
       } finally {
-        setLoadingServerFonts(false);
+        if (isCurrent()) setLoadingServerFonts(false);
       }
     },
     [applyServerFontCatalog, pushToast],
@@ -672,14 +681,16 @@ export function AssWorkspace() {
 
   useEffect(() => {
     let cancelled = false;
+    const requestId = ++fontCatalogRequestRef.current;
+    const isCurrent = () => !cancelled && requestId === fontCatalogRequestRef.current;
     void fetchServerFonts()
       .then((catalog) => {
-        if (!cancelled) applyServerFontCatalog(catalog);
+        if (!isCurrent()) return;
+        applyServerFontCatalog(catalog);
       })
       .catch((error: unknown) => {
-        if (!cancelled) {
-          setServerFontsError(error instanceof Error ? error.message : String(error));
-        }
+        if (!isCurrent()) return;
+        setServerFontsError(error instanceof Error ? error.message : String(error));
       });
     return () => {
       cancelled = true;
@@ -702,26 +713,61 @@ export function AssWorkspace() {
     ],
   );
 
-  useEffect(() => {
-    if (serverFonts.length === 0) return;
+  const serverFontTargets = useMemo(() => {
     const byFamily = new Map(serverFonts.map((font) => [font.family, font]));
-    const targets = [...new Set(requestedFontFamilies)]
+    return [...new Set(requestedFontFamilies)]
       .map((family) => byFamily.get(family))
       .filter((font): font is ServerFontItem => Boolean(font));
-    // 已加载的字体不再触发版本递增，避免拖动样式滑块时反复卸载重建字幕 DOM。
-    const pending = targets.filter((font) => !isServerFontLoaded(font));
-    if (pending.length === 0) return;
+  }, [requestedFontFamilies, serverFonts]);
+
+  const serverFontTargetKey = useMemo(
+    () => serverFontTargets.map((font) => `${font.family}\u0000${font.url}`).join('\u0001'),
+    [serverFontTargets],
+  );
+
+  // 仅展示属于当前目标字体的错误，目标切到已加载字体、系统字体或空目录后立即失效。
+  const fontLoadError =
+    fontLoadErrorState && fontLoadErrorState.targetKey === serverFontTargetKey
+      ? fontLoadErrorState.message
+      : null;
+
+  useEffect(() => {
+    if (serverFontTargets.length === 0) return;
 
     let cancelled = false;
-    void Promise.all(pending.map((font) => ensureServerFontLoaded(font))).then((results) => {
-      if (!cancelled && results.some(Boolean)) {
-        setFontRenderVersion((version) => version + 1);
-      }
-    });
+    // 必须对所有当前目标字体声明期望键（含已加载项），防止同族旧请求晚到覆盖当前选择。
+    void Promise.all(serverFontTargets.map((font) => ensureServerFontLoadedWithResult(font))).then(
+      (results) => {
+        if (cancelled) return;
+        // 仅实际注册/切换字体时才递增版本，避免拖动样式滑块时反复重建字幕 DOM。
+        if (results.some((result) => result.ok && result.changed)) {
+          setFontRenderVersion((version) => version + 1);
+        }
+        const failures = results.filter(
+          (result): result is { ok: false; stale?: boolean; error?: string } =>
+            !result.ok && !result.stale,
+        );
+        if (failures.length > 0) {
+          const messages = Array.from(
+            new Set(
+              failures.map((failure) =>
+                failure.error?.trim() ? failure.error.trim() : '字体文件不可用',
+              ),
+            ),
+          );
+          setFontLoadErrorState({
+            targetKey: serverFontTargetKey,
+            message: messages.join('；'),
+          });
+        } else {
+          setFontLoadErrorState(null);
+        }
+      },
+    );
     return () => {
       cancelled = true;
     };
-  }, [requestedFontFamilies, serverFonts]);
+  }, [serverFontTargetKey, serverFontTargets]);
 
   const maskObserverCleanup = useCallback(() => {
     stageObserverRef.current?.disconnect();
@@ -2108,6 +2154,14 @@ export function AssWorkspace() {
             {serverFontsError && (
               <span className="text-[0.75rem] text-accent" title={serverFontsError}>
                 字体目录读取失败
+              </span>
+            )}
+            {fontLoadError && (
+              <span
+                className="max-w-[18rem] truncate text-[0.75rem] text-accent"
+                title={`字体加载失败：${fontLoadError}`}
+              >
+                字体加载失败：{fontLoadError}
               </span>
             )}
           </div>

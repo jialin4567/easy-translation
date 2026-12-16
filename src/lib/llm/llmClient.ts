@@ -1,3 +1,4 @@
+import { invokeTauri, isTauriRuntime } from '../tauri';
 import { LlmConfig, normalizeLlmApiUrl } from './configStore';
 
 export interface LlmChatMessage {
@@ -293,6 +294,157 @@ function isUnsupportedReasoningEffortError(status: number, bodyText: string): bo
   );
 }
 
+interface TauriLlmRequest {
+  targetUrl: string;
+  apiKey?: string;
+  payload: Record<string, unknown>;
+}
+
+interface TauriLlmResponse {
+  status: number;
+  contentType: string;
+  body: string;
+  retryAfter?: string;
+}
+
+/** 将 Rust `LlmError`（`{ status, code, message }`）映射为前端统一错误类型。 */
+function mapTauriLlmError(error: unknown): LlmRequestError {
+  if (error instanceof LlmRequestError) return error;
+  if (isAbortError(error)) {
+    return new LlmRequestError(0, 'ABORTED', '请求已取消');
+  }
+  if (error && typeof error === 'object') {
+    const raw = error as { status?: unknown; code?: unknown; message?: unknown };
+    const status =
+      typeof raw.status === 'number' && Number.isFinite(raw.status) ? raw.status : 0;
+    const rustCode = typeof raw.code === 'string' ? raw.code : '';
+    const message = typeof raw.message === 'string' ? raw.message.trim() : '';
+    if (rustCode || status > 0 || message) {
+      let code: LlmErrorCode;
+      if (rustCode === 'GATEWAY_TIMEOUT' || status === 504) {
+        code = 'GATEWAY_TIMEOUT';
+      } else if (rustCode === 'UPSTREAM_FETCH_ERROR') {
+        code = 'NETWORK_ERROR';
+      } else if (rustCode === 'REDIRECT_BLOCKED' || status === 403) {
+        code = 'FORBIDDEN';
+      } else if (rustCode === 'RESPONSE_TOO_LARGE' || status === 413) {
+        code = 'PAYLOAD_TOO_LARGE';
+      } else if (rustCode === 'ABORTED' || status === 499) {
+        code = 'ABORTED';
+      } else if (status > 0) {
+        code = mapStatusToErrorCode(status);
+      } else {
+        code = 'NETWORK_ERROR';
+      }
+      return new LlmRequestError(
+        status,
+        code,
+        message || `桌面端代理请求失败（${rustCode || status}）`,
+      );
+    }
+  }
+  const detail =
+    error instanceof Error
+      ? error.message
+      : typeof error === 'string'
+        ? error
+        : '未知错误';
+  return new LlmRequestError(0, 'NETWORK_ERROR', `请求本地代理失败：${detail}`);
+}
+
+function parseTauriLlmResponse(raw: unknown): TauriLlmResponse {
+  if (!raw || typeof raw !== 'object') {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端代理返回了非法响应');
+  }
+  const obj = raw as {
+    status?: unknown;
+    contentType?: unknown;
+    body?: unknown;
+    retryAfter?: unknown;
+  };
+  if (typeof obj.status !== 'number' || typeof obj.body !== 'string') {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端代理返回了非法响应');
+  }
+  // 与 Fetch Response.text() 一致：剥离单个前导 UTF-8 BOM。
+  const body = obj.body.startsWith('\uFEFF') ? obj.body.slice(1) : obj.body;
+  const retryAfter =
+    typeof obj.retryAfter === 'string' && obj.retryAfter.trim()
+      ? obj.retryAfter.trim()
+      : undefined;
+  return {
+    status: obj.status,
+    contentType: typeof obj.contentType === 'string' ? obj.contentType : '',
+    body,
+    ...(retryAfter ? { retryAfter } : {}),
+  };
+}
+
+function createLlmRequestId(): string {
+  if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
+    return crypto.randomUUID();
+  }
+  return `llm-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+}
+
+/**
+ * 通过 Tauri IPC 调用 Rust 版 LLM 反向代理，支持请求前/请求中 AbortSignal 取消。
+ * 取消时前端立即以 ABORTED 拒绝，并 best-effort 通知 Rust 侧中止正在进行的上游请求。
+ */
+async function invokeTauriLlmRequest(
+  request: TauriLlmRequest,
+  signal?: AbortSignal,
+): Promise<TauriLlmResponse> {
+  if (signal?.aborted) {
+    throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+  }
+
+  const requestId = createLlmRequestId();
+  const invokePromise = invokeTauri<unknown>('llm_request', { request, requestId });
+  const cancelRemote = () => {
+    void invokeTauri<unknown>('llm_cancel', { requestId }).catch(() => {});
+  };
+
+  if (!signal) {
+    try {
+      return parseTauriLlmResponse(await invokePromise);
+    } catch (error) {
+      throw mapTauriLlmError(error);
+    }
+  }
+
+  return await new Promise<TauriLlmResponse>((resolve, reject) => {
+    let settled = false;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      signal.removeEventListener('abort', onAbort);
+      cancelRemote();
+      reject(new LlmRequestError(0, 'ABORTED', '请求已取消'));
+    };
+    const cleanup = () => signal.removeEventListener('abort', onAbort);
+    signal.addEventListener('abort', onAbort, { once: true });
+
+    invokePromise.then(
+      (result) => {
+        cleanup();
+        if (settled) return;
+        settled = true;
+        try {
+          resolve(parseTauriLlmResponse(result));
+        } catch (error) {
+          reject(mapTauriLlmError(error));
+        }
+      },
+      (error) => {
+        cleanup();
+        if (settled) return;
+        settled = true;
+        reject(mapTauriLlmError(error));
+      },
+    );
+  });
+}
+
 export async function completeLlmText(
   config: LlmConfig,
   messages: readonly LlmChatMessage[],
@@ -322,7 +474,51 @@ export async function completeLlmText(
 
   const startedAt = Date.now();
 
-  const sendRequest = async (): Promise<{ response: Response; responseText: string }> => {
+  type LlmTransportResponse = Pick<Response, 'ok' | 'status' | 'headers'>;
+
+  const sendRequest = async (): Promise<{
+    response: LlmTransportResponse;
+    responseText: string;
+  }> => {
+    if (config.connectionMode !== 'direct' && isTauriRuntime()) {
+      if (options.signal?.aborted) {
+        throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+      }
+      let tauriResponse: TauriLlmResponse;
+      try {
+        const apiKey = config.apiKey.trim();
+        tauriResponse = await invokeTauriLlmRequest(
+          {
+            targetUrl,
+            ...(apiKey ? { apiKey } : {}),
+            payload,
+          },
+          options.signal,
+        );
+      } catch (error) {
+        if (error instanceof LlmRequestError) throw error;
+        if (isAbortError(error) || options.signal?.aborted) {
+          throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+        }
+        throw mapTauriLlmError(error);
+      }
+      const responseHeaders: Record<string, string> = {};
+      if (tauriResponse.contentType) {
+        responseHeaders['content-type'] = tauriResponse.contentType;
+      }
+      if (tauriResponse.retryAfter) {
+        responseHeaders['retry-after'] = tauriResponse.retryAfter;
+      }
+      return {
+        response: {
+          ok: tauriResponse.status >= 200 && tauriResponse.status < 300,
+          status: tauriResponse.status,
+          headers: new Headers(responseHeaders),
+        },
+        responseText: tauriResponse.body,
+      };
+    }
+
     let response: Response;
 
     try {

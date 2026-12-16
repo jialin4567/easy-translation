@@ -1,5 +1,6 @@
 'use client';
 
+import { isTauriRuntime } from '@/lib/tauri';
 import type { PgsCapabilities } from '../lib/api';
 import { formatBytes, formatDurationLabel } from '../lib/format';
 import type { CapabilityFailureKind, CapabilityStatus } from '../hooks/usePgsCapabilities';
@@ -45,6 +46,7 @@ export function CapabilityPanel({
   onRetry,
 }: CapabilityPanelProps) {
   const mkvtool = data?.engines.find((engine) => engine.id === 'mkvtool') ?? null;
+  const isDesktop = isTauriRuntime();
 
   return (
     <section aria-labelledby="pgs-capability-heading">
@@ -57,10 +59,14 @@ export function CapabilityPanel({
 
       <div className="mt-2 text-[0.75rem] leading-relaxed text-fg-dim">
         {status === 'loading' ? (
-          '正在读取 /api/pgs/capabilities…'
+          isDesktop ? '正在检测本机桌面版渲染引擎…' : '正在读取 /api/pgs/capabilities…'
         ) : status === 'error' ? (
           <span className="text-danger-strong">
-            {failureKind === 'not-found' ? 'API 未部署（404）' : '检测失败'}
+            {failureKind === 'not-found'
+              ? isDesktop
+                ? '桌面版渲染引擎未就绪'
+                : 'API 未部署（404）'
+              : '检测失败'}
             {message ? `：${message}` : ''}
           </span>
         ) : data?.available ? (
@@ -69,11 +75,15 @@ export function CapabilityPanel({
             <span className="font-mono text-accent">{data.defaultEngine ?? '—'}</span>
           </>
         ) : mkvtool && mkvtool.reasonCode === 'not_found' ? (
-          '未找到 mkvtool 引擎文件，请按下方说明放置到 bin/ 后重新检测。'
+          isDesktop
+            ? '未找到本机桌面版渲染引擎 mkvtool，请检查其是否位于应用目录 / bin/ / 系统 PATH 后重新检测。'
+            : '未找到 mkvtool 引擎文件，请按下方说明放置到 bin/ 后重新检测。'
         ) : mkvtool?.reasonCode === 'exec_failed' || mkvtool?.reasonCode === 'timeout' ? (
           'mkvtool 已找到但运行出错，请按下方说明排查权限 / 杀毒 / 文件完整性。'
         ) : (
-          '没有可用渲染引擎，请查看顶部提示中的 Docker 说明。'
+          isDesktop
+            ? '没有可用渲染引擎，请检查本机桌面版渲染引擎 mkvtool 是否位于应用目录 / bin/ / 系统 PATH。'
+            : '没有可用渲染引擎，请查看顶部提示中的 Docker 说明。'
         )}
       </div>
 

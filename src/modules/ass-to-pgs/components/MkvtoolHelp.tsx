@@ -1,3 +1,4 @@
+import { isTauriRuntime } from '@/lib/tauri';
 import type { PgsEngineInfo } from '../lib/api';
 
 export const MKVTOOL_DOWNLOAD_URL =
@@ -17,33 +18,64 @@ interface MkvtoolHelpProps {
 export function MkvtoolHelp({ info, className = '' }: MkvtoolHelpProps) {
   if (!info || info.available) return null;
 
+  const isDesktop = isTauriRuntime();
+
   if (info.reasonCode === 'not_found') {
     return (
       <div
         className={`rounded-md border border-accent/35 bg-accent-dim/20 px-3 py-2 text-[0.72rem] leading-relaxed text-fg-dim ${className}`}
       >
         <p className="font-semibold text-accent">未找到 mkvtool 引擎文件</p>
-        <p className="mt-1">
-          请从{' '}
-          <a
-            href={MKVTOOL_DOWNLOAD_URL}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="text-accent underline underline-offset-2"
-          >
-            MkvAutoSubset v5.6.4 官方 Release
-          </a>{' '}
-          下载后放到项目 <code className="font-mono">bin/</code> 目录：
-        </p>
-        <ul className="mt-1 list-disc space-y-0.5 pl-4">
-          <li>
-            Windows 下载 <code className="font-mono">mkvtool-windows-amd64.exe</code>，可保持原名或改为{' '}
-            <code className="font-mono">mkvtool.exe</code>；
-          </li>
-          <li>
-            放好后点击「重新检测」；Docker 部署镜像已默认内置，无需手动放置。
-          </li>
-        </ul>
+        {isDesktop ? (
+          <>
+            <p className="mt-1">
+              请从{' '}
+              <a
+                href={MKVTOOL_DOWNLOAD_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-accent underline underline-offset-2"
+              >
+                MkvAutoSubset v5.6.4 官方 Release
+              </a>{' '}
+              下载后放到应用所在目录、其 <code className="font-mono">bin/</code> 子目录，或加入系统{' '}
+              <code className="font-mono">PATH</code>：
+            </p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              <li>
+                Windows 下载 <code className="font-mono">mkvtool-windows-amd64.exe</code>，可保持原名或改为{' '}
+                <code className="font-mono">mkvtool.exe</code>；
+              </li>
+              <li>
+                放好后点击「重新检测」；桌面版使用本机 mkvtool，无需 Docker 容器。
+              </li>
+            </ul>
+          </>
+        ) : (
+          <>
+            <p className="mt-1">
+              请从{' '}
+              <a
+                href={MKVTOOL_DOWNLOAD_URL}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="text-accent underline underline-offset-2"
+              >
+                MkvAutoSubset v5.6.4 官方 Release
+              </a>{' '}
+              下载后放到项目 <code className="font-mono">bin/</code> 目录：
+            </p>
+            <ul className="mt-1 list-disc space-y-0.5 pl-4">
+              <li>
+                Windows 下载 <code className="font-mono">mkvtool-windows-amd64.exe</code>，可保持原名或改为{' '}
+                <code className="font-mono">mkvtool.exe</code>；
+              </li>
+              <li>
+                放好后点击「重新检测」；Docker 部署镜像已默认内置，无需手动放置。
+              </li>
+            </ul>
+          </>
+        )}
       </div>
     );
   }

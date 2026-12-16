@@ -3,9 +3,9 @@
 import { Link } from 'react-router-dom';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
+import { isTauriRuntime } from '@/lib/tauri';
 import { ToastContainer, useToast } from '@/components/Toast';
-import { triggerBlobDownload } from '@/lib/download';
-import { downloadPgsSup, PgsApiError } from './lib/api';
+import { exportPgsSup, PgsApiError } from './lib/api';
 import type { PgsEngineId, PgsFps, PgsResolution } from './lib/api';
 import { formatElapsed, resolutionLabel } from './lib/format';
 import { usePgsCapabilities } from './hooks/usePgsCapabilities';
@@ -116,15 +116,20 @@ export function AssToPgsWorkspace() {
             ? '请勾选「忽略缺失字体并继续」'
             : null;
 
+  const isDesktop = isTauriRuntime();
   let disabledReason: string | null = null;
   if (capabilities.status === 'loading') disabledReason = '正在检测渲染服务…';
   else if (!hasEngine) {
     disabledReason =
       mkvtoolEngine?.reasonCode === 'not_found'
-        ? '未找到 mkvtool 引擎文件，请查看顶部提示并按说明放置到 bin/ 后重新检测'
+        ? isDesktop
+          ? '未找到本机桌面版 mkvtool 引擎文件，请查看顶部提示并放到应用目录 / bin/ / 系统 PATH 后重新检测'
+          : '未找到 mkvtool 引擎文件，请查看顶部提示并按说明放置到 bin/ 后重新检测'
         : mkvtoolEngine?.reasonCode === 'exec_failed' || mkvtoolEngine?.reasonCode === 'timeout'
           ? 'mkvtool 已找到但运行出错，请查看顶部提示排查权限 / 杀毒 / 文件完整性'
-          : '无可用渲染引擎，请查看顶部提示开启 Docker 渲染依赖';
+          : isDesktop
+            ? '无可用渲染引擎，请查看顶部提示检查本机桌面版 mkvtool 是否位于应用目录 / bin/ / 系统 PATH'
+            : '无可用渲染引擎，请查看顶部提示开启 Docker 渲染依赖';
   } else if (supportedResolutions.length === 0 || supportedFps.length === 0)
     disabledReason = '所选引擎未声明支持的画幅 / 帧率';
   else if (!selected) disabledReason = '请先载入 ASS 文件';
@@ -174,9 +179,8 @@ export function AssToPgsWorkspace() {
       if (downloadingId) return;
       setDownloadingId(id);
       try {
-        const blob = await downloadPgsSup(id);
-        triggerBlobDownload(fileName, blob);
-        pushToast(`已下载 ${fileName}`, 'ok');
+        const result = await exportPgsSup(id, fileName);
+        if (result === 'saved') pushToast(`已下载 ${fileName}`, 'ok');
       } catch (error) {
         // 404/410 是“记录/产物已清理”而不是网络或权限问题：直接展示服务端文案，
         // 不要套上「下载失败」前缀，避免误解成渲染失败。

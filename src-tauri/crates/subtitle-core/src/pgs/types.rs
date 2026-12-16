@@ -152,7 +152,7 @@ pub enum PgsJobStatus {
 
 /// 引擎不可用的结构化原因（与前端 `PgsEngineReasonCode` 对齐）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 pub enum PgsEngineReasonCode {
     NotFound,
     ExecFailed,
@@ -434,5 +434,20 @@ mod tests {
         assert_eq!(value["queuePosition"], 1);
         assert_eq!(value["artifactExpired"], false);
         assert_eq!(value["status"], "queued");
+    }
+
+    #[test]
+    fn engine_reason_codes_serialize_snake_case() {
+        let cases = [
+            (PgsEngineReasonCode::NotFound, "\"not_found\""),
+            (PgsEngineReasonCode::ExecFailed, "\"exec_failed\""),
+            (PgsEngineReasonCode::Timeout, "\"timeout\""),
+            (PgsEngineReasonCode::Disabled, "\"disabled\""),
+        ];
+        for (code, expected) in cases {
+            assert_eq!(serde_json::to_string(&code).unwrap(), expected);
+            let parsed: PgsEngineReasonCode = serde_json::from_str(expected).unwrap();
+            assert_eq!(parsed, code);
+        }
     }
 }

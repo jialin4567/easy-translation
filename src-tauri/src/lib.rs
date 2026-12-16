@@ -3,12 +3,14 @@
 //! 便携模式（可执行文件同级存在 `portable.flag`）下会把 WebView2 用户数据目录
 //! 固定到 `<exe_dir>/data/webview2`，实现真正的绿色版；标准安装模式沿用系统默认。
 
+use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use subtitle_core::fonts::{list_app_fonts, read_font_bytes, FontSource, ServerFontCatalog};
-use subtitle_core::llm::{LlmClient, LlmRequest, LlmResponse};
+use subtitle_core::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use subtitle_core::paths::{AppPaths, AppPathsInput};
 use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
@@ -16,11 +18,172 @@ use subtitle_core::pgs::{
 };
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
+use tokio::sync::oneshot;
+
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
+const EARLY_CANCEL_MAX: usize = 256;
+
+pub struct ActiveCancelEntry {
+    token: u64,
+    tx: Option<oneshot::Sender<()>>,
+}
+
+pub struct LlmCancelRegistry {
+    next_token: u64,
+    active: HashMap<String, ActiveCancelEntry>,
+    /// 提前到达（尚未 register）的取消标记 -> 到达时刻。
+    early_cancels: HashMap<String, Instant>,
+}
+
+impl LlmCancelRegistry {
+    fn new() -> Self {
+        Self {
+            next_token: 0,
+            active: HashMap::new(),
+            early_cancels: HashMap::new(),
+        }
+    }
+
+    fn cleanup_expired(&mut self, now: Instant) {
+        self.early_cancels
+            .retain(|_, arrived| now.saturating_duration_since(*arrived) < EARLY_CANCEL_TTL);
+    }
+
+    fn record_early_cancel(&mut self, request_id: String, now: Instant) {
+        self.cleanup_expired(now);
+        if !self.early_cancels.contains_key(&request_id) && self.early_cancels.len() >= EARLY_CANCEL_MAX {
+            if let Some(oldest) = self
+                .early_cancels
+                .iter()
+                .min_by_key(|(_, arrived)| **arrived)
+                .map(|(id, _)| id.clone())
+            {
+                self.early_cancels.remove(&oldest);
+            }
+        }
+        self.early_cancels.insert(request_id, now);
+    }
+
+    /// 登记在途请求；提前取消优先于重复检查。
+    fn register(
+        &mut self,
+        request_id: &str,
+        now: Instant,
+    ) -> Result<(u64, oneshot::Receiver<()>), RegisterRejection> {
+        self.cleanup_expired(now);
+        if self.early_cancels.remove(request_id).is_some() {
+            return Err(RegisterRejection::AlreadyCancelled);
+        }
+        if self.active.contains_key(request_id) {
+            return Err(RegisterRejection::Duplicate);
+        }
+        self.next_token = self.next_token.wrapping_add(1).max(1);
+        let token = self.next_token;
+        let (tx, rx) = oneshot::channel();
+        self.active.insert(
+            request_id.to_string(),
+            ActiveCancelEntry {
+                token,
+                tx: Some(tx),
+            },
+        );
+        Ok((token, rx))
+    }
+
+    /// 取消请求：命中在途条目则发送取消信号（重复调用幂等返回 `true`），
+    /// 条目与 token 保留到 guard drop 才释放；未命中则记录提前取消标记并返回 `true`，
+    /// 确保 `cancel -> register` 不丢失。
+    fn cancel(&mut self, request_id: &str, now: Instant) -> bool {
+        self.cleanup_expired(now);
+        if let Some(entry) = self.active.get_mut(request_id) {
+            if let Some(tx) = entry.tx.take() {
+                let _ = tx.send(());
+            }
+            return true;
+        }
+        self.record_early_cancel(request_id.to_string(), now);
+        true
+    }
+
+    fn remove_if_token(&mut self, request_id: &str, token: u64) {
+        if self
+            .active
+            .get(request_id)
+            .is_some_and(|entry| entry.token == token)
+        {
+            self.active.remove(request_id);
+        }
+    }
+
+    #[cfg(test)]
+    fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    #[cfg(test)]
+    fn early_cancel_len(&self) -> usize {
+        self.early_cancels.len()
+    }
+}
+
+pub type LlmCancelMap = Arc<Mutex<LlmCancelRegistry>>;
 
 pub struct AppState {
     pub paths: AppPaths,
     pub pgs: Arc<PgsJobManager>,
     pub llm: LlmClient,
+    pub llm_cancels: LlmCancelMap,
+}
+
+enum RegisterRejection {
+    AlreadyCancelled,
+    Duplicate,
+}
+
+enum RegisterOutcome {
+    Registered(LlmCancelGuard, oneshot::Receiver<()>),
+    AlreadyCancelled,
+    Duplicate,
+}
+
+/// RAII 清理：无论请求正常返回、出错还是被取消，都从取消表移除 `request_id`。
+/// 仅在 token 匹配时移除，避免旧 guard 误删同 ID 的新注册。
+struct LlmCancelGuard {
+    cancels: LlmCancelMap,
+    request_id: String,
+    token: u64,
+}
+
+impl Drop for LlmCancelGuard {
+    fn drop(&mut self) {
+        let mut cancels = self
+            .cancels
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        cancels.remove_if_token(&self.request_id, self.token);
+    }
+}
+
+fn register_cancel(
+    cancels: &LlmCancelMap,
+    request_id: String,
+    now: Instant,
+) -> RegisterOutcome {
+    let mut registry = cancels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    match registry.register(&request_id, now) {
+        Ok((token, rx)) => RegisterOutcome::Registered(
+            LlmCancelGuard {
+                cancels: Arc::clone(cancels),
+                request_id,
+                token,
+            },
+            rx,
+        ),
+        Err(RegisterRejection::AlreadyCancelled) => RegisterOutcome::AlreadyCancelled,
+        Err(RegisterRejection::Duplicate) => RegisterOutcome::Duplicate,
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -95,8 +258,46 @@ async fn read_font_file(
 async fn llm_request(
     state: State<'_, AppState>,
     request: LlmRequest,
-) -> Result<LlmResponse, subtitle_core::llm::LlmError> {
-    state.llm.request(request).await
+    request_id: Option<String>,
+) -> Result<LlmResponse, LlmError> {
+    let Some(request_id) = request_id.filter(|id| !id.trim().is_empty()) else {
+        return state.llm.request(request).await;
+    };
+
+    let (_guard, mut cancel_rx) =
+        match register_cancel(&state.llm_cancels, request_id, Instant::now()) {
+            RegisterOutcome::Registered(guard, rx) => (guard, rx),
+            RegisterOutcome::AlreadyCancelled => {
+                return Err(LlmError::new(499, "ABORTED", "请求已取消"));
+            }
+            RegisterOutcome::Duplicate => {
+                return Err(LlmError::new(409, "DUPLICATE_REQUEST_ID", "重复的请求 ID"));
+            }
+        };
+
+    let request_fut = state.llm.request(request);
+    tokio::pin!(request_fut);
+
+    tokio::select! {
+        biased;
+        cancel = &mut cancel_rx => match cancel {
+            Ok(()) => Err(LlmError::new(499, "ABORTED", "请求已取消")),
+            Err(_) => {
+                // 发送端意外关闭不应被误判为显式取消；继续等待上游结果。
+                request_fut.await
+            }
+        },
+        result = &mut request_fut => result,
+    }
+}
+
+#[tauri::command]
+fn llm_cancel(state: State<'_, AppState>, request_id: String) -> bool {
+    let mut registry = state
+        .llm_cancels
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    registry.cancel(&request_id, Instant::now())
 }
 
 #[tauri::command]
@@ -214,7 +415,12 @@ pub fn run() {
                 .unwrap_or_else(|| PathBuf::from("."));
             let pgs = Arc::new(PgsJobManager::for_app(paths.clone(), exe_dir));
             let llm = LlmClient::from_env();
-            app.manage(AppState { paths, pgs, llm });
+            app.manage(AppState {
+                paths,
+                pgs,
+                llm,
+                llm_cancels: Arc::new(Mutex::new(LlmCancelRegistry::new())),
+            });
 
             let state = app.state::<AppState>();
             #[allow(unused_mut)]
@@ -248,6 +454,7 @@ pub fn run() {
             list_fonts,
             read_font_file,
             llm_request,
+            llm_cancel,
             pgs_capabilities,
             pgs_check_fonts,
             pgs_create_job,
@@ -263,4 +470,119 @@ pub fn run() {
                 shutdown(app_handle);
             }
         });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn new_cancels() -> LlmCancelMap {
+        Arc::new(Mutex::new(LlmCancelRegistry::new()))
+    }
+
+    #[test]
+    fn cancel_before_register_returns_already_cancelled_once() {
+        let cancels = new_cancels();
+        let now = Instant::now();
+        {
+            let mut registry = cancels.lock().unwrap();
+            assert!(registry.cancel("req-early", now));
+            assert_eq!(registry.early_cancel_len(), 1);
+        }
+
+        let outcome = register_cancel(&cancels, "req-early".to_string(), now);
+        assert!(matches!(outcome, RegisterOutcome::AlreadyCancelled));
+        assert_eq!(cancels.lock().unwrap().active_len(), 0);
+
+        // 取消标记已被消费，同 ID 再次注册不会永久卡死。
+        let outcome = register_cancel(&cancels, "req-early".to_string(), now);
+        match outcome {
+            RegisterOutcome::Registered(guard, _rx) => drop(guard),
+            other => panic!("expected Registered, got {}", match other {
+                RegisterOutcome::AlreadyCancelled => "AlreadyCancelled",
+                RegisterOutcome::Duplicate => "Duplicate",
+                RegisterOutcome::Registered(..) => unreachable!(),
+            }),
+        }
+        assert_eq!(cancels.lock().unwrap().active_len(), 0);
+    }
+
+    #[test]
+    fn duplicate_in_flight_request_is_rejected_and_old_guard_keeps_new_entry() {
+        let cancels = new_cancels();
+        let now = Instant::now();
+        let (old_guard, mut old_rx) = match register_cancel(&cancels, "req-dup".to_string(), now)
+        {
+            RegisterOutcome::Registered(guard, rx) => (guard, rx),
+            _ => panic!("expected first register to succeed"),
+        };
+
+        let duplicate = register_cancel(&cancels, "req-dup".to_string(), now);
+        assert!(matches!(duplicate, RegisterOutcome::Duplicate));
+        assert_eq!(cancels.lock().unwrap().active_len(), 1);
+
+        // 取消后条目仍保留到 guard drop：取消幂等，guard 释放前同 ID 仍返回 Duplicate。
+        {
+            let mut registry = cancels.lock().unwrap();
+            assert!(registry.cancel("req-dup", now));
+            assert_eq!(registry.active_len(), 1);
+            assert!(registry.cancel("req-dup", now));
+            assert_eq!(registry.active_len(), 1);
+        }
+        assert_eq!(old_rx.try_recv(), Ok(()));
+        let duplicate = register_cancel(&cancels, "req-dup".to_string(), now);
+        assert!(matches!(duplicate, RegisterOutcome::Duplicate));
+        assert_eq!(cancels.lock().unwrap().active_len(), 1);
+
+        // guard 释放后才允许同 ID 重新登记。
+        drop(old_guard);
+        assert_eq!(cancels.lock().unwrap().active_len(), 0);
+        let (new_guard, mut new_rx) =
+            match register_cancel(&cancels, "req-dup".to_string(), now) {
+                RegisterOutcome::Registered(guard, rx) => (guard, rx),
+                _ => panic!("expected re-register to succeed"),
+            };
+        assert_eq!(cancels.lock().unwrap().active_len(), 1);
+
+        assert!(cancels.lock().unwrap().cancel("req-dup", now));
+        assert_eq!(new_rx.try_recv(), Ok(()));
+        drop(new_guard);
+        assert_eq!(cancels.lock().unwrap().active_len(), 0);
+    }
+
+    #[test]
+    fn register_then_cancel_sends_signal() {
+        let cancels = new_cancels();
+        let now = Instant::now();
+        let (guard, mut rx) = match register_cancel(&cancels, "req-normal".to_string(), now) {
+            RegisterOutcome::Registered(guard, rx) => (guard, rx),
+            _ => panic!("expected register to succeed"),
+        };
+        {
+            let mut registry = cancels.lock().unwrap();
+            assert!(registry.cancel("req-normal", now));
+            assert_eq!(registry.active_len(), 1);
+        }
+        assert_eq!(rx.try_recv(), Ok(()));
+        drop(guard);
+        assert_eq!(cancels.lock().unwrap().active_len(), 0);
+    }
+
+    #[test]
+    fn early_cancels_expire_and_evict_oldest_above_capacity() {
+        let mut registry = LlmCancelRegistry::new();
+        let start = Instant::now();
+        for index in 0..(EARLY_CANCEL_MAX + 10) {
+            registry.cancel(&format!("req-{index}"), start + Duration::from_millis(index as u64));
+        }
+        assert_eq!(registry.early_cancel_len(), EARLY_CANCEL_MAX);
+        // 最早的 10 个条目已被淘汰。
+        assert!(!registry.early_cancels.contains_key("req-0"));
+        assert!(registry.early_cancels.contains_key("req-10"));
+
+        // TTL 30s 后全部过期并清理。
+        let later = start + Duration::from_secs(1) + EARLY_CANCEL_TTL;
+        registry.cancel("req-fresh", later);
+        assert_eq!(registry.early_cancel_len(), 1);
+    }
 }

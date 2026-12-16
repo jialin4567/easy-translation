@@ -39,6 +39,7 @@ tauri-plugin-dialog = "2"
 tauri-plugin-opener = "2"
 serde.workspace = true
 serde_json.workspace = true
+tokio.workspace = true
 
 [features]
 # Tauri 默认以 custom-protocol 打包前端静态资源；`tauri dev` 走 devUrl 不启用。

@@ -6,6 +6,18 @@
 
 ### 计划 / 优化方向
 
+- 桌面窗口标题栏动态显示版本号（`字幕大师 vX.Y.Z`）。
+- 修复 `mkvtool` 热检测：`pgs_capabilities` 与渲染执行动态重扫 `exe_dir` 与 `bin/`，免重启生效；同步补全 macOS / Linux 文件名指引。
+- 新增本机 MCP 检查接口（stdio 或仅监听 `127.0.0.1` 的可选服务），暴露版本/便携路径、字体池、PGS 引擎能力、ASS 字体预检、任务状态等诊断工具。
+- 更新 `README.md` / `docker-compose.yml` 过时的 GHCR Docker 自动发布说明，补充桌面版（安装版与 Windows 绿色便携版）使用说明。
+- **桌面端重构 LLM 连接模式并新增全局统一网络代理（审阅 + 翻译共用）**：
+  - 移除/替换桌面端遗留的旧 Web 概念与误导文案：去掉「服务端安全代理 / 浏览器直连」二选一，以及 `src/lib/llm/configStore.ts:120` 中过时的 `ALLOWED_PUBLIC_LLM_HOSTS` 环境变量提示（可同步清理未被引用的旧服务端文件 `src/lib/llm/ssrfGuard.ts`）；
+  - 桌面端统一走 Rust 本地 HTTP 客户端（免 CORS），新增**全局共享的网络代理设置**，同时套用到「清理与审阅（`AiReviewModal.tsx`）」与「大模型翻译（`TranslatorSettingsModal.tsx` / `TranslatorWorkspace.tsx`）」两处，支持三种清晰模式：
+    1. **直连**（不经代理，Rust 侧 `no_proxy()`）
+    2. **跟随系统代理**（自动沿用 Windows/macOS 系统代理）
+    3. **自定义代理**（支持填写 `http://` / `https://` / `socks5://` 代理地址，如 `http://127.0.0.1:7890`）
+  - 涉及文件：`src-tauri/crates/subtitle-core/src/llm.rs`（增加代理模式与自定义代理 URL 支持，含 HTTP/SOCKS5）、`src/lib/llm/configStore.ts`、`src/lib/llm/llmClient.ts`、`src/lib/configExportImport.ts`、`src/modules/translator/TranslatorSettingsModal.tsx`、`src/modules/translator/TranslatorWorkspace.tsx`、`src/modules/cleaner/AiReviewModal.tsx`。
+- **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
 - 继续完善 PGS 渲染引擎兼容性与错误提示。
 - 补充更多可复现的合成测试样本与文档示例。
 

@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  collectPersonalConfig,
+  parsePersonalConfigJson,
+  serializePersonalConfig,
+} from '@/lib/configExportImport';
+import {
   applyCleanerConnectionToTranslatorActive,
   applyLlmConnectionOnly,
   applyTranslatorProfileConnectionToCleaner,
@@ -59,7 +64,6 @@ function translatorStore(): LlmProfileStore {
           apiUrl: 'https://api.deepseek.com/v1/chat/completions',
           apiKey: 'sk-translator-main',
           model: 'deepseek-chat',
-          connectionMode: 'proxy',
           temperature: 1.1,
           maxTokens: 4096,
           sendSystemPrompt: false,
@@ -74,7 +78,6 @@ function translatorStore(): LlmProfileStore {
           apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
           apiKey: 'sk-translator-backup',
           model: 'google/gemini-2.5-flash',
-          connectionMode: 'direct',
           temperature: 0.4,
           maxTokens: 2048,
           sendSystemPrompt: true,
@@ -90,7 +93,6 @@ function cleanerConfig(): LlmConfig {
     apiUrl: 'https://relay.example.com/v1/chat/completions',
     apiKey: 'sk-cleaner-relay',
     model: 'cleaner-review-model',
-    connectionMode: 'direct',
     temperature: 0.2,
     maxTokens: 1024,
     sendSystemPrompt: true,
@@ -180,7 +182,6 @@ describe('LLM config isolation between cleaner review and translator', () => {
       providerId: 'openrouter' as const,
       apiUrl: 'https://relay.other.com/v1/chat/completions',
       apiKey: 'sk-source',
-      connectionMode: 'proxy' as const,
       model: 'should-not-copy',
       temperature: 1.9,
       maxTokens: 65536,
@@ -192,7 +193,6 @@ describe('LLM config isolation between cleaner review and translator', () => {
       providerId: 'openrouter',
       apiUrl: source.apiUrl,
       apiKey: 'sk-source',
-      connectionMode: 'proxy',
     });
     expect(applyLlmConnectionOnly(target, source).model).toBe(target.model);
     expect(applyLlmConnectionOnly(target, source).temperature).toBe(target.temperature);
@@ -212,7 +212,6 @@ describe('LLM config isolation between cleaner review and translator', () => {
       providerId: cleaner.providerId,
       apiUrl: cleaner.apiUrl,
       apiKey: cleaner.apiKey,
-      connectionMode: cleaner.connectionMode,
     });
     expect(next.profiles[0].config.model).toBe('deepseek-chat');
     expect(next.profiles[0].config.temperature).toBe(1.1);
@@ -237,7 +236,6 @@ describe('LLM config isolation between cleaner review and translator', () => {
       providerId: 'openrouter',
       apiUrl: store.profiles[1].config.apiUrl,
       apiKey: 'sk-translator-backup',
-      connectionMode: 'direct',
     });
     expect(updated.model).toBe('cleaner-review-model');
     expect(updated.temperature).toBe(0.2);
@@ -245,5 +243,92 @@ describe('LLM config isolation between cleaner review and translator', () => {
     expect(updated.sendSystemPrompt).toBe(true);
     // 翻译页毫发无损
     expect(loadLlmProfileStore()).toEqual(store);
+  });
+
+  it('drops legacy connectionMode from stored config on load and apply', () => {
+    fakeWindow.localStorage.setItem(
+      LLM_CONFIG_STORAGE_KEY,
+      JSON.stringify({
+        ...createDefaultLlmConfig('deepseek'),
+        apiKey: 'sk-legacy',
+        connectionMode: 'direct',
+      }),
+    );
+
+    const migrated = loadLlmProfileStore();
+    expect(migrated.profiles[0].config).not.toHaveProperty('connectionMode');
+    expect(migrated.profiles[0].config.apiKey).toBe('sk-legacy');
+
+    fakeWindow.localStorage.setItem(
+      LLM_PROFILES_STORAGE_KEY,
+      JSON.stringify({
+        activeProfileId: 'p1',
+        profiles: [
+          {
+            id: 'p1',
+            name: '旧方案',
+            config: {
+              ...createDefaultLlmConfig('deepseek'),
+              apiKey: 'sk-profile',
+              connectionMode: 'proxy',
+            },
+          },
+        ],
+      }),
+    );
+    const profiles = loadLlmProfileStore();
+    expect(profiles.profiles[0].config).not.toHaveProperty('connectionMode');
+
+    const target = { ...cleanerConfig(), connectionMode: 'proxy' as const };
+    const updated = applyLlmConnectionOnly(target, profiles.profiles[0].config);
+    expect(updated).not.toHaveProperty('connectionMode');
+    expect(updated.providerId).toBe(profiles.profiles[0].config.providerId);
+  });
+
+  it('exports configs without connectionMode and imports legacy backups ignoring it', () => {
+    const store = translatorStore();
+    // 故意写入带旧 connectionMode 的原始数据，验证导出清洗后不再输出该字段。
+    fakeWindow.localStorage.setItem(
+      LLM_PROFILES_STORAGE_KEY,
+      JSON.stringify({
+        activeProfileId: 'profile-main',
+        profiles: store.profiles.map((profile) => ({
+          ...profile,
+          config: { ...profile.config, connectionMode: 'direct' },
+        })),
+      }),
+    );
+
+    const exported = collectPersonalConfig();
+    expect(JSON.stringify(exported)).not.toContain('connectionMode');
+
+    // 不含 connectionMode 的新备份可正常解析。
+    const currentParsed = parsePersonalConfigJson(serializePersonalConfig(exported));
+    expect(currentParsed.ok).toBe(true);
+
+    // 旧备份附带合法或非法 connectionMode 均被忽略且不报错。
+    const legacyBackup = JSON.parse(serializePersonalConfig(exported)) as {
+      translator: {
+        llmProfiles: {
+          profiles: Array<{ config: Record<string, unknown> }>;
+        };
+      };
+      cleaner: Record<string, unknown>;
+    };
+    legacyBackup.translator.llmProfiles.profiles[0].config.connectionMode = 'direct';
+    legacyBackup.cleaner.llmConfig = {
+      ...legacyBackup.translator.llmProfiles.profiles[0].config,
+      apiKey: 'sk-cleaner-legacy',
+      connectionMode: 'not-a-valid-mode',
+    };
+
+    const legacyParsed = parsePersonalConfigJson(JSON.stringify(legacyBackup));
+    expect(legacyParsed.ok).toBe(true);
+    if (legacyParsed.ok) {
+      expect(legacyParsed.config.translator.llmProfiles.profiles[0].config).not.toHaveProperty(
+        'connectionMode',
+      );
+      expect(legacyParsed.config.cleaner.llmConfig).not.toHaveProperty('connectionMode');
+    }
   });
 });

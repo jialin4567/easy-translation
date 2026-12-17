@@ -17,7 +17,9 @@ import {
   normalizeLlmApiUrl,
   saveCleanerLlmConfig,
 } from '@/lib/llm/configStore';
-import { completeLlmText, LlmRequestError } from '@/lib/llm/llmClient';
+import { LlmProxySettingsSection } from '@/components/LlmProxySettingsSection';
+import { completeLlmText, LlmRequestError, LlmUsage } from '@/lib/llm/llmClient';
+import { accumulateLlmUsage, formatLlmUsageSummary } from '@/modules/translator/batchRunner';
 import {
   AI_REVIEW_CATEGORIES,
   AI_REVIEW_LANGUAGES,
@@ -89,6 +91,7 @@ export function AiReviewModal({
   const [rejectedHallucinations, setRejectedHallucinations] = useState(0);
   const [statusMessage, setStatusMessage] = useState('点击「开始审阅」调用大模型检查拼写、语法、标点与大小写问题');
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [usageSummary, setUsageSummary] = useState<string | null>(null);
 
   const abortRef = useRef<AbortController | null>(null);
 
@@ -109,6 +112,7 @@ export function AiReviewModal({
       setTransferSourceProfileId(loadedProfiles.activeProfileId);
       setTransferNotice(null);
       setErrorMessage(null);
+      setUsageSummary(null);
       setPromptOverride(savedPrompt && savedPrompt.trim() ? savedPrompt : null);
     });
   }, [open]);
@@ -252,7 +256,6 @@ export function AiReviewModal({
         providerId: source.config.providerId,
         apiUrl: sourceUrl || currentUrl,
         apiKey: sourceKey || currentKey,
-        connectionMode: source.config.connectionMode,
       }),
     );
     setLlmConfig(updated);
@@ -320,6 +323,7 @@ export function AiReviewModal({
     setEditingId(null);
     setProcessedCues(0);
     setRejectedHallucinations(0);
+    setUsageSummary(null);
 
     const safeBatchSize = Math.max(1, Math.min(100, Math.floor(batchSize) || 20));
     const safeConcurrency = Math.max(1, Math.min(5, Math.floor(concurrency) || 3));
@@ -334,6 +338,7 @@ export function AiReviewModal({
     let totalFound = 0;
     let totalRejected = 0;
     let completedCues = 0;
+    let totalUsage: LlmUsage | undefined;
     const errorState: { current: Error | null } = { current: null };
 
     // 并发乱序返回时增量合并并按原始字幕顺序排序；不覆盖用户已做的勾选 / 行内编辑。
@@ -367,6 +372,11 @@ export function AiReviewModal({
             signal: controller.signal,
           });
           if (controller.signal.aborted) return;
+
+          if (res.usage) {
+            totalUsage = accumulateLlmUsage(totalUsage, res.usage);
+            setUsageSummary(formatLlmUsageSummary(totalUsage));
+          }
 
           const parsed = parseAndValidateAiReviewResponse(res.text, batch);
           totalFound += parsed.suggestions.length;
@@ -592,7 +602,7 @@ export function AiReviewModal({
             type="button"
             disabled={isRunning || translatorProfiles.profiles.length === 0}
             onClick={handleApplyTranslatorConnection}
-            title="仅同步翻译页的服务商类型、中转站地址、API Key 与连接方式，保留当前审阅模型"
+            title="仅同步翻译页的服务商类型、中转站地址与 API Key，保留当前审阅模型"
             className="rounded-md border border-accent/45 bg-accent-dim/40 px-2.5 py-1 text-[0.75rem] text-accent hover:bg-accent-dim disabled:opacity-45"
           >
             从翻译页套用中转站/Key
@@ -601,7 +611,7 @@ export function AiReviewModal({
             type="button"
             disabled={isRunning}
             onClick={handleApplyConnectionToTranslator}
-            title="仅同步当前审阅页的服务商类型、中转站地址、API Key 与连接方式到翻译页当前方案，绝不改动翻译模型"
+            title="仅同步当前审阅页的服务商类型、中转站地址与 API Key 到翻译页当前方案，绝不改动翻译模型"
             className="rounded-md border border-[var(--border)] bg-[var(--panel)] px-2.5 py-1 text-[0.75rem] text-[var(--text-dim)] hover:border-accent hover:text-[var(--text)] disabled:opacity-45"
           >
             套用中转站/Key 到翻译页
@@ -679,20 +689,6 @@ export function AiReviewModal({
             </button>
           </div>
 
-          <button
-            type="button"
-            disabled={isRunning}
-            onClick={() =>
-              updateConfig({
-                connectionMode: llmConfig.connectionMode === 'proxy' ? 'direct' : 'proxy',
-              })
-            }
-            title="切换请求通道：服务端安全代理 或 浏览器直连"
-            className="rounded-lg border border-[var(--border)] bg-[var(--elevated)] px-2.5 py-1.5 text-[0.75rem] font-medium text-[var(--text-dim)] hover:border-accent hover:text-[var(--text)]"
-          >
-            {llmConfig.connectionMode === 'proxy' ? '代理' : '直连'}
-          </button>
-
           <label className="flex items-center gap-1 text-[0.8125rem] text-[var(--text-dim)]" title="每批发送审阅的字幕条数">
             <span>每批</span>
             <input
@@ -766,6 +762,11 @@ export function AiReviewModal({
               自定义提示词生效中，Aa 开关未生效（点「恢复默认提示词」启用）
             </span>
           )}
+        </div>
+
+        {/* 连接配置区：共享全局代理设置（紧凑模式，与翻译页实时同步） */}
+        <div className="shrink-0 border-b border-[var(--border)] bg-[var(--panel)] px-5 py-2">
+          <LlmProxySettingsSection compact />
         </div>
 
         {/* 折叠区：自定义提示词（默认折叠） */}
@@ -1117,8 +1118,13 @@ export function AiReviewModal({
 
         {/* 审阅状态进度条 */}
         <div className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--border-soft)] bg-[var(--panel)] px-5 py-2 text-[0.8125rem] text-[var(--text-dim)]">
-          <div className="flex min-w-0 items-center gap-2">
-                        <span className="truncate">{statusMessage}</span>
+          <div className="flex min-w-0 flex-wrap items-center gap-2">
+            <span className="truncate">{statusMessage}</span>
+            {usageSummary && (
+              <span className="shrink-0 rounded bg-[var(--elevated-2)] px-2 py-0.5 font-mono text-[0.75rem] text-[var(--text-dim)]">
+                {usageSummary}
+              </span>
+            )}
           </div>
           {(isRunning || processedCues > 0) && (
             <div className="flex shrink-0 items-center gap-2">

@@ -23,7 +23,6 @@
     "node_modules",
     "dist",
     "legacy",
-    "_to_delete_before_publish",
-    "src/lib/llm/ssrfGuard.ts"
+    "_to_delete_before_publish"
   ]
 }

@@ -5,6 +5,10 @@ import { useNavigate } from 'react-router-dom';
 import { DragEvent, ReactNode, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { usePipelineUi } from '@/components/PipelineUiContext';
 import { ToastContainer, useToast } from '@/components/Toast';
+import {
+  getLlmProxyStatusLabel,
+  useLlmProxySettingsView,
+} from '@/components/LlmProxySettingsSection';
 import { CONFIG_IMPORTED_EVENT } from '@/lib/configExportImport';
 import { decodeSubtitleBytes, subtitleEncodingLabel } from '@/lib/encoding';
 import { createId } from '@/lib/id';
@@ -28,9 +32,12 @@ import {
   saveLlmProfileStore,
 } from '@/lib/llm/configStore';
 import { testLlmConnection } from '@/lib/llm/llmClient';
+import { isTauriRuntime } from '@/lib/tauri';
 import {
+  accumulateLlmUsage,
   BatchRunLogEntry,
   BatchRunStats,
+  formatLlmUsageSummary,
   runTranslationBatches,
 } from './batchRunner';
 import {
@@ -208,6 +215,9 @@ function hasFilePayload(dataTransfer: DataTransfer): boolean {
 export function TranslatorWorkspace() {
   const { toasts, pushToast: showToast, dismissToast } = useToast();
   const { markStepStatus, setHeaderActions, clearHeaderActions } = usePipelineUi();
+  const llmProxyView = useLlmProxySettingsView();
+  const isDesktopRuntime = isTauriRuntime();
+  const proxyStatusLabel = getLlmProxyStatusLabel(llmProxyView, isDesktopRuntime);
 
   // 多方案大模型配置、全局提示词模板、多术语表（SSR 安全默认 -> 客户端 hydrate）
   const [profileStore, setProfileStore] = useState<LlmProfileStore>(() =>
@@ -925,7 +935,7 @@ export function TranslatorWorkspace() {
     const perJobStats = new Map<string, BatchRunStats>();
     const syncAggStats = () => {
       const merged: BatchRunStats = {
-        ...aggStats,
+        total: aggStats.total,
         completed: 0,
         failed: 0,
         apiCalls: 0,
@@ -937,6 +947,7 @@ export function TranslatorWorkspace() {
         payload413Splits: 0,
         timeout504Splits: 0,
       };
+      let mergedUsage: BatchRunStats['usage'];
       for (const s of perJobStats.values()) {
         merged.completed += s.completed;
         merged.failed += s.failed;
@@ -948,7 +959,9 @@ export function TranslatorWorkspace() {
         merged.protocolSplits += s.protocolSplits;
         merged.payload413Splits += s.payload413Splits;
         merged.timeout504Splits += s.timeout504Splits;
+        mergedUsage = accumulateLlmUsage(mergedUsage, s.usage);
       }
+      if (mergedUsage) merged.usage = mergedUsage;
       setRunStats(merged);
       return merged;
     };
@@ -1238,6 +1251,7 @@ export function TranslatorWorkspace() {
     currentCounts.total > 0
       ? Math.round(((currentCounts.done + currentCounts.failed) / currentCounts.total) * 100)
       : 0;
+  const runUsageSummary = formatLlmUsageSummary(runStats?.usage);
   const isBatchMode = jobs.length > 1;
   const missingApiKey = activeProviderPreset.requiresApiKey && !llmConfig.apiKey.trim();
   const ctaNote = buildQueueCtaNote({
@@ -1689,9 +1703,15 @@ export function TranslatorWorkspace() {
             <span className="rounded bg-elevated-2 px-1.5 py-0.5 font-mono">
               {activeProviderPreset.shortLabel}
             </span>
-            <span className="rounded bg-elevated-2 px-1.5 py-0.5">
-              {llmConfig.connectionMode === 'proxy' ? '安全代理' : '浏览器直连'}
+            <span
+              className="rounded bg-elevated-2 px-1.5 py-0.5"
+              title="全局共享（翻译与 AI 审阅共用）；本机地址（localhost / 127.0.0.1）自动直连，不受代理影响"
+            >
+              {proxyStatusLabel}
             </span>
+            {isDesktopRuntime && (
+              <span className="text-fg-faint">本机端点自动直连</span>
+            )}
             {!llmConfig.sendSystemPrompt && (
               <span className="rounded bg-accent-dim px-1.5 py-0.5 text-accent">无 system 模式</span>
             )}
@@ -1859,8 +1879,8 @@ export function TranslatorWorkspace() {
               </div>
               <p className="mt-1">
                 {isPayloadOverLimit
-                  ? '已超过代理默认 2MB 上限（可能触发 HTTP 413），请减小「每批条数」或精简提示词/术语表。'
-                  : '接近代理 2MB 上限（>1.5MB），建议适当减小「每批条数」。'}
+                  ? '单批请求体估算已超过 2MB，部分接口/中转站可能返回 HTTP 413（请求体过大），建议减小「每批条数」或精简提示词/术语表。'
+                  : '单批请求体估算接近 2MB，建议适当减小「每批条数」或精简提示词/术语表。'}
               </p>
             </div>
           </section>
@@ -2573,6 +2593,11 @@ export function TranslatorWorkspace() {
                           队列总进度 {queueTotals.totalDone}/{queueTotals.totalCues}
                         </span>
                       )}
+                      {runUsageSummary && (
+                        <span className="rounded bg-elevated-2 px-2 py-0.5 font-mono text-[0.75rem] text-fg-dim">
+                          {runUsageSummary}
+                        </span>
+                      )}
                     </div>
                   </div>
                   <div className="flex flex-wrap items-center gap-2.5">
@@ -2843,6 +2868,9 @@ export function TranslatorWorkspace() {
                       {runStats.timeoutRetries} · 拆批{' '}
                       {runStats.protocolSplits + runStats.payload413Splits + runStats.timeout504Splits}
                     </span>
+                  )}
+                  {runUsageSummary && (
+                    <span className="font-mono text-[0.75rem]">{runUsageSummary}</span>
                   )}
                 </div>
                 <span aria-hidden="true">{logsOpen ? '收起 ▲' : '展开 ▼'}</span>

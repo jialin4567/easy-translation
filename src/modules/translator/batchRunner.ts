@@ -3,6 +3,8 @@ import {
   completeLlmText,
   LlmChatMessage,
   LlmRequestError,
+  LlmUsage,
+  LlmUsageField,
 } from '@/lib/llm/llmClient';
 import {
   finalizeTranslatedText,
@@ -17,10 +19,158 @@ import {
   TranslationCacheEntry,
 } from './resumeStore';
 
+export interface LlmTextCallResult {
+  text: string;
+  usage?: LlmUsage;
+}
+
 export type LlmTextCaller = (
   messages: readonly LlmChatMessage[],
   signal?: AbortSignal,
-) => Promise<string>;
+) => Promise<string | LlmTextCallResult>;
+
+const LLM_USAGE_FIELDS: readonly LlmUsageField[] = [
+  'promptTokens',
+  'completionTokens',
+  'totalTokens',
+  'reasoningTokens',
+  'cachedTokens',
+];
+
+const NON_NEGATIVE_DECIMAL = /^\d+$/;
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
+
+function readExactUsageValue(value: unknown): bigint | undefined {
+  if (typeof value === 'string' && NON_NEGATIVE_DECIMAL.test(value)) {
+    return BigInt(value);
+  }
+  return undefined;
+}
+
+function readSafeUsageValue(value: unknown): bigint | undefined {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) {
+    return BigInt(value);
+  }
+  return undefined;
+}
+
+function formatUsageFieldValue(usage: LlmUsage, field: LlmUsageField): string | undefined {
+  const exact = usage.exactTotals?.[field];
+  if (typeof exact === 'string' && NON_NEGATIVE_DECIMAL.test(exact)) {
+    return exact;
+  }
+  const value = usage[field];
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? String(value)
+    : undefined;
+}
+
+function isPositiveUsageValue(value: string): boolean {
+  return !value.startsWith('-') && /[1-9]/.test(value);
+}
+
+/**
+ * 纯函数：逐批累加模型响应 usage（含 reasoningTokens / cachedTokens）。
+ * 仅累加非负安全整数；超过 Number.MAX_SAFE_INTEGER 时用 BigInt 计算精确十进制字符串写入
+ * exactTotals，绝不以舍入后的 number 充当精确累计值，也不原地修改调用方对象。
+ */
+export function accumulateLlmUsage(
+  acc: LlmUsage | undefined,
+  delta: LlmUsage | undefined,
+): LlmUsage | undefined {
+  const next: LlmUsage = {};
+  const exactTotals: Partial<Record<LlmUsageField, string>> = {};
+  let hasValue = false;
+  let hasExactTotals = false;
+  for (const field of LLM_USAGE_FIELDS) {
+    let fieldPresent = false;
+    let fieldTotal = 0n;
+    for (const source of [acc, delta]) {
+      if (!source) continue;
+      const exactValue = readExactUsageValue(source.exactTotals?.[field]);
+      if (exactValue !== undefined) {
+        fieldTotal += exactValue;
+        fieldPresent = true;
+        continue;
+      }
+      const safeValue = readSafeUsageValue(source[field]);
+      if (safeValue === undefined) continue;
+      fieldTotal += safeValue;
+      fieldPresent = true;
+    }
+    if (!fieldPresent) continue;
+    next[field] = Number(fieldTotal);
+    hasValue = true;
+    if (fieldTotal > MAX_SAFE_BIGINT) {
+      exactTotals[field] = fieldTotal.toString();
+      hasExactTotals = true;
+    }
+  }
+  if (hasExactTotals) next.exactTotals = exactTotals;
+  return hasValue ? next : undefined;
+}
+
+/**
+ * 将累计 usage 格式化为简洁的一行摘要；无任何 token 字段时返回 null。
+ * 若字段存在 exactTotals 则优先展示无损精确值；无主统计但明确上报 reasoning/cached（含 0）时
+ * 返回非空明细摘要且不虚构总计；存在主统计时仅附注 > 0 的明细。
+ */
+export function formatLlmUsageSummary(usage: LlmUsage | undefined): string | null {
+  if (!usage) return null;
+  const prompt = formatUsageFieldValue(usage, 'promptTokens');
+  const completion = formatUsageFieldValue(usage, 'completionTokens');
+  const total = formatUsageFieldValue(usage, 'totalTokens');
+  const reasoning = formatUsageFieldValue(usage, 'reasoningTokens');
+  const cached = formatUsageFieldValue(usage, 'cachedTokens');
+  const hasPrompt = prompt !== undefined;
+  const hasCompletion = completion !== undefined;
+
+  const parts: string[] = [];
+  if (hasPrompt || hasCompletion) {
+    parts.push(`输入 ${prompt ?? '-'} / 输出 ${completion ?? '-'}`);
+  }
+  if (total !== undefined) {
+    if (parts.length === 1 && hasPrompt !== hasCompletion) {
+      // 只有单边输入/输出时单独展示总计，避免误导为成对统计
+      parts.push(`总计 ${total}`);
+    } else if (parts.length === 1) {
+      parts[0] = `${parts[0]}（总计 ${total}）`;
+    } else {
+      parts.push(`总计 ${total}`);
+    }
+  }
+
+  const hasMainStats = parts.length > 0;
+  const reasoningShown = hasMainStats
+    ? reasoning !== undefined && isPositiveUsageValue(reasoning)
+      ? reasoning
+      : undefined
+    : reasoning;
+  const cachedShown = hasMainStats
+    ? cached !== undefined && isPositiveUsageValue(cached)
+      ? cached
+      : undefined
+    : cached;
+  if (!hasMainStats && reasoningShown === undefined && cachedShown === undefined) {
+    return null;
+  }
+
+  if (!hasMainStats) {
+    const details: string[] = [];
+    if (reasoningShown !== undefined) details.push(`思考 ${reasoningShown}`);
+    if (cachedShown !== undefined) details.push(`缓存命中 ${cachedShown}`);
+    return `Token: ${details.join(' · ')}`;
+  }
+
+  let summary = `Token: ${parts.join(' / ')}`;
+  if (reasoningShown !== undefined) {
+    summary += ` · 思考 ${reasoningShown}`;
+  }
+  if (cachedShown !== undefined) {
+    summary += ` · 缓存命中 ${cachedShown}`;
+  }
+  return summary;
+}
 
 export interface BatchRunLogEntry {
   id: number;
@@ -41,6 +191,8 @@ export interface BatchRunStats {
   protocolSplits: number;
   payload413Splits: number;
   timeout504Splits: number;
+  /** 本次运行所有成功模型请求累计的 token 用量（上游未返回 usage 时缺省） */
+  usage?: LlmUsage;
 }
 
 export interface RunTranslationOptions {
@@ -83,6 +235,8 @@ export interface RunTranslationResult {
   stats: BatchRunStats;
   aborted: boolean;
   fatalError?: string;
+  /** 与 stats.usage 相同的累计用量，便于调用方直接读取 */
+  usage?: LlmUsage;
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -174,7 +328,10 @@ export async function runTranslationBatches(
     options.callLlm ??
     (async (messages, signal) => {
       const res = await completeLlmText(options.llmConfig, messages, { signal });
-      return res.text;
+      return {
+        text: res.text,
+        ...(res.usage ? { usage: res.usage } : {}),
+      };
     });
 
   // 单文件内部取消控制器：某个 worker 遇到 401/403 等致命错误时，
@@ -326,6 +483,7 @@ export async function runTranslationBatches(
       // 并发槽严格只包住「单次 callLlm 网络调用」：无论成功/失败都在 finally 立即归还，
       // 绝不在退避 sleep 或递归折半 processIndices 期间持有槽位，避免 concurrency=1 死锁。
       let rawText = '';
+      let callUsage: LlmUsage | undefined;
       let callFailed = false;
       let callError: unknown;
       let releaseSlot: (() => void) | undefined;
@@ -334,12 +492,24 @@ export async function runTranslationBatches(
           releaseSlot = await acquireSlotWithAbort(options.acquireSlot, signal);
         }
         stats.apiCalls++;
-        rawText = await callLlm(prepared.messages, signal);
+        const callResult = await callLlm(prepared.messages, signal);
+        if (typeof callResult === 'string') {
+          rawText = callResult;
+        } else {
+          rawText = callResult.text;
+          callUsage = callResult.usage;
+        }
       } catch (caught) {
         callFailed = true;
         callError = caught;
       } finally {
         releaseSlot?.();
+      }
+
+      // 请求已成功返回时立即累计用量（即使随后协议校验失败需重试，本次 token 已实际消耗）。
+      if (!callFailed && callUsage) {
+        const nextUsage = accumulateLlmUsage(stats.usage, callUsage);
+        if (nextUsage) stats.usage = nextUsage;
       }
 
       if (callFailed) {
@@ -623,5 +793,6 @@ export async function runTranslationBatches(
     stats,
     aborted,
     fatalError,
+    ...(stats.usage ? { usage: stats.usage } : {}),
   };
 }

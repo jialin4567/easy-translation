@@ -41,14 +41,32 @@ export interface LlmCompleteOptions {
   temperature?: number;
   maxTokens?: number;
   signal?: AbortSignal;
-  proxyEndpoint?: string;
   fetchImpl?: typeof fetch;
+}
+
+export type LlmUsageField =
+  | 'promptTokens'
+  | 'completionTokens'
+  | 'totalTokens'
+  | 'reasoningTokens'
+  | 'cachedTokens';
+
+/** 从上游响应中提取的 token 用量（仅包含存在且合法的字段）。 */
+export interface LlmUsage {
+  promptTokens?: number;
+  completionTokens?: number;
+  totalTokens?: number;
+  reasoningTokens?: number;
+  cachedTokens?: number;
+  /** 某字段累计超过 Number.MAX_SAFE_INTEGER 时，以 BigInt 精确计算的无损十进制字符串。 */
+  exactTotals?: Partial<Record<LlmUsageField, string>>;
 }
 
 export interface LlmCompleteResult {
   text: string;
   raw?: unknown;
   latencyMs: number;
+  usage?: LlmUsage;
 }
 
 export function isResponsesEndpoint(url: string): boolean {
@@ -154,13 +172,16 @@ export function buildLlmPayload(
     payload.max_tokens = options.maxTokens;
   }
   if (options.lowLatencyMode === true) {
+    // 同时覆盖 OpenAI/Gemini 风格（reasoning_effort）与 Qwen/DeepSeek/GLM 等
+    // 支持 enable_thinking 的推理模型；不被支持时由下方 400 分级剥离重试兜底。
     payload.reasoning_effort = 'low';
+    payload.enable_thinking = false;
   }
   return payload;
 }
 
 /**
- * 估算经 `/api/llm-proxy` 发送的单次请求 JSON 字节大小（UTF-8）。
+ * 估算单次 LLM 请求 JSON 字节大小（UTF-8，含消息与低延迟等参数）。
  */
 export function estimateProxyRequestBytes(
   config: Pick<LlmConfig, 'apiUrl' | 'apiKey' | 'model' | 'temperature'> &
@@ -248,6 +269,54 @@ export function extractLlmResponseText(data: unknown): string {
   throw new LlmRequestError(502, 'INVALID_RESPONSE', '无法从模型响应中解析文本内容');
 }
 
+function readNonNegativeInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0
+    ? value
+    : undefined;
+}
+
+function readNestedNumber(container: unknown, key: string): number | undefined {
+  if (!container || typeof container !== 'object') return undefined;
+  return readNonNegativeInteger((container as Record<string, unknown>)[key]);
+}
+
+/**
+ * 提取 OpenAI Chat Completions / Responses API / 兼容中转站的 usage 字段。
+ * 仅接受非负安全整数；小数、负数、非有限值等异常值会被忽略，若无任何合法字段则返回 undefined。
+ */
+export function extractLlmUsage(data: unknown): LlmUsage | undefined {
+  if (!data || typeof data !== 'object') return undefined;
+  const root = data as Record<string, unknown>;
+  const usageRaw =
+    root.usage && typeof root.usage === 'object' && !Array.isArray(root.usage)
+      ? (root.usage as Record<string, unknown>)
+      : root;
+
+  const promptTokens =
+    readNonNegativeInteger(usageRaw.prompt_tokens) ??
+    readNonNegativeInteger(usageRaw.input_tokens);
+  const completionTokens =
+    readNonNegativeInteger(usageRaw.completion_tokens) ??
+    readNonNegativeInteger(usageRaw.output_tokens);
+  const totalTokens = readNonNegativeInteger(usageRaw.total_tokens);
+  const reasoningTokens =
+    readNestedNumber(usageRaw.completion_tokens_details, 'reasoning_tokens') ??
+    readNestedNumber(usageRaw.output_tokens_details, 'reasoning_tokens');
+  const cachedTokens =
+    readNestedNumber(usageRaw.prompt_tokens_details, 'cached_tokens') ??
+    readNestedNumber(usageRaw.input_tokens_details, 'cached_tokens') ??
+    readNonNegativeInteger(usageRaw.prompt_cache_hit_tokens) ??
+    readNonNegativeInteger(usageRaw.cache_read_input_tokens);
+
+  const usage: LlmUsage = {};
+  if (promptTokens !== undefined) usage.promptTokens = promptTokens;
+  if (completionTokens !== undefined) usage.completionTokens = completionTokens;
+  if (totalTokens !== undefined) usage.totalTokens = totalTokens;
+  if (reasoningTokens !== undefined) usage.reasoningTokens = reasoningTokens;
+  if (cachedTokens !== undefined) usage.cachedTokens = cachedTokens;
+  return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
 function isAbortError(error: unknown): boolean {
   if (!error || typeof error !== 'object') return false;
   const name = (error as { name?: unknown }).name;
@@ -281,17 +350,190 @@ function mapStatusToErrorCode(status: number): LlmErrorCode {
   return 'UPSTREAM_ERROR';
 }
 
-/**
- * 低延迟模式零风险降级判定：仅当 HTTP 400 且错误体明确指向未知/不支持参数时才剥离重试。
- */
-function isUnsupportedReasoningEffortError(status: number, bodyText: string): boolean {
-  if (status !== 400) return false;
-  // 只在错误体明确指向「推理参数本身不受支持」时触发降级重试：
-  // 绝不因为裸词 invalid / unknown 把 invalid_request_error、模型名错误、上下文超长等
-  // 真实 400 误判为可剥离参数，从而发起第二次必然失败的请求。
-  return /reasoning_effort|reasoning|extra_forbidden|unknown[ _-]?(?:field|parameter)|unrecognized request argument|unexpected[ _-]?field|unsupported[ _-]?(?:parameter|field|value)/i.test(
-    bodyText,
+const REASONING_PAYLOAD_KEYS = [
+  'reasoning_effort',
+  'enable_thinking',
+  'reasoning',
+] as const;
+
+type ReasoningPayloadKey = (typeof REASONING_PAYLOAD_KEYS)[number];
+
+function getPresentReasoningPayloadKeys(
+  payload: Record<string, unknown>,
+): ReasoningPayloadKey[] {
+  return REASONING_PAYLOAD_KEYS.filter((key) =>
+    Object.prototype.hasOwnProperty.call(payload, key),
   );
+}
+
+interface ReasoningRejectionMatch {
+  matched: boolean;
+  specificKeys: ReasoningPayloadKey[];
+}
+
+const ENABLE_THINKING_TOKEN = /enable[_-]?thinking/i;
+const REASONING_EFFORT_TOKEN = /reasoning[_-]?effort/i;
+// 独立 reasoning（含 reasoning.effort / reasoning-effort），排除 reasoning_effort 与 reasoning-preview 等模型名。
+const STANDALONE_REASONING_TOKEN =
+  /(?<![A-Za-z0-9_-])reasoning(?:[.-]\s*effort)?(?![A-Za-z0-9_-])/i;
+
+const REASONING_KEY_TOKEN_PATTERNS: ReadonlyArray<{
+  key: ReasoningPayloadKey;
+  token: RegExp;
+}> = [
+  { key: 'enable_thinking', token: ENABLE_THINKING_TOKEN },
+  { key: 'reasoning_effort', token: REASONING_EFFORT_TOKEN },
+  { key: 'reasoning', token: STANDALONE_REASONING_TOKEN },
+];
+
+const REJECTION_BEFORE_TOKEN =
+  /(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)\s+(?:request\s+)?(?:parameters?|arguments?|fields?)(?:\s+supplied)?\s*(?:[:=]|is)?\s*['"`[]?\s*)$/i;
+
+const REJECTION_AFTER_TOKEN =
+  /^['"`\]]?\s*(?:(?:is\s+)?not\s+(?:a\s+)?(?:supported|allowed|permitted|accepted|recognized|valid|disallowed)|(?:is\s+)?(?:unsupported|unrecognized|disallowed)|is\s+an?\s+(?:unknown|unrecognized|unsupported|invalid|unexpected)\s+(?:parameter|argument|field))\b/i;
+
+function tokenAdjacentToRejection(text: string, token: RegExp): boolean {
+  const globalFlags = token.flags.includes('g') ? token.flags : `${token.flags}g`;
+  const globalToken = new RegExp(token.source, globalFlags);
+  for (const match of text.matchAll(globalToken)) {
+    const start = match.index ?? 0;
+    const end = start + match[0].length;
+    const before = text.slice(Math.max(0, start - 80), start);
+    const after = text.slice(end, end + 80);
+    if (REJECTION_BEFORE_TOKEN.test(before) || REJECTION_AFTER_TOKEN.test(after)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function stripParentheticalRemarks(text: string): string {
+  let current = text;
+  let previous: string;
+  do {
+    previous = current;
+    current = current.replace(/\([^()]*\)|（[^（）]*）/g, ' ');
+  } while (current !== previous);
+  return current;
+}
+
+function reasoningKeyFromStructuredPath(rawPath: string): ReasoningPayloadKey | null {
+  const normalized = rawPath.trim().toLowerCase();
+  const path = normalized.startsWith('body.')
+    ? normalized.slice('body.'.length)
+    : normalized;
+  if (path === 'enable_thinking') return 'enable_thinking';
+  if (path === 'reasoning_effort') return 'reasoning_effort';
+  if (path === 'reasoning' || path === 'reasoning.effort') return 'reasoning';
+  return null;
+}
+
+interface ParsedErrorBody {
+  paramPaths: string[];
+  messageText: string;
+}
+
+/**
+ * 解析上游 JSON 错误体：优先提取结构化参数路径（error.param / detail[].loc 等），
+ * 同时收集人类可读错误消息供纯文本回退判定；非 JSON 时整体按纯文本处理。
+ */
+function parseErrorBody(bodyText: string): ParsedErrorBody {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(bodyText);
+  } catch {
+    return { paramPaths: [], messageText: bodyText };
+  }
+
+  const paramPaths: string[] = [];
+  const messages: string[] = [];
+  const visit = (value: unknown, depth: number): void => {
+    if (depth > 4) return;
+    if (typeof value === 'string') {
+      if (value.trim()) messages.push(value.trim());
+      return;
+    }
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item, depth + 1);
+      return;
+    }
+    if (!value || typeof value !== 'object') return;
+    const obj = value as Record<string, unknown>;
+    if (typeof obj.param === 'string' && obj.param.trim()) {
+      paramPaths.push(obj.param.trim());
+    }
+    if (Array.isArray(obj.loc)) {
+      const loc = obj.loc
+        .filter(
+          (part): part is string | number =>
+            typeof part === 'string' || typeof part === 'number',
+        )
+        .map(String);
+      if (loc.length > 0) paramPaths.push(loc.join('.'));
+    }
+    if (typeof obj.msg === 'string' && obj.msg.trim()) messages.push(obj.msg.trim());
+    if (typeof obj.message === 'string' && obj.message.trim()) {
+      messages.push(obj.message.trim());
+    }
+    if (typeof obj.error === 'string' && obj.error.trim()) {
+      messages.push(obj.error.trim());
+    } else if (obj.error !== undefined) {
+      visit(obj.error, depth + 1);
+    }
+    if (obj.detail !== undefined) visit(obj.detail, depth + 1);
+    if (obj.details !== undefined) visit(obj.details, depth + 1);
+  };
+  visit(parsed, 0);
+  return { paramPaths, messageText: messages.join('\n') };
+}
+
+/**
+ * 低延迟模式 400 分级降级判定：仅当 HTTP 400 且错误体明确指向推理参数被拒时才返回对应字段。
+ * - 存在结构化参数路径（error.param / detail[].loc）时仅按完整精确路径判定，绝不回退正文文本；
+ * - 仅当完全无结构化路径时，才先剥离括号旁述、再对错误消息做“拒绝语义 + 参数名邻近绑定”的纯文本判定；
+ * - 无关 400（如 Unknown parameter: temperature、Model reasoning-preview not found）
+ *   或仅泛化的 invalid_request_error 绝不返回任何字段。
+ */
+function detectRejectedReasoningFields(
+  status: number,
+  bodyText: string,
+): ReasoningRejectionMatch {
+  if (status !== 400) return { matched: false, specificKeys: [] };
+
+  const { paramPaths, messageText } = parseErrorBody(bodyText);
+  const specificKeys: ReasoningPayloadKey[] = [];
+  const addKey = (key: ReasoningPayloadKey): void => {
+    if (!specificKeys.includes(key)) specificKeys.push(key);
+  };
+
+  if (paramPaths.length > 0) {
+    let hasUnrelatedPath = false;
+    for (const path of paramPaths) {
+      const key = reasoningKeyFromStructuredPath(path);
+      if (key) addKey(key);
+      else hasUnrelatedPath = true;
+    }
+    if (hasUnrelatedPath) return { matched: false, specificKeys: [] };
+    return { matched: specificKeys.length > 0, specificKeys };
+  }
+
+  const text = stripParentheticalRemarks(messageText).trim();
+  if (text) {
+    for (const { key, token } of REASONING_KEY_TOKEN_PATTERNS) {
+      if (tokenAdjacentToRejection(text, token)) addKey(key);
+    }
+  }
+
+  return {
+    matched: specificKeys.length > 0,
+    specificKeys,
+  };
+}
+
+function throwIfAborted(signal?: AbortSignal): void {
+  if (signal?.aborted) {
+    throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+  }
 }
 
 interface TauriLlmRequest {
@@ -339,7 +581,7 @@ function mapTauriLlmError(error: unknown): LlmRequestError {
       return new LlmRequestError(
         status,
         code,
-        message || `桌面端代理请求失败（${rustCode || status}）`,
+        message || `桌面端请求失败（${rustCode || status}）`,
       );
     }
   }
@@ -349,12 +591,12 @@ function mapTauriLlmError(error: unknown): LlmRequestError {
       : typeof error === 'string'
         ? error
         : '未知错误';
-  return new LlmRequestError(0, 'NETWORK_ERROR', `请求本地代理失败：${detail}`);
+  return new LlmRequestError(0, 'NETWORK_ERROR', `请求桌面端网络通道失败：${detail}`);
 }
 
 function parseTauriLlmResponse(raw: unknown): TauriLlmResponse {
   if (!raw || typeof raw !== 'object') {
-    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端代理返回了非法响应');
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端请求通道返回了非法响应');
   }
   const obj = raw as {
     status?: unknown;
@@ -363,7 +605,7 @@ function parseTauriLlmResponse(raw: unknown): TauriLlmResponse {
     retryAfter?: unknown;
   };
   if (typeof obj.status !== 'number' || typeof obj.body !== 'string') {
-    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端代理返回了非法响应');
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '桌面端请求通道返回了非法响应');
   }
   // 与 Fetch Response.text() 一致：剥离单个前导 UTF-8 BOM。
   const body = obj.body.startsWith('\uFEFF') ? obj.body.slice(1) : obj.body;
@@ -387,8 +629,9 @@ function createLlmRequestId(): string {
 }
 
 /**
- * 通过 Tauri IPC 调用 Rust 版 LLM 反向代理，支持请求前/请求中 AbortSignal 取消。
- * 取消时前端立即以 ABORTED 拒绝，并 best-effort 通知 Rust 侧中止正在进行的上游请求。
+ * 通过 Tauri IPC 调用 Rust 统一 LLM 请求通道（统一执行全局代理、超时与取消），
+ * 支持请求前/请求中 AbortSignal 取消；取消时前端立即以 ABORTED 拒绝，
+ * 并 best-effort 通知 Rust 侧中止正在进行的上游请求。
  */
 async function invokeTauriLlmRequest(
   request: TauriLlmRequest,
@@ -473,6 +716,7 @@ export async function completeLlmText(
   });
 
   const startedAt = Date.now();
+  const isDesktopRuntime = isTauriRuntime();
 
   type LlmTransportResponse = Pick<Response, 'ok' | 'status' | 'headers'>;
 
@@ -480,10 +724,11 @@ export async function completeLlmText(
     response: LlmTransportResponse;
     responseText: string;
   }> => {
-    if (config.connectionMode !== 'direct' && isTauriRuntime()) {
-      if (options.signal?.aborted) {
-        throw new LlmRequestError(0, 'ABORTED', '请求已取消');
-      }
+    // 首发与每次重试统一在入口检查取消状态，避免取消后继续发起请求。
+    throwIfAborted(options.signal);
+
+    // 桌面端始终走 Rust 统一请求通道（统一执行全局代理、超时与取消）。
+    if (isDesktopRuntime) {
       let tauriResponse: TauriLlmResponse;
       try {
         const apiKey = config.apiKey.trim();
@@ -502,6 +747,7 @@ export async function completeLlmText(
         }
         throw mapTauriLlmError(error);
       }
+      throwIfAborted(options.signal);
       const responseHeaders: Record<string, string> = {};
       if (tauriResponse.contentType) {
         responseHeaders['content-type'] = tauriResponse.contentType;
@@ -519,39 +765,24 @@ export async function completeLlmText(
       };
     }
 
+    // 非 Tauri 预览环境（如纯浏览器开发预览）：退回标准 fetch 直接请求目标端点。
     let response: Response;
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+    const apiKey = config.apiKey.trim();
+    if (apiKey) {
+      headers.Authorization = `Bearer ${apiKey}`;
+    }
 
     try {
-      if (config.connectionMode === 'direct') {
-        const headers: Record<string, string> = {
-          'Content-Type': 'application/json',
-          Accept: 'application/json',
-        };
-        if (config.apiKey.trim()) {
-          headers.Authorization = `Bearer ${config.apiKey.trim()}`;
-        }
-        response = await fetchFn(targetUrl, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify(payload),
-          signal: options.signal,
-        });
-      } else {
-        const proxyUrl = options.proxyEndpoint ?? '/api/llm-proxy';
-        response = await fetchFn(proxyUrl, {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            Accept: 'application/json',
-          },
-          body: JSON.stringify({
-            targetUrl,
-            apiKey: config.apiKey.trim(),
-            payload,
-          }),
-          signal: options.signal,
-        });
-      }
+      response = await fetchFn(targetUrl, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(payload),
+        signal: options.signal,
+      });
     } catch (error) {
       if (isAbortError(error) || options.signal?.aborted) {
         throw new LlmRequestError(0, 'ABORTED', '请求已取消');
@@ -560,9 +791,7 @@ export async function completeLlmText(
       throw new LlmRequestError(
         0,
         'NETWORK_ERROR',
-        config.connectionMode === 'direct'
-          ? `浏览器直连失败（可能是跨域 CORS 限制或网络不可达）：${detail}`
-          : `请求本地代理失败：${detail}`,
+        `预览环境请求失败（桌面端请使用应用内统一请求与全局代理，避免浏览器跨域与网络限制）：${detail}`,
       );
     }
 
@@ -579,26 +808,36 @@ export async function completeLlmText(
       throw new LlmRequestError(0, 'NETWORK_ERROR', `读取上游响应失败：${detail}`);
     }
 
+    // 即使 fetchImpl 忽略 signal，读体完成后的取消也必须立即生效，不再处理响应或重试。
+    throwIfAborted(options.signal);
     return { response, responseText };
   };
 
   let { response, responseText } = await sendRequest();
+  throwIfAborted(options.signal);
 
-  // 零风险自动降级：中转站不认识 reasoning_effort 时剥离该字段并立刻重试一次，
-  // 绝不因为低延迟开关导致翻译失败。
-  const hasLowLatencyField =
-    Object.prototype.hasOwnProperty.call(payload, 'reasoning_effort') ||
-    Object.prototype.hasOwnProperty.call(payload, 'reasoning');
-  if (
-    config.lowLatencyMode === true &&
-    !response.ok &&
-    hasLowLatencyField &&
-    isUnsupportedReasoningEffortError(response.status, responseText)
-  ) {
-    // /chat/completions 是顶层 reasoning_effort，/responses 是 reasoning.effort，两者都要能剥离。
-    delete payload.reasoning_effort;
-    delete payload.reasoning;
-    ({ response, responseText } = await sendRequest());
+  // 低延迟参数零风险自动降级（最多两轮、每轮仅剥离 payload 中实际存在且明确被拒的字段）：
+  // - 错误仍指向已剥离字段或指向无关参数时，交集为空，直接返回本次上游 400，绝不重试；
+  // - 只有明确指出剩余推理参数被拒时才继续下一轮剥离（硬上限 2 次重试）。
+  if (config.lowLatencyMode === true && !response.ok && response.status === 400) {
+    for (let round = 0; round < 2; round += 1) {
+      throwIfAborted(options.signal);
+      const presentKeys = getPresentReasoningPayloadKeys(payload);
+      if (presentKeys.length === 0) break;
+      const rejection = detectRejectedReasoningFields(response.status, responseText);
+      if (!rejection.matched) break;
+
+      const keysToStrip = presentKeys.filter((key) =>
+        rejection.specificKeys.includes(key),
+      );
+      if (keysToStrip.length === 0) break;
+      for (const key of keysToStrip) {
+        delete payload[key];
+      }
+      ({ response, responseText } = await sendRequest());
+      throwIfAborted(options.signal);
+      if (response.ok || response.status !== 400) break;
+    }
   }
 
   if (!response.ok) {
@@ -618,10 +857,12 @@ export async function completeLlmText(
   }
 
   const text = extractLlmResponseText(data);
+  const usage = extractLlmUsage(data);
   return {
     text,
     raw: data,
     latencyMs: Date.now() - startedAt,
+    ...(usage ? { usage } : {}),
   };
 }
 

@@ -306,6 +306,21 @@ fn llm_cancel(state: State<'_, AppState>, request_id: String) -> bool {
 }
 
 #[tauri::command]
+fn llm_get_proxy_settings(
+    state: State<'_, AppState>,
+) -> subtitle_core::llm::LlmProxySettingsView {
+    state.llm.proxy_settings_view()
+}
+
+#[tauri::command]
+async fn llm_update_proxy_settings(
+    state: State<'_, AppState>,
+    patch: subtitle_core::llm::LlmProxySettingsUpdate,
+) -> Result<subtitle_core::llm::LlmProxySettingsView, String> {
+    state.llm.update_proxy_settings_intent(patch).await
+}
+
+#[tauri::command]
 async fn pgs_capabilities(state: State<'_, AppState>) -> Result<PgsCapabilities, PgsApiError> {
     Ok(state.pgs.capabilities().await)
 }
@@ -442,7 +457,8 @@ pub fn run() {
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| PathBuf::from("."));
             let pgs = Arc::new(PgsJobManager::for_app(paths.clone(), exe_dir));
-            let llm = LlmClient::from_env();
+            let llm_timeout = subtitle_core::llm::timeout_from_env();
+            let llm = LlmClient::with_paths(paths.clone(), llm_timeout);
             let app_version = app.package_info().version.to_string();
             let mcp = Arc::new(McpServerManager::new(McpContext {
                 app_version,
@@ -491,6 +507,8 @@ pub fn run() {
             read_font_file,
             llm_request,
             llm_cancel,
+            llm_get_proxy_settings,
+            llm_update_proxy_settings,
             pgs_capabilities,
             pgs_check_fonts,
             pgs_create_job,

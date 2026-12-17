@@ -6,7 +6,6 @@ import {
   LLM_PROFILES_STORAGE_KEY,
   LLM_PROVIDER_PRESETS,
   LlmConfig,
-  LlmConnectionMode,
   LlmProfile,
   LlmProfileStore,
   LlmProviderId,
@@ -317,17 +316,13 @@ function validateLlmConfigStrict(raw: unknown, label: string): LlmConfig {
   if (!isLlmProviderId(providerId)) {
     fail(`${label}的服务商（providerId）不合法：${String(providerId)}。`);
   }
-  const connectionMode = config.connectionMode;
-  if (connectionMode !== 'proxy' && connectionMode !== 'direct') {
-    fail(`${label}的连接模式（connectionMode）必须是 proxy 或 direct。`);
-  }
+  // 旧版本备份可能附带 connectionMode（proxy/direct），桌面端统一请求通道后忽略该字段，不校验也不回写。
 
   return {
     providerId,
     apiUrl: requireNonEmptyString(config.apiUrl, `${label}的接口地址 apiUrl`),
     apiKey: requireString(config.apiKey, `${label}的 API Key`),
     model: requireNonEmptyString(config.model, `${label}的模型 model`),
-    connectionMode: connectionMode as LlmConnectionMode,
     temperature: requireFiniteNumber(config.temperature, `${label}的 temperature`, 0, 2),
     maxTokens: requireFiniteNumber(config.maxTokens, `${label}的 maxTokens`, 0, 1_000_000, true),
     sendSystemPrompt: requireBoolean(config.sendSystemPrompt, `${label}的 sendSystemPrompt`),

@@ -8,8 +8,6 @@ export type LlmProviderId =
   | 'lmstudio'
   | 'custom';
 
-export type LlmConnectionMode = 'proxy' | 'direct';
-
 export interface LlmProviderPreset {
   id: LlmProviderId;
   label: string;
@@ -25,7 +23,6 @@ export interface LlmConfig {
   apiUrl: string;
   apiKey: string;
   model: string;
-  connectionMode: LlmConnectionMode;
   temperature: number;
   /** 单次响应最大输出 tokens；0 表示不限制（使用服务商默认） */
   maxTokens: number;
@@ -54,7 +51,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://api.deepseek.com/v1/chat/completions',
     defaultModel: 'deepseek-chat',
     requiresApiKey: true,
-    note: '内置公网白名单已默认放行',
+    note: '由桌面端统一发起请求，可在全局代理设置中切换直连、系统代理或自定义代理',
   },
   {
     id: 'openrouter',
@@ -63,7 +60,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://openrouter.ai/api/v1/chat/completions',
     defaultModel: 'google/gemini-2.5-flash',
     requiresApiKey: true,
-    note: '内置公网白名单已默认放行',
+    note: '由桌面端统一发起请求，可在全局代理设置中切换直连、系统代理或自定义代理',
   },
   {
     id: 'gemini',
@@ -72,7 +69,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://generativelanguage.googleapis.com/v1beta/openai/chat/completions',
     defaultModel: 'gemini-2.5-flash',
     requiresApiKey: true,
-    note: '使用 Gemini OpenAI 兼容端点，内置白名单已默认放行',
+    note: '使用 Gemini OpenAI 兼容端点，由桌面端统一发起请求并遵循全局代理设置',
   },
   {
     id: 'openai',
@@ -81,7 +78,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://api.openai.com/v1/chat/completions',
     defaultModel: 'gpt-4o-mini',
     requiresApiKey: true,
-    note: '内置公网白名单已默认放行',
+    note: '由桌面端统一发起请求，可在全局代理设置中切换直连、系统代理或自定义代理',
   },
   {
     id: 'siliconflow',
@@ -90,7 +87,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://api.siliconflow.cn/v1/chat/completions',
     defaultModel: 'deepseek-ai/DeepSeek-V3',
     requiresApiKey: true,
-    note: '内置公网白名单已默认放行',
+    note: '由桌面端统一发起请求，可在全局代理设置中切换直连、系统代理或自定义代理',
   },
   {
     id: 'ollama',
@@ -99,7 +96,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'http://127.0.0.1:11434/v1/chat/completions',
     defaultModel: 'qwen2.5:14b',
     requiresApiKey: false,
-    note: '走服务端代理时需将 host:port 加入 ALLOWED_LOCAL_LLM_HOSTS；本地模型建议设置最大输出 tokens 2048-4096',
+    note: '本地模型由桌面端统一发起请求，遵循全局代理设置；建议设置最大输出 tokens 2048-4096',
   },
   {
     id: 'lmstudio',
@@ -108,7 +105,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'http://127.0.0.1:1234/v1/chat/completions',
     defaultModel: 'local-model',
     requiresApiKey: false,
-    note: '走服务端代理时需将 host:port 加入 ALLOWED_LOCAL_LLM_HOSTS；开启 CORS 时也可切换直连',
+    note: '本地模型由桌面端统一发起请求，遵循全局代理设置；建议按需设置最大输出 tokens',
   },
   {
     id: 'custom',
@@ -117,7 +114,7 @@ export const LLM_PROVIDER_PRESETS: readonly LlmProviderPreset[] = [
     apiUrl: 'https://api.openai.com/v1/chat/completions',
     defaultModel: 'gpt-4o-mini',
     requiresApiKey: true,
-    note: '走服务端代理时需在环境变量 ALLOWED_PUBLIC_LLM_HOSTS 中配置对应域名',
+    note: '由桌面端统一发起请求，可在全局代理设置中配置自定义代理地址与凭据',
   },
 ] as const;
 
@@ -139,7 +136,6 @@ export function createDefaultLlmConfig(providerId: LlmProviderId = 'deepseek'): 
     apiUrl: preset.apiUrl,
     apiKey: '',
     model: preset.defaultModel,
-    connectionMode: 'proxy',
     temperature: 0.3,
     maxTokens: 0,
     sendSystemPrompt: true,
@@ -163,7 +159,6 @@ export function sanitizeLlmConfig(raw: Partial<LlmConfig> | undefined, fallback:
   const providerId: LlmProviderId = LLM_PROVIDER_PRESETS.some((p) => p.id === raw.providerId)
     ? (raw.providerId as LlmProviderId)
     : fallback.providerId;
-  const connectionMode: LlmConnectionMode = raw.connectionMode === 'direct' ? 'direct' : 'proxy';
   const temp =
     typeof raw.temperature === 'number' && Number.isFinite(raw.temperature)
       ? Math.min(2, Math.max(0, raw.temperature))
@@ -182,7 +177,6 @@ export function sanitizeLlmConfig(raw: Partial<LlmConfig> | undefined, fallback:
     apiUrl: typeof raw.apiUrl === 'string' && raw.apiUrl.trim() ? raw.apiUrl : fallback.apiUrl,
     apiKey: typeof raw.apiKey === 'string' ? raw.apiKey : '',
     model: typeof raw.model === 'string' && raw.model.trim() ? raw.model : fallback.model,
-    connectionMode,
     temperature: temp,
     maxTokens,
     sendSystemPrompt,
@@ -262,8 +256,18 @@ export function loadLlmProfileStore(): LlmProfileStore {
 export function saveLlmProfileStore(store: LlmProfileStore): void {
   if (typeof window === 'undefined') return;
   try {
-    window.localStorage.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify(store));
-    const active = getActiveLlmProfile(store);
+    // 只持久化白名单字段：旧版遗留字段或运行时附加的代理凭据绝不落入模型方案。
+    const defaultConfig = createDefaultLlmConfig();
+    const sanitizedStore: LlmProfileStore = {
+      activeProfileId: store.activeProfileId,
+      profiles: store.profiles.map((profile) => ({
+        id: profile.id,
+        name: profile.name,
+        config: sanitizeLlmConfig(profile.config, defaultConfig),
+      })),
+    };
+    window.localStorage.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify(sanitizedStore));
+    const active = getActiveLlmProfile(sanitizedStore);
     window.localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(active.config));
   } catch {
     // ignore storage quota errors
@@ -305,19 +309,23 @@ export function clearLlmConfig(): LlmConfig {
 }
 
 /**
- * 仅复制服务商连接信息（服务商类型、接口地址、API Key、连接方式），
- * 严格保留目标配置自身的模型、温度、最大输出与 system 提示词设置。
+ * 仅复制服务商连接信息（服务商类型、接口地址、API Key），
+ * 严格保留目标配置自身的模型、温度、最大输出与 system 提示词设置；
+ * 显式重建字段，确保旧配置中已废弃的连接模式字段不会被展开回写。
  */
 export function applyLlmConnectionOnly(
   target: LlmConfig,
-  source: Pick<LlmConfig, 'providerId' | 'apiUrl' | 'apiKey' | 'connectionMode'>,
+  source: Pick<LlmConfig, 'providerId' | 'apiUrl' | 'apiKey'>,
 ): LlmConfig {
   return {
-    ...target,
     providerId: source.providerId,
     apiUrl: source.apiUrl,
     apiKey: source.apiKey,
-    connectionMode: source.connectionMode,
+    model: target.model,
+    temperature: target.temperature,
+    maxTokens: target.maxTokens,
+    sendSystemPrompt: target.sendSystemPrompt,
+    ...(target.lowLatencyMode === true ? { lowLatencyMode: true } : {}),
   };
 }
 
@@ -374,7 +382,7 @@ export function saveCleanerLlmConfig(config: LlmConfig): LlmConfig {
 }
 
 /**
- * 将清理页当前连接信息（中转站地址 / API Key / 连接方式 / 服务商类型）
+ * 将清理页当前连接信息（中转站地址 / API Key / 服务商类型）
  * 套用到翻译页当前激活方案，保留翻译页原模型与全部采样参数。
  */
 export function applyCleanerConnectionToTranslatorActive(source?: LlmConfig): LlmProfileStore {

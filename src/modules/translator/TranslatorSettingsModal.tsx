@@ -1,5 +1,6 @@
 'use client';
 
+import { LlmProxySettingsSection } from '@/components/LlmProxySettingsSection';
 import { createId } from '@/lib/id';
 import { useEffect, useRef, useState } from 'react';
 import {
@@ -595,7 +596,7 @@ export function TranslatorSettingsModal({
                     type="button"
                     disabled={isRunning}
                     onClick={handleApplyCleanerConnection}
-                    title="仅同步清理审阅页的服务商类型、中转站地址、API Key 与连接方式，保留当前翻译模型与采样参数"
+                    title="仅同步清理审阅页的服务商类型、中转站地址与 API Key，保留当前翻译模型与采样参数"
                     className="rounded-md border border-accent/45 bg-[var(--panel)] px-2.5 py-1 text-[0.75rem] text-accent hover:bg-accent-dim disabled:opacity-45"
                   >
                     从清理审阅套用中转站/Key
@@ -603,47 +604,9 @@ export function TranslatorSettingsModal({
                 </div>
               </div>
 
-              {/* 连接模式 + 接口地址 + 模型名 + API Key */}
+              {/* 接口地址 + 模型名 + API Key */}
               <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
-                <div>
-                  <label className="mb-1.5 block text-[0.8125rem] font-medium text-[var(--text-dim)]">
-                    连接模式
-                  </label>
-                  <div className="grid grid-cols-2 gap-1.5 rounded-lg border border-[var(--border)] bg-[var(--elevated)] p-1">
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() =>
-                        updateActiveConfig((prev) => ({ ...prev, connectionMode: 'proxy' }))
-                      }
-                      className={[
-                        'rounded-md py-1.5 text-[0.8125rem] font-medium transition-colors',
-                        activeConfig.connectionMode === 'proxy'
-                          ? 'bg-accent text-accent-ink'
-                          : 'text-[var(--text-dim)] hover:text-[var(--text)]',
-                      ].join(' ')}
-                    >
-                      服务端安全代理（推荐）
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isRunning}
-                      onClick={() =>
-                        updateActiveConfig((prev) => ({ ...prev, connectionMode: 'direct' }))
-                      }
-                      className={[
-                        'rounded-md py-1.5 text-[0.8125rem] font-medium transition-colors',
-                        activeConfig.connectionMode === 'direct'
-                          ? 'bg-accent text-accent-ink'
-                          : 'text-[var(--text-dim)] hover:text-[var(--text)]',
-                      ].join(' ')}
-                    >
-                      浏览器直连
-                    </button>
-                  </div>
-                </div>
-
-                <div>
+                <div className="md:col-span-2">
                   <label className="mb-1.5 block text-[0.8125rem] font-medium text-[var(--text-dim)]">
                     模型名称
                   </label>
@@ -710,6 +673,9 @@ export function TranslatorSettingsModal({
                   </div>
                 </div>
               </div>
+
+              {/* 桌面端全局统一代理设置（翻译与 AI 审阅共用） */}
+              <LlmProxySettingsSection />
 
               {/* 生成参数：温度 + 最大输出 tokens + 发送 system 提示词开关 */}
               <div className="grid grid-cols-1 gap-4 rounded-xl border border-[var(--border)] bg-[var(--elevated)] p-4 md:grid-cols-2">
@@ -804,9 +770,11 @@ export function TranslatorSettingsModal({
                       低延迟模式（降低模型思考耗时）
                     </div>
                     <p className="mt-0.5 text-[0.75rem] leading-relaxed text-[var(--text-dim)]">
-                      开启后向 OpenAI 兼容端点附带{' '}
-                      <code className="font-mono">reasoning_effort: low</code>
-                      ，尽量跳过深度思考以加快翻译。若中转站不支持该参数，会自动剥离并立即重试一次，不会导致翻译失败。
+                      开启后会尝试发送{' '}
+                      <code className="font-mono">reasoning_effort: low</code> 与{' '}
+                      <code className="font-mono">enable_thinking: false</code>
+                      （/responses 端点使用 <code className="font-mono">reasoning.effort: low</code>
+                      ），尽量跳过深度思考以加快翻译。若上游不兼容对应参数，会自动剥离被拒字段并降级重试，不会导致翻译失败。
                     </p>
                   </div>
                   <button

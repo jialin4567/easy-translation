@@ -5,28 +5,38 @@
 ### 今日已完成
 
 - **仓库与 `.git` 权限修复**
-  - 修复 `.git` 及工作区异常 `000` 权限（属主/执行位），恢复 `git status` / `git log` / 提交正常运作。
-- **`v1.0.1` 待办 ①：窗口标题栏动态版本号**
-  - `src-tauri/src/lib.rs` 统一由 `app.package_info().version` 生成 `字幕大师 vX.Y.Z` 作为主窗口标题，并同步至 `app_info.version`，去掉硬编码版本来源；补充标题格式化单测，已通过单测与交叉审查。
-- **`v1.0.1` 待办 ②：`mkvtool` 动态热检测与跨平台指引**
-  - `src-tauri/crates/subtitle-core/src/pgs/{config,engine,manager}.rs` 实现免重启热扫描：`PgsEngineConfig::resolve_mkvtool_bin_now()` 在能力检测（`pgs_capabilities`）与渲染执行时实时重扫 `exe_dir` 与 `bin/`；支持官方 `mkvtool-osx-arm64` / `mkvtool-osx-amd64` 命名，并在双架构文件共存时按本机 target 架构优先匹配，显式 `MKVTOOL_BIN` 覆盖仍最高优先。
+  - 修复 `.git` 及工作区异常 `000` 权限，恢复 `git status` / `git log` / 提交正常运作（注意挂载文件系统新建 `.git` 对象偶发 `000` 权限，后续如遇 git 报权限错误可先 `find .git -type f ! -perm -u+r -exec chmod u+rw {} +`）。
+- **`v1.0.1` 待办 ①：窗口标题栏动态版本号**（Commit `badce66`）
+  - `src-tauri/src/lib.rs` 统一由 `app.package_info().version` 生成 `字幕大师 vX.Y.Z` 作为主窗口标题，并同步至 `app_info.version`，去掉硬编码版本来源；已通过单测与交叉审查。
+- **`v1.0.1` 待办 ②：`mkvtool` 动态热检测与跨平台指引**（Commit `badce66`）
+  - `src-tauri/crates/subtitle-core/src/pgs/{config,engine,manager}.rs` 实现免重启热扫描：`PgsEngineConfig::resolve_mkvtool_bin_now()` 在能力检测（`pgs_capabilities`）与渲染执行时实时重扫 `exe_dir` 与 `bin/`；支持官方 `mkvtool-osx-arm64` / `mkvtool-osx-amd64` 命名，并在双架构文件共存时按本机 target 架构优先匹配。
   - `src/modules/ass-to-pgs/components/MkvtoolHelp.tsx` 补齐 Windows / macOS / Linux 以及 Web / Docker 形态的说明指引。
-  - 91 项 Rust 测试与 `tsc` / `eslint` 全通过。
-- **翻译模块与 LLM 请求只读核查**（`src/lib/llm/llmClient.ts`、`src/lib/llm/configStore.ts`、`src/modules/translator/protocol.ts`、`src/modules/translator/resumeStore.ts`、`src/modules/translator/batchRunner.ts`、`src-tauri/crates/subtitle-core/src/llm.rs`）：
-  - **批量与时间轴剔除**：已符合最佳实践（默认 20 条/批，范围 `1..100`，上文参考 3 条，并发 3；完全不发时间轴/文件名/批次号，内联标签占位保护）。
-  - **Prompt Caching 友好度**：`system` 消息顺序固定（风格提示词 → 语言方向 → 固定输出协议 → 术语表），动态内容均在 `user` 消息，跨批前缀严格逐字一致，天然利于自动前缀缓存；暂未支持显式 `cache_control`、无首批预热、未统计 `cached_tokens`。
-  - **思考模式与 `usage` 统计**：已有 `lowLatencyMode`（默认 `false`，开启发 `reasoning_effort: 'low'` / `reasoning: { effort: 'low' }`，400 自动剥离重试）；暂未覆盖 `enable_thinking: false` / `none` 档位，且未读取/展示响应 `usage`（含 `reasoning_tokens`、`cached_tokens`）。
+- **`v1.0.1` 待办 ③：桌面端本机 HTTP MCP 服务（全量暴露）**（Commit `7ac869e`）
+  - 新增纯 Rust 字幕清理与 SRT→ASS 核心模块 `src-tauri/crates/subtitle-core/src/subtitle.rs`（含安全 SDH 清理、严格时间戳解析、ASS 注入防护与 PGS 联动测试）。
+  - 新增零外部服务端依赖的本机 Streamable HTTP（`2025-03-26`）MCP 服务模块 `src-tauri/crates/subtitle-core/src/mcp/{mod,protocol}.rs`，仅监听 `127.0.0.1:<port>`（默认 `8901`），全量暴露 **11 个工具**（`subtitle_app_info`、`subtitle_list_fonts`、`subtitle_clean_srt`、`subtitle_srt_to_ass`、`subtitle_pgs_capabilities`、`subtitle_pgs_normalize_ass`、`subtitle_pgs_check_fonts`、`subtitle_pgs_create_job`、`subtitle_pgs_get_job`、`subtitle_pgs_cancel_job`、`subtitle_pgs_save_job_sup`）。
+  - 安全与稳定性加固：可选 Bearer Token 鉴权 + 字段级更新意图（`keep`/`set`/`clear`）与 `hasAuthToken` 脱敏视图；`.sup` 导出限定在 `<data_dir>/exports/` 且 Unix 使用 `openat`/`renameat`/`unlinkat`、Windows 使用 `NtCreateFile` / `SetFileInformationByHandle` 句柄绑定防路径穿越与 TOCTOU；流式 16 MiB 预算序列化（`BoundedJsonWriter`）；`PgsFsGate` 同步写入门闩与 `shutdown_app_services` 应用退出顺序（先永久封停 MCP 再排空清理 PGS）。
+  - 前端新增 `src/components/McpSettingsModal.tsx`（开关、启动时自动开启、运行状态、连接地址一键复制、端口配置、可选 Bearer Token 脱敏与客户端 JSON 示例、已暴露工具清单），并挂载到 `src/components/PipelineHeader.tsx` 顶栏「···」菜单；新增 `tests/mcpSettingsModal.test.ts`。
+- **`v1.0.1` 待办 ⑤：桌面端 LLM 重构、全局统一代理与思考参数 / `usage` 展示**（本轮提交）
+  - **Rust 全局统一代理**：`src-tauri/crates/subtitle-core/Cargo.toml` 为 `reqwest` 启用 `socks` 与 `system-proxy`；`src-tauri/crates/subtitle-core/src/llm.rs` 实现 `Direct`（`no_proxy()`）/ `System`（原生系统代理 + 环境变量）/ `Custom`（`http`/`https`/`socks5`/`socks5h`）三模式与 `<data_dir>/llm-proxy-settings.json` 持久化（Unix `0o600`）、前置 RFC 3986 原始 URI 校验、凭据脱敏 `LlmProxySettingsView` 与意图更新 `LlmProxySettingsUpdate`、本地回环地址（含 `localhost.` 与 IPv4-mapped IPv6）自动直连、取消安全原子提交；`src-tauri/src/lib.rs` 暴露 `llm_get_proxy_settings` / `llm_update_proxy_settings`（已通过 `code-review` 终审）。
+  - **前端核心层清理与增强**：删除未引用的旧文件 `src/lib/llm/ssrfGuard.ts` 及 `tsconfig.json` 排除项；彻底移除 `LlmConnectionMode` / `connectionMode`、`/api/llm-proxy`、`proxyEndpoint` 与旧白名单/CORS 提示文案，同时保持旧个人备份导入兼容；`lowLatencyMode` 扩展为同时注入 `reasoning_effort: 'low'` 与 `enable_thinking: false` 并支持 HTTP 400 分级剥离重试；新增 `extractLlmUsage` 兼容 Chat Completions / Responses / DeepSeek / Anthropic 缓存与思考 token 统计。
+  - **共享全局代理 UI 与 `usage` 展示**：新增 `src/components/LlmProxySettingsSection.tsx`（跨弹窗/工作区共享串行队列与状态广播），替换 `TranslatorSettingsModal.tsx`、`TranslatorWorkspace.tsx`、`AiReviewModal.tsx` 中的旧代理/直连控件；`batchRunner.ts` 实现非负安全整数 + `BigInt` 精确 `accumulateLlmUsage` 与 `formatLlmUsageSummary`（含仅零值明细展示），翻译与 AI 审阅均展示输入/输出/总计/思考/缓存命中用量；新增 `tests/llmProxyAndUsage.test.ts`。
+- **今日收工基线验证**：
+  - Rust：`cargo test --workspace` **150/150 通过**（`subtitle-core` 142 + `subtitle-master` 8）
+  - 前端：`npx tsc --noEmit`、`npx eslint src tests`、`npx vitest run`（**29 文件 / 536 项通过**）、`npm run build` 均通过。
 
-### 下次开工前置事项与待确认项
+### 今日收工节点与明日接续
 
-- **继续推进 `v1.0.1` 待办清单**（① ② 已完成，顺序不变）：
+- **收工节点**：今日目标（权限修复 + ① 窗口标题版本号 + ② `mkvtool` 热检测 + ③ 本机 HTTP MCP 全量暴露 + ⑤ 桌面端 LLM 重构与全局统一代理 + 思考参数/`usage`）已全部落地并完成本地提交。
+- **明日第一切入点（极小审查遗留）**：
+  - `src/lib/llm/llmClient.ts:389-520`：终审仅余 1 条无结构化路径 HTTP 400 的括号边界 Medium（`Unknown parameter: (temperature)\nreasoning_effort is supported` 与 `Unknown parameter: (reasoning_effort)` 的括号包裹 vs 独立旁述区分，以及避免跨换行绑定），明日开工先花 5 分钟收口并补齐这两条测试即可 100% 核销。
+- **`v1.0.1` 剩余待办清单**：
   1. ~~窗口标题栏版本号~~（已完成）
-  2. ~~`mkvtool` 热检测~~（已完成）
-  3. MCP 接口（已定形态：**桌面端本机 HTTP MCP 服务**，参考本机 `127.0.0.1` 开关/自启形态，全量暴露诊断与核心字幕操作能力）
-  4. 文档收尾
-  5. 桌面端 LLM 重构与全局代理
-  6. 可选 `stream: true`
-- **新增可选增强项**（建议并入任务 5）：补充更彻底的思考关闭参数与响应 `usage`（`cached_tokens` / `reasoning_tokens`）统计。
+  2. ~~`mkvtool` 热检测与跨平台指引~~（已完成）
+  3. ~~本机 HTTP MCP 服务（全量 11 工具 + 设置弹窗）~~（已完成）
+  4. **文档收尾**：更新 `README.md` / `docker-compose.yml` / `CHANGELOG.md`（去除过时 GHCR 说明，补充桌面版安装版/Windows 便携版、本机 HTTP MCP 与全局代理使用说明）
+  5. ~~桌面端 LLM 重构、全局统一代理与思考参数/`usage` 展示~~（主体完成，仅余上述 1 条 `llmClient.ts` 括号文本回退小边界）
+  6. **（低优先级 / 可选）`stream: true` SSE 保活接收**
+  7. **打包实机回归验证与发布 `v1.0.1`**（重点在 Windows / macOS 实机验证系统代理、自定义 SOCKS5 代理、本机 HTTP MCP 接入 Cursor/T3 Code/Cherry Studio 及 `mkvtool` 热检测）
 
 ## 2026-12-16 工作日志
 

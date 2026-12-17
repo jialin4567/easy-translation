@@ -45,6 +45,28 @@ export type McpAuthTokenAction =
   | { mode: 'set'; token: string }
   | { mode: 'clear' };
 
+/** 与 `subtitle_core::llm::LlmProxyMode`（camelCase）保持一致。 */
+export type LlmProxyMode = 'direct' | 'system' | 'custom';
+
+/** 与 `subtitle_core::llm::LlmProxySettingsView`（camelCase）保持一致。 */
+export interface LlmProxySettingsView {
+  mode: LlmProxyMode;
+  customUrl: string | null;
+  hasCustomCredentials: boolean;
+}
+
+/** 与 `subtitle_core::llm::LlmProxyCustomUrlAction`（serde tag = mode）保持一致。 */
+export type LlmProxyCustomUrlAction =
+  | { mode: 'keep' }
+  | { mode: 'set'; url: string }
+  | { mode: 'clear' };
+
+/** 与 `subtitle_core::llm::LlmProxySettingsUpdate`（camelCase）保持一致。 */
+export interface LlmProxySettingsUpdate {
+  mode: LlmProxyMode;
+  customUrlAction?: LlmProxyCustomUrlAction;
+}
+
 /** 与 `subtitle_core::mcp::McpSettingsUpdate`（camelCase，字段级合并）保持一致。 */
 export interface McpSettingsUpdate {
   enabled?: boolean;
@@ -106,6 +128,22 @@ export function updateMcpSettings(patch: McpSettingsUpdate): Promise<McpStatusSn
     return Promise.reject(new Error('MCP 服务仅在桌面端可用'));
   }
   return invokeTauri<McpStatusSnapshot>('mcp_update_settings', { patch });
+}
+
+export function getLlmProxySettings(): Promise<LlmProxySettingsView> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('全局 LLM 代理设置仅在桌面端可用'));
+  }
+  return invokeTauri<LlmProxySettingsView>('llm_get_proxy_settings');
+}
+
+export function updateLlmProxySettings(
+  patch: LlmProxySettingsUpdate,
+): Promise<LlmProxySettingsView> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('全局 LLM 代理设置仅在桌面端可用'));
+  }
+  return invokeTauri<LlmProxySettingsView>('llm_update_proxy_settings', { patch });
 }
 
 const typedArrayToStringTagGetter = Object.getOwnPropertyDescriptor(

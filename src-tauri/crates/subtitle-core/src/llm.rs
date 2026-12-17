@@ -9,14 +9,724 @@
 //! - 额外请求头白名单与原版一致，绝不把任意头透传给上游。
 
 use std::collections::HashMap;
+use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
+
+use crate::paths::AppPaths;
 
 pub const DEFAULT_TIMEOUT_MS: u64 = 180_000;
 pub const MIN_TIMEOUT_MS: u64 = 1_000;
 pub const MAX_TIMEOUT_MS: u64 = 600_000;
 pub const MAX_RESPONSE_BYTES: usize = 20 * 1024 * 1024;
+const LLM_PROXY_SETTINGS_FILE_NAME: &str = "llm-proxy-settings.json";
+const MAX_PROXY_URL_LEN: usize = 2048;
+
+/// 全局 LLM 代理模式。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub enum LlmProxyMode {
+    Direct,
+    #[default]
+    System,
+    Custom,
+}
+
+/// 全局 LLM 代理配置（内部持久化形态，可能包含代理凭据）。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProxySettings {
+    #[serde(default)]
+    pub mode: LlmProxyMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub custom_url: Option<String>,
+}
+
+impl std::fmt::Debug for LlmProxySettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmProxySettings")
+            .field("mode", &self.mode)
+            .field(
+                "custom_url",
+                &self.custom_url.as_deref().map(redact_proxy_url_for_display),
+            )
+            .finish()
+    }
+}
+
+/// IPC 展示视图：剥离代理 URL 中的 userinfo，绝不向前端暴露用户名/密码。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProxySettingsView {
+    pub mode: LlmProxyMode,
+    pub custom_url: Option<String>,
+    pub has_custom_credentials: bool,
+}
+
+/// 自定义代理 URL 的更新意图。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "camelCase")]
+pub enum LlmProxyCustomUrlAction {
+    Keep,
+    Set { url: String },
+    Clear,
+}
+
+impl std::fmt::Debug for LlmProxyCustomUrlAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Keep => f.write_str("Keep"),
+            Self::Clear => f.write_str("Clear"),
+            Self::Set { url } => f
+                .debug_struct("Set")
+                .field("url", &redact_proxy_url_for_display(url))
+                .finish(),
+        }
+    }
+}
+
+/// IPC 更新意图：活动模式与代理 URL 动作分离，支持不丢草稿地切换模式。
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LlmProxySettingsUpdate {
+    pub mode: LlmProxyMode,
+    #[serde(default)]
+    pub custom_url_action: Option<LlmProxyCustomUrlAction>,
+}
+
+impl std::fmt::Debug for LlmProxySettingsUpdate {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmProxySettingsUpdate")
+            .field("mode", &self.mode)
+            .field("custom_url_action", &self.custom_url_action)
+            .finish()
+    }
+}
+
+const REDACTED_PROXY_URL: &str = "<redacted>";
+const INVALID_HOST_MESSAGE: &str = "自定义代理主机必须是合法的 ASCII 域名、IPv4 或 IPv6 地址";
+
+#[derive(Debug, Clone)]
+struct ValidatedProxyUrl {
+    scheme: String,
+    host: String,
+    port: Option<u16>,
+    username: String,
+    password: Option<String>,
+}
+
+impl ValidatedProxyUrl {
+    fn has_credentials(&self) -> bool {
+        !self.username.is_empty() || self.password.is_some()
+    }
+
+    fn endpoint(&self) -> String {
+        let mut out = format!("{}://{}", self.scheme, self.host);
+        if let Some(port) = self.port {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        out
+    }
+
+    fn to_url_string(&self) -> String {
+        let mut out = format!("{}://", self.scheme);
+        if self.has_credentials() {
+            out.push_str(&self.username);
+            if let Some(password) = &self.password {
+                out.push(':');
+                out.push_str(password);
+            }
+            out.push('@');
+        }
+        out.push_str(&self.host);
+        if let Some(port) = self.port {
+            out.push(':');
+            out.push_str(&port.to_string());
+        }
+        out
+    }
+}
+
+fn is_valid_rfc3986_uri_ascii(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || !value.is_ascii() {
+        return false;
+    }
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return false;
+            }
+            index += 3;
+            continue;
+        }
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b':'
+                    | b'/'
+                    | b'?'
+                    | b'#'
+                    | b'['
+                    | b']'
+                    | b'@'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+            );
+        if !allowed {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
+
+fn validate_proxy_userinfo_component(value: &str) -> Result<(), String> {
+    let error = || "自定义代理凭据包含不安全字符".to_string();
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        if byte == b'%' {
+            if index + 2 >= bytes.len()
+                || !bytes[index + 1].is_ascii_hexdigit()
+                || !bytes[index + 2].is_ascii_hexdigit()
+            {
+                return Err(error());
+            }
+            index += 3;
+            continue;
+        }
+        let allowed = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'-' | b'.'
+                    | b'_'
+                    | b'~'
+                    | b'!'
+                    | b'$'
+                    | b'&'
+                    | b'\''
+                    | b'('
+                    | b')'
+                    | b'*'
+                    | b'+'
+                    | b','
+                    | b';'
+                    | b'='
+                    | b':'
+            );
+        if !allowed {
+            return Err(error());
+        }
+        index += 1;
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ValidatedProxyHost {
+    Ipv6(std::net::Ipv6Addr),
+    Ipv4(std::net::Ipv4Addr),
+    Domain(String),
+}
+
+fn validate_raw_proxy_host(
+    raw_host_inner: &str,
+    expect_ipv6: bool,
+) -> Result<ValidatedProxyHost, String> {
+    if raw_host_inner.is_empty() {
+        return Err("自定义代理地址缺少主机名".to_string());
+    }
+    if !raw_host_inner.is_ascii() || raw_host_inner.contains('%') {
+        return Err(INVALID_HOST_MESSAGE.to_string());
+    }
+    if expect_ipv6 {
+        let ipv6 = raw_host_inner
+            .parse::<std::net::Ipv6Addr>()
+            .map_err(|_| INVALID_HOST_MESSAGE.to_string())?;
+        return Ok(ValidatedProxyHost::Ipv6(ipv6));
+    }
+    if let Ok(ipv4) = raw_host_inner.parse::<std::net::Ipv4Addr>() {
+        return Ok(ValidatedProxyHost::Ipv4(ipv4));
+    }
+    let domain = raw_host_inner.strip_suffix('.').unwrap_or(raw_host_inner);
+    let ok = !domain.is_empty()
+        && domain.len() <= 253
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        })
+        && domain
+            .split('.')
+            .next_back()
+            .is_some_and(|tld| !tld.bytes().all(|byte| byte.is_ascii_digit()));
+    if !ok {
+        return Err(INVALID_HOST_MESSAGE.to_string());
+    }
+    Ok(ValidatedProxyHost::Domain(raw_host_inner.to_string()))
+}
+
+/// 严格解析并校验自定义代理 URL，返回统一规范化字符串（含安全 userinfo）。
+fn parse_and_validate_proxy_url(raw: &str) -> Result<ValidatedProxyUrl, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("自定义代理地址不能为空".to_string());
+    }
+    if trimmed.len() > MAX_PROXY_URL_LEN {
+        return Err("自定义代理地址过长".to_string());
+    }
+    if !trimmed.is_ascii()
+        || trimmed.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(ch, '\\' | '"' | '<' | '>' | '`' | '{' | '}' | '|' | '^')
+        })
+        || !is_valid_rfc3986_uri_ascii(trimmed)
+    {
+        return Err("自定义代理地址包含非法字符".to_string());
+    }
+
+    // 规范化前先按 RFC 3986 拆分并校验原始组件，防止 HTTP(S) 解析器解码 host 中的 %XX 或折叠 /. 路径。
+    let Some((raw_scheme, after_scheme)) = trimmed.split_once("://") else {
+        return Err("自定义代理地址不是合法的 URL".to_string());
+    };
+    let scheme = if raw_scheme.eq_ignore_ascii_case("http") {
+        "http"
+    } else if raw_scheme.eq_ignore_ascii_case("https") {
+        "https"
+    } else if raw_scheme.eq_ignore_ascii_case("socks5") {
+        "socks5"
+    } else if raw_scheme.eq_ignore_ascii_case("socks5h") {
+        "socks5h"
+    } else {
+        return Err(
+            "自定义代理地址协议不支持，仅支持 http://、https://、socks5:// 或 socks5h://"
+                .to_string(),
+        );
+    };
+    if after_scheme.contains('?') || after_scheme.contains('#') {
+        return Err("自定义代理地址不能包含路径、查询参数或片段".to_string());
+    }
+    if after_scheme.is_empty() || after_scheme.starts_with('/') {
+        return Err("自定义代理地址不合法".to_string());
+    }
+    let (raw_authority, raw_path) = match after_scheme.find('/') {
+        Some(idx) => (&after_scheme[..idx], &after_scheme[idx..]),
+        None => (after_scheme, ""),
+    };
+    if !matches!(raw_path, "" | "/") {
+        return Err("自定义代理地址不能包含路径、查询参数或片段".to_string());
+    }
+
+    let (raw_userinfo, raw_hostport) = match raw_authority.split_once('@') {
+        Some((userinfo, hostport)) => (Some(userinfo), hostport),
+        None => (None, raw_authority),
+    };
+    if let Some(userinfo) = raw_userinfo {
+        validate_proxy_userinfo_component(userinfo)?;
+    }
+    if raw_hostport.is_empty() {
+        return Err("自定义代理地址缺少主机名".to_string());
+    }
+    let (raw_host_is_ipv6, raw_host_inner, raw_port_str) = if raw_hostport.starts_with('[') {
+        let Some(close_idx) = raw_hostport.find(']') else {
+            return Err(INVALID_HOST_MESSAGE.to_string());
+        };
+        let inner = &raw_hostport[1..close_idx];
+        let rest = &raw_hostport[close_idx + 1..];
+        let port_str = if rest.is_empty() {
+            None
+        } else if let Some(port_part) = rest.strip_prefix(':') {
+            Some(port_part)
+        } else {
+            return Err(INVALID_HOST_MESSAGE.to_string());
+        };
+        (true, inner, port_str)
+    } else {
+        if raw_hostport.contains('[') || raw_hostport.contains(']') {
+            return Err(INVALID_HOST_MESSAGE.to_string());
+        }
+        match raw_hostport.split_once(':') {
+            Some((host_part, port_part)) => (false, host_part, Some(port_part)),
+            None => (false, raw_hostport, None),
+        }
+    };
+    let validated_host = validate_raw_proxy_host(raw_host_inner, raw_host_is_ipv6)?;
+    let raw_port = match raw_port_str {
+        Some(port_str) => {
+            if port_str.is_empty() || !port_str.bytes().all(|byte| byte.is_ascii_digit()) {
+                return Err("自定义代理地址端口不合法".to_string());
+            }
+            let port = port_str
+                .parse::<u16>()
+                .map_err(|_| "自定义代理地址端口不合法".to_string())?;
+            Some(port)
+        }
+        None => None,
+    };
+
+    let parsed = reqwest::Url::parse(trimmed)
+        .map_err(|_| "自定义代理地址不是合法的 URL".to_string())?;
+    if !parsed.scheme().eq_ignore_ascii_case(scheme) {
+        return Err("自定义代理地址不合法".to_string());
+    }
+    let canonical = if matches!(scheme, "socks5" | "socks5h") {
+        reqwest::Url::parse(&format!("http://{after_scheme}"))
+            .map_err(|_| "自定义代理地址不合法".to_string())?
+    } else {
+        parsed.clone()
+    };
+    for url in [&parsed, &canonical] {
+        if !matches!(url.path(), "" | "/") || url.query().is_some() || url.fragment().is_some() {
+            return Err("自定义代理地址不能包含路径、查询参数或片段".to_string());
+        }
+        let parsed_host = url
+            .host_str()
+            .ok_or_else(|| "自定义代理地址缺少主机名".to_string())?;
+        if parsed_host.is_empty() || !parsed_host.is_ascii() || parsed_host.contains('%') {
+            return Err(INVALID_HOST_MESSAGE.to_string());
+        }
+        let host_matches = match &validated_host {
+            ValidatedProxyHost::Ipv6(raw_ip) => parsed_host
+                .strip_prefix('[')
+                .and_then(|inner| inner.strip_suffix(']'))
+                .and_then(|inner| inner.parse::<std::net::Ipv6Addr>().ok())
+                .is_some_and(|parsed_ip| &parsed_ip == raw_ip),
+            ValidatedProxyHost::Ipv4(raw_ip) => parsed_host
+                .parse::<std::net::Ipv4Addr>()
+                .is_ok_and(|parsed_ip| &parsed_ip == raw_ip),
+            ValidatedProxyHost::Domain(raw_domain) => {
+                parsed_host.eq_ignore_ascii_case(raw_domain)
+            }
+        };
+        if !host_matches {
+            return Err(INVALID_HOST_MESSAGE.to_string());
+        }
+    }
+
+    let port_matches = match raw_port {
+        Some(port) if matches!(scheme, "http" | "https") => {
+            parsed.port_or_known_default() == Some(port)
+        }
+        _ => parsed.port() == raw_port,
+    };
+    if !port_matches {
+        return Err("自定义代理地址端口不合法".to_string());
+    }
+
+    let host = match &validated_host {
+        ValidatedProxyHost::Ipv6(ip) => format!("[{ip}]"),
+        ValidatedProxyHost::Ipv4(ip) => ip.to_string(),
+        ValidatedProxyHost::Domain(_) => canonical
+            .host_str()
+            .ok_or_else(|| "自定义代理地址缺少主机名".to_string())?
+            .to_string(),
+    };
+
+    if parsed.username() != canonical.username() || parsed.password() != canonical.password() {
+        return Err("自定义代理凭据不合法".to_string());
+    }
+    let username = canonical.username().to_string();
+    let password = canonical.password().map(str::to_string);
+    if raw_userinfo.is_none() && (!username.is_empty() || password.is_some()) {
+        return Err("自定义代理凭据不合法".to_string());
+    }
+    validate_proxy_userinfo_component(&username)?;
+    if let Some(password) = &password {
+        validate_proxy_userinfo_component(password)?;
+    }
+    let port = canonical.port().or_else(|| parsed.port());
+    let validated = ValidatedProxyUrl {
+        scheme: scheme.to_string(),
+        host,
+        port,
+        username,
+        password,
+    };
+    if !is_valid_rfc3986_uri_ascii(&validated.to_url_string()) {
+        return Err("自定义代理地址包含非法字符".to_string());
+    }
+    Ok(validated)
+}
+
+/// 统一校验并规范化自定义代理 URL。
+pub fn validate_and_normalize_proxy_url(raw: &str) -> Result<String, String> {
+    parse_and_validate_proxy_url(raw).map(|validated| validated.to_url_string())
+}
+
+/// 仅对可严格解析的代理 URL 返回 `scheme://host[:port]`，否则一律返回 `<redacted>`。
+fn redact_proxy_url_for_display(raw: &str) -> String {
+    parse_and_validate_proxy_url(raw)
+        .map(|validated| validated.endpoint())
+        .unwrap_or_else(|_| REDACTED_PROXY_URL.to_string())
+}
+
+fn reject_url_chars(value: &str) -> Result<(), String> {
+    if value.len() > MAX_PROXY_URL_LEN {
+        return Err("自定义代理地址过长".to_string());
+    }
+    if value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("自定义代理地址不能包含控制字符或空白字符".to_string());
+    }
+    Ok(())
+}
+
+impl LlmProxySettings {
+    /// 规范化并校验代理配置；失败时返回固定安全文案，不触碰运行中配置。
+    pub fn normalized_and_validated(&self) -> Result<Self, String> {
+        let trimmed = self
+            .custom_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+
+        match self.mode {
+            LlmProxyMode::Direct | LlmProxyMode::System => {
+                let custom_url = match trimmed {
+                    Some(value) => {
+                        reject_url_chars(value)?;
+                        Some(value.to_string())
+                    }
+                    None => None,
+                };
+                Ok(Self {
+                    mode: self.mode,
+                    custom_url,
+                })
+            }
+            LlmProxyMode::Custom => {
+                let value = trimmed.ok_or_else(|| {
+                    "自定义代理模式下必须填写 customUrl".to_string()
+                })?;
+                let normalized = validate_and_normalize_proxy_url(value)?;
+                Ok(Self {
+                    mode: self.mode,
+                    custom_url: Some(normalized),
+                })
+            }
+        }
+    }
+
+    /// 转为 IPC 展示视图（剥离 userinfo；无法可靠解析时返回 `<redacted>`）。
+    pub fn to_view(&self) -> LlmProxySettingsView {
+        let parsed = self
+            .custom_url
+            .as_deref()
+            .and_then(|raw| parse_and_validate_proxy_url(raw).ok());
+        let custom_url = self.custom_url.as_deref().map(|raw| {
+            parsed
+                .as_ref()
+                .map(ValidatedProxyUrl::endpoint)
+                .unwrap_or_else(|| redact_proxy_url_for_display(raw))
+        });
+        let has_custom_credentials = parsed
+            .as_ref()
+            .map(ValidatedProxyUrl::has_credentials)
+            .unwrap_or_else(|| {
+                self.custom_url
+                    .as_deref()
+                    .is_some_and(|raw| raw.contains('@'))
+            });
+        LlmProxySettingsView {
+            mode: self.mode,
+            custom_url,
+            has_custom_credentials,
+        }
+    }
+
+    /// 将更新意图合并到当前配置：Direct/System 下无效草稿会被忽略而不阻断切换；
+    /// Custom 下必须合并出合法代理 URL 才允许生效。
+    pub fn apply_update(&self, update: LlmProxySettingsUpdate) -> Result<Self, String> {
+        match update.mode {
+            LlmProxyMode::Direct | LlmProxyMode::System => {
+                let candidate = match update.custom_url_action {
+                    None | Some(LlmProxyCustomUrlAction::Keep) => self.custom_url.clone(),
+                    Some(LlmProxyCustomUrlAction::Clear) => None,
+                    Some(LlmProxyCustomUrlAction::Set { url }) => {
+                        match validate_and_normalize_proxy_url(&url) {
+                            Ok(normalized) => Some(normalized),
+                            Err(_) => self.custom_url.clone(),
+                        }
+                    }
+                };
+                let merged = Self {
+                    mode: update.mode,
+                    custom_url: candidate,
+                };
+                merged.normalized_and_validated().or_else(|_| {
+                    Self {
+                        mode: update.mode,
+                        custom_url: None,
+                    }
+                    .normalized_and_validated()
+                })
+            }
+            LlmProxyMode::Custom => {
+                let candidate = match update.custom_url_action {
+                    None | Some(LlmProxyCustomUrlAction::Keep) => self.custom_url.clone(),
+                    Some(LlmProxyCustomUrlAction::Clear) => None,
+                    Some(LlmProxyCustomUrlAction::Set { url }) => Some(url),
+                };
+                Self {
+                    mode: update.mode,
+                    custom_url: candidate,
+                }
+                .normalized_and_validated()
+            }
+        }
+    }
+}
+
+fn proxy_settings_path(paths: &AppPaths) -> PathBuf {
+    paths.data_dir.join(LLM_PROXY_SETTINGS_FILE_NAME)
+}
+
+/// 读取持久化的代理配置；文件缺失、损坏或校验失败时安全回退到默认 `System`。
+pub fn load_proxy_settings(paths: &AppPaths) -> LlmProxySettings {
+    let path = proxy_settings_path(paths);
+    let Ok(raw) = std::fs::read_to_string(path) else {
+        return LlmProxySettings::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<LlmProxySettings>(&raw) else {
+        return LlmProxySettings::default();
+    };
+    parsed.normalized_and_validated().unwrap_or_default()
+}
+
+fn write_settings_file_atomic(path: &Path, settings: &LlmProxySettings) -> Result<(), String> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| "代理配置文件路径缺少父目录".to_string())?;
+    std::fs::create_dir_all(parent).map_err(|error| format!("创建数据目录失败：{error}"))?;
+
+    let payload = serde_json::to_vec_pretty(settings)
+        .map_err(|error| format!("序列化代理配置失败：{error}"))?;
+    let temp_path = parent.join(format!(
+        ".{LLM_PROXY_SETTINGS_FILE_NAME}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+
+    let mut temp_created = false;
+    let write_result = (|| -> Result<(), String> {
+        use std::io::Write;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options
+            .open(&temp_path)
+            .map_err(|error| format!("创建临时代理配置文件失败：{error}"))?;
+        temp_created = true;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))
+                .map_err(|error| format!("设置代理配置文件权限失败：{error}"))?;
+        }
+        file.write_all(&payload)
+            .map_err(|error| format!("写入临时代理配置文件失败：{error}"))?;
+        file.sync_all()
+            .map_err(|error| format!("同步代理配置文件失败：{error}"))?;
+        Ok(())
+    })();
+
+    if let Err(error) = write_result {
+        if temp_created {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        return Err(error);
+    }
+
+    if let Err(error) = std::fs::rename(&temp_path, path) {
+        if temp_created {
+            let _ = std::fs::remove_file(&temp_path);
+        }
+        return Err(format!("原子替换代理配置文件失败：{error}"));
+    }
+    Ok(())
+}
+
+/// 原子保存代理配置（Unix 下权限为 0600，避免泄露可能含账号密码的代理 URL）。
+pub fn save_proxy_settings(paths: &AppPaths, settings: &LlmProxySettings) -> Result<(), String> {
+    let normalized = settings.normalized_and_validated()?;
+    write_settings_file_atomic(&proxy_settings_path(paths), &normalized)
+}
+
+fn build_http_client(
+    timeout: Duration,
+    settings: &LlmProxySettings,
+) -> Result<reqwest::Client, String> {
+    let builder = reqwest::Client::builder()
+        .timeout(timeout)
+        // 关键：绝不跟随重定向，防止 API Key 泄露到第三方主机。
+        .redirect(reqwest::redirect::Policy::none());
+    let builder = match settings.mode {
+        LlmProxyMode::Direct => builder.no_proxy(),
+        LlmProxyMode::System => builder,
+        LlmProxyMode::Custom => {
+            let url = settings
+                .custom_url
+                .as_deref()
+                .ok_or_else(|| "自定义代理缺少 customUrl".to_string())?;
+            let proxy = reqwest::Proxy::all(url)
+                .map_err(|_| "初始化自定义代理失败".to_string())?;
+            builder.proxy(proxy)
+        }
+    };
+    builder
+        .build()
+        .map_err(|_| "初始化 HTTP 客户端失败".to_string())
+}
+
+fn is_loopback_url(url: &reqwest::Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("localhost.") {
+        return true;
+    }
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    match host.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => ip.is_loopback(),
+        Ok(IpAddr::V6(ip)) => {
+            ip.is_loopback()
+                || ip
+                    .to_ipv4_mapped()
+                    .is_some_and(|mapped| mapped.is_loopback())
+        }
+        Err(_) => false,
+    }
+}
 
 /// 与原版 `/api/llm-proxy` 一致：只有这些额外请求头允许透传。
 pub const ALLOWED_EXTRA_HEADERS: [&str; 4] = [
@@ -85,12 +795,41 @@ impl std::fmt::Display for LlmError {
 
 impl std::error::Error for LlmError {}
 
-/// 代理客户端。保持 `reqwest::Client` 常驻以复用连接池（50+ 批次翻译时效果明显）。
-#[derive(Debug, Clone)]
-pub struct LlmClient {
+struct ProxyRuntime {
+    settings: LlmProxySettings,
     client: reqwest::Client,
+}
+
+impl std::fmt::Debug for ProxyRuntime {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProxyRuntime")
+            .field("settings", &self.settings)
+            .field("client", &"<reqwest::Client>")
+            .finish()
+    }
+}
+
+/// 代理客户端。保持 `reqwest::Client` 常驻以复用连接池（50+ 批次翻译时效果明显）。
+#[derive(Clone)]
+pub struct LlmClient {
+    direct_client: reqwest::Client,
+    proxy: Arc<RwLock<ProxyRuntime>>,
+    update_lock: Arc<tokio::sync::Mutex<()>>,
+    paths: Option<AppPaths>,
     timeout: Duration,
     max_response_bytes: usize,
+}
+
+impl std::fmt::Debug for LlmClient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("LlmClient")
+            .field("direct_client", &"<reqwest::Client>")
+            .field("proxy", &self.proxy)
+            .field("paths", &self.paths)
+            .field("timeout", &self.timeout)
+            .field("max_response_bytes", &self.max_response_bytes)
+            .finish()
+    }
 }
 
 impl Default for LlmClient {
@@ -108,24 +847,63 @@ impl LlmClient {
 
     /// 显式指定超时与响应上限，便于单测构造极小上限。
     pub fn new(timeout_ms: u64, max_response_bytes: usize) -> Result<Self, LlmError> {
-        let timeout = Duration::from_millis(timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS));
-        let client = reqwest::Client::builder()
-            .timeout(timeout)
-            // 关键：绝不跟随重定向，防止 API Key 泄露到第三方主机。
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|error| {
-                LlmError::new(
-                    500,
-                    "CLIENT_INIT_FAILED",
-                    format!("初始化 HTTP 客户端失败：{error}"),
-                )
-            })?;
+        let timeout_ms = timeout_ms.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS);
+        let timeout = Duration::from_millis(timeout_ms);
+        let direct_client = build_http_client(
+            timeout,
+            &LlmProxySettings {
+                mode: LlmProxyMode::Direct,
+                custom_url: None,
+            },
+        )
+        .map_err(client_init_error)?;
+        let settings = LlmProxySettings::default();
+        let client = build_http_client(timeout, &settings).map_err(client_init_error)?;
         Ok(Self {
-            client,
+            direct_client,
+            proxy: Arc::new(RwLock::new(ProxyRuntime { settings, client })),
+            update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            paths: None,
             timeout,
             max_response_bytes: max_response_bytes.max(1),
         })
+    }
+
+    /// 使用应用数据目录持久化代理设置（`<data_dir>/llm-proxy-settings.json`）。
+    pub fn with_paths(paths: AppPaths, timeout: Duration) -> Self {
+        let timeout = timeout.clamp(
+            Duration::from_millis(MIN_TIMEOUT_MS),
+            Duration::from_millis(MAX_TIMEOUT_MS),
+        );
+        let direct_client = build_http_client(
+            timeout,
+            &LlmProxySettings {
+                mode: LlmProxyMode::Direct,
+                custom_url: None,
+            },
+        )
+        .expect("直连 reqwest 客户端应当构建成功");
+
+        let loaded = load_proxy_settings(&paths);
+        let (settings, client) =
+            match build_http_client(timeout, &loaded) {
+                Ok(client) => (loaded, client),
+                Err(_) => {
+                    let fallback = LlmProxySettings::default();
+                    let client = build_http_client(timeout, &fallback)
+                        .unwrap_or_else(|_| direct_client.clone());
+                    (fallback, client)
+                }
+            };
+
+        Self {
+            direct_client,
+            proxy: Arc::new(RwLock::new(ProxyRuntime { settings, client })),
+            update_lock: Arc::new(tokio::sync::Mutex::new(())),
+            paths: Some(paths),
+            timeout,
+            max_response_bytes: MAX_RESPONSE_BYTES,
+        }
     }
 
     pub fn timeout(&self) -> Duration {
@@ -134,6 +912,85 @@ impl LlmClient {
 
     pub fn max_response_bytes(&self) -> usize {
         self.max_response_bytes
+    }
+
+    /// 当前生效的全局代理配置（内部形态，可能包含凭据）。
+    pub fn proxy_settings(&self) -> LlmProxySettings {
+        self.proxy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .settings
+            .clone()
+    }
+
+    /// 当前生效的 IPC 展示视图（剥离 userinfo）。
+    pub fn proxy_settings_view(&self) -> LlmProxySettingsView {
+        self.proxy_settings().to_view()
+    }
+
+    /// 提交代理配置更新：整个串行流程位于独立提交任务中，调用方被取消也不会中断落盘与发布。
+    async fn submit_proxy_update<F>(&self, build_next: F) -> Result<LlmProxySettings, String>
+    where
+        F: FnOnce(&LlmProxySettings) -> Result<LlmProxySettings, String> + Send + 'static,
+    {
+        let this = self.clone();
+        let handle = tokio::spawn(async move {
+            let _guard = this.update_lock.lock().await;
+            let current = this.proxy_settings();
+            let candidate = build_next(&current)?;
+            let normalized = candidate.normalized_and_validated()?;
+            let client = build_http_client(this.timeout, &normalized)?;
+
+            if let Some(paths) = this.paths.clone() {
+                let to_save = normalized.clone();
+                tokio::task::spawn_blocking(move || save_proxy_settings(&paths, &to_save))
+                    .await
+                    .map_err(|error| format!("保存代理配置任务失败：{error}"))??;
+            }
+
+            {
+                let mut runtime = this
+                    .proxy
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                runtime.settings = normalized.clone();
+                runtime.client = client;
+            }
+            Ok(normalized)
+        });
+        handle
+            .await
+            .map_err(|error| format!("代理配置更新任务异常终止：{error}"))?
+    }
+
+    /// 校验、构建新客户端并原子落盘，成功后切换内存状态；任意失败保留原配置。
+    pub async fn update_proxy_settings(
+        &self,
+        next: LlmProxySettings,
+    ) -> Result<LlmProxySettings, String> {
+        self.submit_proxy_update(move |_| Ok(next)).await
+    }
+
+    /// 应用 IPC 更新意图并返回脱敏后的展示视图。
+    pub async fn update_proxy_settings_intent(
+        &self,
+        update: LlmProxySettingsUpdate,
+    ) -> Result<LlmProxySettingsView, String> {
+        let normalized = self
+            .submit_proxy_update(move |current| current.apply_update(update))
+            .await?;
+        Ok(normalized.to_view())
+    }
+
+    fn client_for_url(&self, url: &reqwest::Url) -> reqwest::Client {
+        if is_loopback_url(url) {
+            return self.direct_client.clone();
+        }
+        self.proxy
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .client
+            .clone()
     }
 
     /// 校验目标地址：仅允许 http/https，且必须带 host。
@@ -212,8 +1069,8 @@ impl LlmClient {
         let body = serde_json::to_string(&request.payload)
             .map_err(|error| LlmError::invalid_payload(format!("payload 无法序列化：{error}")))?;
 
-        let response = self
-            .client
+        let client = self.client_for_url(&url);
+        let response = client
             .post(url)
             .headers(headers)
             .body(body)
@@ -279,12 +1136,21 @@ impl LlmClient {
     }
 }
 
+/// 读取环境变量中的代理请求超时（1s–10min），默认 180s。
+pub fn timeout_from_env() -> Duration {
+    Duration::from_millis(read_timeout_env())
+}
+
 fn read_timeout_env() -> u64 {
     std::env::var("LLM_PROXY_TIMEOUT_MS")
         .ok()
         .and_then(|raw| raw.trim().parse::<u64>().ok())
         .map(|value| value.clamp(MIN_TIMEOUT_MS, MAX_TIMEOUT_MS))
         .unwrap_or(DEFAULT_TIMEOUT_MS)
+}
+
+fn client_init_error(message: String) -> LlmError {
+    LlmError::new(500, "CLIENT_INIT_FAILED", message)
 }
 
 fn map_request_error(error: reqwest::Error) -> LlmError {
@@ -330,14 +1196,15 @@ mod tests {
     }
 
     /// 极简 mock 上游：读取一个请求（按 Content-Length 读完 body），返回固定响应。
-    async fn spawn_mock(
+    async fn spawn_mock_binding(
+        bind_addr: &str,
         status_line: &'static str,
         headers: &'static str,
         body: &'static str,
         delay_ms: u64,
-    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
-        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
-        let addr = listener.local_addr().expect("addr");
+    ) -> (u16, Arc<Mutex<Option<CapturedRequest>>>) {
+        let listener = TcpListener::bind(bind_addr).await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
         let captured = Arc::new(Mutex::new(None));
         let captured_clone = Arc::clone(&captured);
 
@@ -382,7 +1249,18 @@ mod tests {
             let _ = socket.shutdown().await;
         });
 
-        (format!("http://127.0.0.1:{}", addr.port()), captured)
+        (port, captured)
+    }
+
+    async fn spawn_mock(
+        status_line: &'static str,
+        headers: &'static str,
+        body: &'static str,
+        delay_ms: u64,
+    ) -> (String, Arc<Mutex<Option<CapturedRequest>>>) {
+        let (port, captured) =
+            spawn_mock_binding("127.0.0.1:0", status_line, headers, body, delay_ms).await;
+        (format!("http://127.0.0.1:{port}"), captured)
     }
 
     fn find_header_end(buffer: &[u8]) -> Option<usize> {
@@ -580,5 +1458,637 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.status, 502);
         assert_eq!(error.code, "UPSTREAM_FETCH_ERROR");
+    }
+
+    #[test]
+    fn proxy_settings_validation_accepts_supported_modes_and_schemes() {
+        let direct = LlmProxySettings {
+            mode: LlmProxyMode::Direct,
+            custom_url: Some("  http://127.0.0.1:7890  ".to_string()),
+        }
+        .normalized_and_validated()
+        .unwrap();
+        assert_eq!(direct.mode, LlmProxyMode::Direct);
+        assert_eq!(direct.custom_url.as_deref(), Some("http://127.0.0.1:7890"));
+        assert!(build_http_client(Duration::from_secs(5), &direct).is_ok());
+
+        let system = LlmProxySettings {
+            mode: LlmProxyMode::System,
+            custom_url: Some("   ".to_string()),
+        }
+        .normalized_and_validated()
+        .unwrap();
+        assert_eq!(system.custom_url, None);
+        assert!(build_http_client(Duration::from_secs(5), &system).is_ok());
+
+        for url in [
+            "http://127.0.0.1:7890",
+            "https://proxy.example.com:8443",
+            "socks5://127.0.0.1:1080",
+            "socks5h://user:pass@127.0.0.1:1080",
+        ] {
+            let normalized = LlmProxySettings {
+                mode: LlmProxyMode::Custom,
+                custom_url: Some(format!("  {url}  ")),
+            }
+            .normalized_and_validated()
+            .unwrap();
+            assert_eq!(normalized.custom_url.as_deref(), Some(url));
+            assert!(
+                build_http_client(Duration::from_secs(5), &normalized).is_ok(),
+                "应能为 {url} 构建客户端"
+            );
+        }
+    }
+
+    #[test]
+    fn proxy_settings_validation_rejects_invalid_inputs() {
+        let invalid_custom = [
+            None,
+            Some("".to_string()),
+            Some("   ".to_string()),
+            Some("ftp://proxy.example.com:21".to_string()),
+            Some("javascript:alert(1)".to_string()),
+            Some("http://".to_string()),
+            Some("http://exa mple.com:8080".to_string()),
+            Some("socks5://127.0.0.1:10\n80".to_string()),
+            Some("http://127.0.0.1:78\u{0007}90".to_string()),
+        ];
+        for custom_url in invalid_custom {
+            let result = LlmProxySettings {
+                mode: LlmProxyMode::Custom,
+                custom_url: custom_url.clone(),
+            }
+            .normalized_and_validated();
+            assert!(result.is_err(), "应拒绝非法自定义代理：{custom_url:?}");
+        }
+
+        let draft_with_control = LlmProxySettings {
+            mode: LlmProxyMode::System,
+            custom_url: Some("http://127.0.0.1:78\u{0000}90".to_string()),
+        };
+        assert!(draft_with_control.normalized_and_validated().is_err());
+    }
+
+    #[test]
+    fn proxy_settings_persist_and_fallback_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let settings = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("socks5h://user:secret@127.0.0.1:1080".to_string()),
+        };
+        save_proxy_settings(&paths, &settings).unwrap();
+        let file = paths.data_dir.join(LLM_PROXY_SETTINGS_FILE_NAME);
+        assert!(file.is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        assert_eq!(load_proxy_settings(&paths), settings);
+
+        std::fs::write(&file, "{not valid json").unwrap();
+        assert_eq!(load_proxy_settings(&paths), LlmProxySettings::default());
+        assert_eq!(
+            LlmProxySettings::default().mode,
+            LlmProxyMode::System
+        );
+
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(load_proxy_settings(&paths), LlmProxySettings::default());
+    }
+
+    #[tokio::test]
+    async fn update_proxy_settings_is_atomic_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+        assert_eq!(client.proxy_settings(), LlmProxySettings::default());
+
+        let valid = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("http://127.0.0.1:7890".to_string()),
+        };
+        let updated = client.update_proxy_settings(valid.clone()).await.unwrap();
+        assert_eq!(updated, valid);
+        assert_eq!(client.proxy_settings(), valid);
+        assert_eq!(load_proxy_settings(&paths), valid);
+
+        let invalid = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("ftp://127.0.0.1:21".to_string()),
+        };
+        assert!(client.update_proxy_settings(invalid).await.is_err());
+        assert_eq!(client.proxy_settings(), valid);
+        assert_eq!(load_proxy_settings(&paths), valid);
+    }
+
+    #[tokio::test]
+    async fn loopback_target_bypasses_custom_proxy() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let (url, _) = spawn_mock(
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\n",
+            "{\"ok\":true}",
+            0,
+        )
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths, Duration::from_secs(5));
+        client
+            .update_proxy_settings(LlmProxySettings {
+                mode: LlmProxyMode::Custom,
+                custom_url: Some(format!("http://127.0.0.1:{dead_port}")),
+            })
+            .await
+            .unwrap();
+
+        let response = client.request(sample_request(url)).await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body, "{\"ok\":true}");
+
+        for loopback in [
+            "http://localhost:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.2:11434/v1",
+            "http://[::1]:11434/v1",
+        ] {
+            let parsed = reqwest::Url::parse(loopback).unwrap();
+            assert!(is_loopback_url(&parsed), "应识别为本地回环：{loopback}");
+        }
+        let remote = reqwest::Url::parse("https://api.example.com/v1").unwrap();
+        assert!(!is_loopback_url(&remote));
+    }
+
+    #[tokio::test]
+    async fn update_proxy_settings_cancellation_keeps_disk_and_memory_consistent() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+
+        let first = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("http://127.0.0.1:7891".to_string()),
+        };
+        let second = LlmProxySettings {
+            mode: LlmProxyMode::Direct,
+            custom_url: None,
+        };
+
+        let runner = {
+            let client = client.clone();
+            let first = first.clone();
+            tokio::spawn(async move { client.update_proxy_settings(first).await })
+        };
+        tokio::task::yield_now().await;
+        runner.abort();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if client.proxy_settings() == first && load_proxy_settings(&paths) == first {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("取消等待者后，已提交的落盘与发布任务仍应完成");
+
+        let updated = client.update_proxy_settings(second.clone()).await.unwrap();
+        assert_eq!(updated, second);
+        assert_eq!(client.proxy_settings(), second);
+        assert_eq!(load_proxy_settings(&paths), second);
+
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(client.proxy_settings(), second);
+        assert_eq!(load_proxy_settings(&paths), second);
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_routing_rejects_unicode_host_and_keeps_old_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+        let initial = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("socks5h://127.0.0.1:1080".to_string()),
+        };
+        client.update_proxy_settings(initial.clone()).await.unwrap();
+
+        let rejected = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: "socks5h://代理.example:1080".to_string(),
+                }),
+            })
+            .await;
+        assert!(rejected.is_err());
+        assert_eq!(client.proxy_settings(), initial);
+        assert_eq!(load_proxy_settings(&paths), initial);
+
+        for bad in [
+            "socks5://%31%32%37.0.0.1:1080",
+            "http://proxy_host.example:8080",
+            "http://exa mple.com:8080",
+        ] {
+            assert!(
+                LlmProxySettings {
+                    mode: LlmProxyMode::Custom,
+                    custom_url: Some(bad.to_string()),
+                }
+                .normalized_and_validated()
+                .is_err(),
+                "应拒绝非法代理主机：{bad}"
+            );
+        }
+        assert_eq!(client.proxy_settings(), initial);
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_routing_fails_non_loopback_target_with_unreachable_proxy() {
+        let local_ip = (|| -> Option<std::net::Ipv4Addr> {
+            let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+            socket.connect("198.51.100.1:80").ok()?;
+            match socket.local_addr().ok()?.ip() {
+                IpAddr::V4(ip) if !ip.is_loopback() => Some(ip),
+                _ => None,
+            }
+        })();
+        let Some(local_ip) = local_ip else {
+            return;
+        };
+        let bind_addr = format!("{local_ip}:0");
+        let (mock_port, _) = spawn_mock_binding(
+            &bind_addr,
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\n",
+            "{\"ok\":true}",
+            0,
+        )
+        .await;
+
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_port = dead.local_addr().unwrap().port();
+        drop(dead);
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths, Duration::from_secs(2));
+        client
+            .update_proxy_settings(LlmProxySettings {
+                mode: LlmProxyMode::Custom,
+                custom_url: Some(format!("http://127.0.0.1:{dead_port}")),
+            })
+            .await
+            .unwrap();
+
+        let error = client
+            .request(sample_request(format!(
+                "http://{local_ip}:{mock_port}/v1/chat/completions"
+            )))
+            .await
+            .unwrap_err();
+        assert_eq!(error.status, 502);
+        assert_eq!(error.code, "UPSTREAM_FETCH_ERROR");
+    }
+
+    #[test]
+    fn loopback_detection_covers_aliases_and_rejects_spoofed_hosts() {
+        for allowed in [
+            "http://localhost:11434/v1",
+            "http://LOCALHOST:11434/v1",
+            "http://localhost.:11434/v1",
+            "http://127.0.0.1:11434/v1",
+            "http://127.0.0.2:11434/v1",
+            "http://127.255.255.254:11434/v1",
+            "http://[::1]:11434/v1",
+            "http://[::ffff:127.0.0.1]:11434/v1",
+            "http://[::ffff:127.1.2.3]:11434/v1",
+        ] {
+            let url = reqwest::Url::parse(allowed).unwrap();
+            assert!(is_loopback_url(&url), "应识别为本地回环：{allowed}");
+        }
+
+        for denied in [
+            "http://localhost.example:11434/v1",
+            "http://foo.localhost:11434/v1",
+            "http://128.0.0.1:11434/v1",
+            "http://[::ffff:192.0.2.1]:11434/v1",
+            "http://[2001:db8::1]:11434/v1",
+            "https://api.example.com/v1",
+        ] {
+            let url = reqwest::Url::parse(denied).unwrap();
+            assert!(!is_loopback_url(&url), "不应识别为本地回环：{denied}");
+        }
+    }
+
+    #[tokio::test]
+    async fn proxy_settings_credentials_are_redacted_in_debug_view_and_errors() {
+        let marker_user = "unique_proxy_user_9f3a";
+        let marker_pass = "unique_proxy_pass_7b2c";
+        let secret_url = format!("socks5h://{marker_user}:{marker_pass}@127.0.0.1:1080");
+        let settings = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some(secret_url.clone()),
+        };
+        let debug = format!("{settings:?}");
+        assert!(!debug.contains(marker_user));
+        assert!(!debug.contains(marker_pass));
+        assert!(debug.contains("127.0.0.1:1080"));
+
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+        let view = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: secret_url.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(view.mode, LlmProxyMode::Custom);
+        assert_eq!(
+            view.custom_url.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert!(view.has_custom_credentials);
+        let view_json = serde_json::to_string(&view).unwrap();
+        assert!(!view_json.contains(marker_user));
+        assert!(!view_json.contains(marker_pass));
+
+        let got = client.proxy_settings_view();
+        assert_eq!(got, view);
+        let got_json = serde_json::to_string(&got).unwrap();
+        assert!(!got_json.contains(marker_user));
+        assert!(!got_json.contains(marker_pass));
+
+        for debug in [
+            format!("{:?}", client),
+            format!("{:?}", client.proxy_settings()),
+        ] {
+            assert!(!debug.contains(marker_user));
+            assert!(!debug.contains(marker_pass));
+        }
+
+        let pseudo_url = format!("{marker_user}:{marker_pass}@127.0.0.1:1080");
+        let direct_error = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some(pseudo_url.clone()),
+        }
+        .normalized_and_validated()
+        .unwrap_err();
+        assert!(!direct_error.contains(marker_user));
+        assert!(!direct_error.contains(marker_pass));
+        let intent_error = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set { url: pseudo_url }),
+            })
+            .await
+            .unwrap_err();
+        assert!(!intent_error.contains(marker_user));
+        assert!(!intent_error.contains(marker_pass));
+        assert_eq!(client.proxy_settings().mode, LlmProxyMode::Custom);
+
+        let invalid_draft = format!("http://127.0.0.1:7890\n{marker_user}:{marker_pass}@bad");
+        let switched = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Direct,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: invalid_draft,
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(switched.mode, LlmProxyMode::Direct);
+        assert_eq!(
+            switched.custom_url.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert!(switched.has_custom_credentials);
+
+        let loaded = load_proxy_settings(&paths);
+        assert_eq!(loaded.mode, LlmProxyMode::Direct);
+        assert_eq!(loaded.custom_url, Some(secret_url));
+        let raw = std::fs::read_to_string(
+            paths.data_dir.join(LLM_PROXY_SETTINGS_FILE_NAME),
+        )
+        .unwrap();
+        assert!(!raw.contains("7890\\n"));
+        assert!(!raw.contains("7890\n"));
+    }
+
+    #[tokio::test]
+    async fn custom_proxy_routing_rejects_unsafe_uri_chars_and_keeps_old_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+        let initial = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some("http://proxyuser:proxypass@127.0.0.1:7890".to_string()),
+        };
+        client.update_proxy_settings(initial.clone()).await.unwrap();
+
+        for bad in [
+            "http://bad_host.test\\dummy:pass@127.0.0.1:1080",
+            "socks5://demo:pa\"ss@127.0.0.1:1080",
+            "http:///dummy_user:dummy_pass@127.0.0.1:1080",
+            "http://%65xample.test:8080",
+            "https://example.test/.",
+        ] {
+            assert!(validate_and_normalize_proxy_url(bad).is_err(), "应拒绝：{bad}");
+            assert_eq!(redact_proxy_url_for_display(bad), "<redacted>");
+            let result = client
+                .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                    mode: LlmProxyMode::Custom,
+                    custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                        url: bad.to_string(),
+                    }),
+                })
+                .await;
+            assert!(result.is_err(), "应拒绝非法代理 URL：{bad}");
+            assert_eq!(client.proxy_settings(), initial);
+            assert_eq!(load_proxy_settings(&paths), initial);
+        }
+
+        let encoded_cred_url = "http://user%40name:p%3Ass@example.test:8080";
+        assert_eq!(
+            validate_and_normalize_proxy_url(encoded_cred_url).unwrap(),
+            encoded_cred_url
+        );
+        assert_eq!(
+            redact_proxy_url_for_display(encoded_cred_url),
+            "http://example.test:8080"
+        );
+        let accepted = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: encoded_cred_url.to_string(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(accepted.mode, LlmProxyMode::Custom);
+        assert_eq!(
+            accepted.custom_url.as_deref(),
+            Some("http://example.test:8080")
+        );
+        assert!(accepted.has_custom_credentials);
+    }
+
+    #[tokio::test]
+    async fn proxy_settings_credentials_malformed_draft_keeps_valid_draft_redacted() {
+        let dir = tempfile::tempdir().unwrap();
+        let paths = AppPaths::portable(dir.path());
+        let client = LlmClient::with_paths(paths.clone(), Duration::from_secs(5));
+
+        let secret_user = "saved_user_marker_4c1d";
+        let secret_pass = "saved_pass_marker_8e2f";
+        let secret_url = format!("socks5h://{secret_user}:{secret_pass}@127.0.0.1:1080");
+        let saved = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: secret_url.clone(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            saved.custom_url.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert!(saved.has_custom_credentials);
+
+        let dummy_user = "dummy_user_marker_5a6b";
+        let dummy_pass = "dummy_pass_marker_7c8d";
+        let malformed = format!("http:///{dummy_user}:{dummy_pass}@127.0.0.1:1080");
+        assert_eq!(redact_proxy_url_for_display(&malformed), "<redacted>");
+        let update = LlmProxySettingsUpdate {
+            mode: LlmProxyMode::Direct,
+            custom_url_action: Some(LlmProxyCustomUrlAction::Set { url: malformed }),
+        };
+        let update_debug = format!("{update:?}");
+        assert!(!update_debug.contains(dummy_user));
+        assert!(!update_debug.contains(dummy_pass));
+        assert!(update_debug.contains("<redacted>"));
+
+        let switched = client.update_proxy_settings_intent(update).await.unwrap();
+        assert_eq!(switched.mode, LlmProxyMode::Direct);
+        assert_eq!(
+            switched.custom_url.as_deref(),
+            Some("socks5h://127.0.0.1:1080")
+        );
+        assert!(switched.has_custom_credentials);
+
+        let response_debug = format!("{switched:?}");
+        let got = client.proxy_settings_view();
+        assert_eq!(got, switched);
+        let got_json = serde_json::to_string(&got).unwrap();
+        for text in [response_debug.as_str(), got_json.as_str()] {
+            assert!(!text.contains(secret_user));
+            assert!(!text.contains(secret_pass));
+            assert!(!text.contains(dummy_user));
+            assert!(!text.contains(dummy_pass));
+        }
+
+        let loaded = load_proxy_settings(&paths);
+        assert_eq!(loaded.mode, LlmProxyMode::Direct);
+        assert_eq!(loaded.custom_url, Some(secret_url.clone()));
+        let raw = std::fs::read_to_string(
+            paths.data_dir.join(LLM_PROXY_SETTINGS_FILE_NAME),
+        )
+        .unwrap();
+        assert!(!raw.contains(dummy_user));
+        assert!(!raw.contains(dummy_pass));
+
+        let valid_draft_settings = LlmProxySettings {
+            mode: LlmProxyMode::Custom,
+            custom_url: Some(secret_url.clone()),
+        };
+        for bad in ["http://%65xample.test:8080", "https://example.test/."] {
+            client
+                .update_proxy_settings(valid_draft_settings.clone())
+                .await
+                .unwrap();
+            assert!(validate_and_normalize_proxy_url(bad).is_err());
+            assert_eq!(redact_proxy_url_for_display(bad), "<redacted>");
+
+            let rejected_custom = client
+                .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                    mode: LlmProxyMode::Custom,
+                    custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                        url: bad.to_string(),
+                    }),
+                })
+                .await;
+            assert!(rejected_custom.is_err());
+            assert_eq!(client.proxy_settings(), valid_draft_settings);
+            assert_eq!(load_proxy_settings(&paths), valid_draft_settings);
+
+            for fallback_mode in [LlmProxyMode::Direct, LlmProxyMode::System] {
+                let switched_mode = client
+                    .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                        mode: fallback_mode,
+                        custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                            url: bad.to_string(),
+                        }),
+                    })
+                    .await
+                    .unwrap();
+                assert_eq!(switched_mode.mode, fallback_mode);
+                assert_eq!(
+                    switched_mode.custom_url.as_deref(),
+                    Some("socks5h://127.0.0.1:1080")
+                );
+                assert!(switched_mode.has_custom_credentials);
+                let persisted = load_proxy_settings(&paths);
+                assert_eq!(persisted.mode, fallback_mode);
+                assert_eq!(persisted.custom_url.as_deref(), Some(secret_url.as_str()));
+            }
+        }
+
+        let encoded_cred_url = "http://user%40name:p%3Ass@example.test:8080";
+        assert_eq!(
+            validate_and_normalize_proxy_url(encoded_cred_url).unwrap(),
+            encoded_cred_url
+        );
+        assert_eq!(
+            redact_proxy_url_for_display(encoded_cred_url),
+            "http://example.test:8080"
+        );
+        let encoded_view = client
+            .update_proxy_settings_intent(LlmProxySettingsUpdate {
+                mode: LlmProxyMode::Custom,
+                custom_url_action: Some(LlmProxyCustomUrlAction::Set {
+                    url: encoded_cred_url.to_string(),
+                }),
+            })
+            .await
+            .unwrap();
+        assert_eq!(encoded_view.mode, LlmProxyMode::Custom);
+        assert_eq!(
+            encoded_view.custom_url.as_deref(),
+            Some("http://example.test:8080")
+        );
+        assert!(encoded_view.has_custom_credentials);
+        let encoded_debug = format!("{encoded_view:?}");
+        let encoded_json = serde_json::to_string(&encoded_view).unwrap();
+        for text in [encoded_debug.as_str(), encoded_json.as_str()] {
+            assert!(!text.contains("user%40name"));
+            assert!(!text.contains("p%3Ass"));
+        }
     }
 }

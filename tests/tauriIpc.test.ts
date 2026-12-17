@@ -92,6 +92,31 @@ describe('src/lib/tauri.ts', () => {
     expect(() => toUint8Array(payload)).toThrow(TypeError);
     expect(() => toArrayBuffer(payload)).toThrow(TypeError);
   });
+
+  it('gets and updates global LLM proxy settings through IPC patch payload', async () => {
+    const { getLlmProxySettings, updateLlmProxySettings } = await import('@/lib/tauri');
+    const view = { mode: 'system', customUrl: null, hasCustomCredentials: false };
+    coreMocks.invoke.mockResolvedValueOnce(view);
+    await expect(getLlmProxySettings()).resolves.toEqual(view);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('llm_get_proxy_settings', undefined);
+
+    const updated = {
+      mode: 'custom',
+      customUrl: 'http://127.0.0.1:7890',
+      hasCustomCredentials: true,
+    };
+    coreMocks.invoke.mockResolvedValueOnce(updated);
+    const patch = {
+      mode: 'custom' as const,
+      customUrlAction: { mode: 'set' as const, url: 'http://127.0.0.1:7890' },
+    };
+    await expect(updateLlmProxySettings(patch)).resolves.toEqual(updated);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('llm_update_proxy_settings', { patch });
+
+    coreMocks.isTauri.mockReturnValue(false);
+    await expect(getLlmProxySettings()).rejects.toThrow('桌面端');
+    await expect(updateLlmProxySettings(patch)).rejects.toThrow('桌面端');
+  });
 });
 
 describe('fontLoader - Tauri IPC', () => {
@@ -215,7 +240,7 @@ describe('fontLoader - Tauri IPC', () => {
 describe('llmClient - Tauri IPC', () => {
   async function makeConfig() {
     const { createDefaultLlmConfig } = await import('@/lib/llm/configStore');
-    return { ...createDefaultLlmConfig(), connectionMode: 'proxy' as const, apiKey: 'sk-test' };
+    return { ...createDefaultLlmConfig(), apiKey: 'sk-test' };
   }
 
   it('passes llm_request payload and parses response with leading UTF-8 BOM', async () => {
@@ -237,6 +262,29 @@ describe('llmClient - Tauri IPC', () => {
       targetUrl: config.apiUrl,
       apiKey: 'sk-test',
       payload: { model: config.model },
+    });
+  });
+
+  it('routes desktop requests through llm_request even for legacy connectionMode: direct', async () => {
+    const { completeLlmText } = await import('@/lib/llm/llmClient');
+    const config = {
+      ...(await makeConfig()),
+      connectionMode: 'direct' as const,
+    };
+    coreMocks.invoke.mockResolvedValue({
+      status: 200,
+      contentType: 'application/json',
+      body: JSON.stringify({ choices: [{ message: { content: 'OK' } }] }),
+    });
+
+    const result = await completeLlmText(config, [{ role: 'user', content: 'Ping' }]);
+
+    expect(result.text).toBe('OK');
+    const [command, args] = coreMocks.invoke.mock.calls[0] as [string, Record<string, unknown>];
+    expect(command).toBe('llm_request');
+    expect(args.request).toMatchObject({
+      targetUrl: config.apiUrl,
+      apiKey: 'sk-test',
     });
   });
 

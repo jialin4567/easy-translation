@@ -25,8 +25,9 @@ pub use engine::{
     RunProcessOutput,
 };
 pub use fonts::{
-    build_engine_font_dir, check_ass_content_fonts, check_ass_fonts, get_pgs_font_catalog,
-    PgsEngineFontRename, PgsFontCatalog, PgsFontFile,
+    build_engine_font_dir, build_engine_font_dir_with_gate, check_ass_content_fonts,
+    check_ass_fonts, get_pgs_font_catalog, PgsEngineFontRename, PgsFontCatalog, PgsFontFile,
+    PgsFsGate,
 };
 pub use manager::{
     PgsCancelResult, PgsJobManager, PgsRenderContext, PgsRenderer, RenderFuture, SupReadResult,

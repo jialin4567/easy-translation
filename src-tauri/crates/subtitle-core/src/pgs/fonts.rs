@@ -8,6 +8,10 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
+#[cfg(any(test, feature = "test-hooks"))]
+use std::sync::{Arc, Mutex};
 
 use crate::fonts::{fallback_family_from_file_name, list_fonts, read_font_name_info, FontSource};
 use crate::paths::AppPaths;
@@ -338,17 +342,142 @@ pub fn check_ass_content_fonts(
     check_ass_fonts(&extract_ass_fonts(ass_content), &catalog)
 }
 
+/// 协调 PGS 临时目录写入与退出清理的同步门闩。
+///
+/// - 任何写入操作须先调用 `enter()` 获取读锁并确认未开始退出；
+/// - `shutdown_cleanup` 先原子置位 `shutting_down`，再通过 `lock_for_cleanup()` 获取写锁，
+///   等待所有已入闸的同步文件写入结束后再删除 `pgs-tmp`。
+#[derive(Default)]
+pub struct PgsFsGate {
+    shutting_down: AtomicBool,
+    rw: RwLock<()>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    pre_font_dir_hook: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
+    #[cfg(any(test, feature = "test-hooks"))]
+    post_font_dir_hook: Mutex<Option<Arc<dyn Fn(&Path) + Send + Sync>>>,
+}
+
+impl PgsFsGate {
+    pub fn is_shutting_down(&self) -> bool {
+        self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    pub fn begin_shutdown(&self) {
+        self.shutting_down.store(true, Ordering::SeqCst);
+    }
+
+    /// 若未处于退出状态则返回读锁；获取读锁后再次校验，避免与 `lock_for_cleanup()` 竞态。
+    pub fn enter(&self) -> Option<RwLockReadGuard<'_, ()>> {
+        if self.is_shutting_down() {
+            return None;
+        }
+        let guard = self.rw.read().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.is_shutting_down() {
+            return None;
+        }
+        Some(guard)
+    }
+
+    /// 退出清理专用：置位退出标记并等待所有已入闸的同步写入释放读锁。
+    pub fn lock_for_cleanup(&self) -> RwLockWriteGuard<'_, ()> {
+        self.shutting_down.store(true, Ordering::SeqCst);
+        self.rw.write().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_font_dir_hooks_for_test(
+        &self,
+        pre_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+        post_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    ) {
+        *self
+            .pre_font_dir_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = pre_hook;
+        *self
+            .post_font_dir_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = post_hook;
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn run_pre_font_dir_hook(&self, target_dir: &Path) {
+        let hook = self
+            .pre_font_dir_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(target_dir);
+        }
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    fn run_post_font_dir_hook(&self, target_dir: &Path) {
+        let hook = self
+            .post_font_dir_hook
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(hook) = hook {
+            hook(target_dir);
+        }
+    }
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+struct FontDirPostHookGuard<'a> {
+    gate: Option<&'a PgsFsGate>,
+    target_dir: &'a Path,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+impl Drop for FontDirPostHookGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(gate) = self.gate {
+            gate.run_post_font_dir_hook(self.target_dir);
+        }
+    }
+}
+
 /// 把字体池聚合到一个临时目录供 CLI 使用。
 ///
 /// `catalog.files` 已按「自定义/额外 → 内置」排序，同名文件先到先得；
 /// 默认用 symlink（不复制几十 MB 的中文字体），失败时回退 copy。
 pub fn build_engine_font_dir(catalog: &PgsFontCatalog, target_dir: &Path) -> (usize, usize) {
+    build_engine_font_dir_with_gate(catalog, target_dir, None)
+}
+
+/// 带退出同步门闩的字体目录聚合；若已收到退出信号则直接跳过目录创建与复制。
+pub fn build_engine_font_dir_with_gate(
+    catalog: &PgsFontCatalog,
+    target_dir: &Path,
+    gate: Option<&PgsFsGate>,
+) -> (usize, usize) {
+    #[cfg(any(test, feature = "test-hooks"))]
+    let _post_guard = FontDirPostHookGuard { gate, target_dir };
+    #[cfg(any(test, feature = "test-hooks"))]
+    if let Some(gate) = gate {
+        gate.run_pre_font_dir_hook(target_dir);
+    }
+
+    let _guard = match gate {
+        Some(gate) => match gate.enter() {
+            Some(guard) => Some(guard),
+            None => return (0, 0),
+        },
+        None => None,
+    };
+
     let _ = std::fs::create_dir_all(target_dir);
     let mut linked = 0usize;
     let mut copied = 0usize;
     let mut used: HashSet<String> = HashSet::new();
 
     for font in &catalog.files {
+        if gate.is_some_and(PgsFsGate::is_shutting_down) {
+            break;
+        }
         let Some(file_name) = font.file_path.file_name().and_then(|name| name.to_str()) else {
             continue;
         };

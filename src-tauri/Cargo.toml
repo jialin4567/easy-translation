@@ -44,3 +44,6 @@ tokio.workspace = true
 [features]
 # Tauri 默认以 custom-protocol 打包前端静态资源；`tauri dev` 走 devUrl 不启用。
 custom-protocol = ["tauri/custom-protocol"]
+
+[dev-dependencies]
+subtitle-core = { path = "crates/subtitle-core", features = ["test-hooks"] }

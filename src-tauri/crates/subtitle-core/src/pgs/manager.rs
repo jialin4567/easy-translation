@@ -24,7 +24,9 @@ use super::engine::{
     detect_capabilities, render_with_mkvtool, EngineRenderRequest, EngineRenderResult,
     PgsEngineError, PgsEngineErrorCode,
 };
-use super::fonts::{build_engine_font_dir, check_ass_fonts, get_pgs_font_catalog};
+use super::fonts::{
+    build_engine_font_dir_with_gate, check_ass_fonts, get_pgs_font_catalog, PgsFsGate,
+};
 use super::normalize::{
     apply_fallback_fonts, extract_ass_fonts, normalize_style_colors, rename_ass_fonts,
     sanitize_base_name, validate_ass_content, AssFontRename, AssFontUsage, AssValidationResult,
@@ -51,6 +53,7 @@ pub struct PgsRenderContext {
     pub cancel: watch::Receiver<bool>,
     /// 引擎可执行文件（由 `PgsEngineConfig` 解析，测试可注入假脚本）。
     pub bin: PathBuf,
+    pub fs_gate: Option<Arc<PgsFsGate>>,
 }
 
 pub enum PgsCancelResult {
@@ -73,6 +76,7 @@ pub struct PgsJobManager {
     engine_config: PgsEngineConfig,
     renderer: PgsRenderer,
     root_dir: PathBuf,
+    fs_gate: Arc<PgsFsGate>,
     inner: Mutex<Inner>,
 }
 
@@ -134,8 +138,26 @@ impl PgsJobManager {
             engine_config,
             renderer: renderer.unwrap_or_else(default_renderer),
             root_dir,
+            fs_gate: Arc::new(PgsFsGate::default()),
             inner: Mutex::new(Inner::default()),
         }
+    }
+
+    pub fn is_shutting_down(&self) -> bool {
+        self.fs_gate.is_shutting_down()
+    }
+
+    pub fn job_count(&self) -> usize {
+        self.lock().jobs.len()
+    }
+
+    #[cfg(any(test, feature = "test-hooks"))]
+    pub fn set_font_dir_hooks_for_test(
+        &self,
+        pre_hook: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>,
+        post_hook: Option<Arc<dyn Fn(&std::path::Path) + Send + Sync>>,
+    ) {
+        self.fs_gate.set_font_dir_hooks_for_test(pre_hook, post_hook);
     }
 
     pub fn paths(&self) -> &AppPaths {
@@ -160,9 +182,15 @@ impl PgsJobManager {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
-    /// 队列满时返回 `QUEUE_FULL`（503）。
+    /// 队列满时返回 `QUEUE_FULL`（503）；应用退出中返回 `SERVICE_SHUTTING_DOWN`（503）。
     pub fn create_job(self: &Arc<Self>, input: PgsJobInput) -> Result<PgsJobSnapshot, PgsApiError> {
         let mut inner = self.lock();
+        if self.is_shutting_down() {
+            return Err(PgsApiError::unavailable(
+                "SERVICE_SHUTTING_DOWN",
+                "应用正在退出，无法创建渲染任务",
+            ));
+        }
         self.prune_locked(&mut inner);
 
         if inner.queue.len() >= self.limits.max_queue_size {
@@ -376,8 +404,9 @@ impl PgsJobManager {
             .map_err(|error| PgsApiError::with_code(500, "SAVE_FAILED", error.to_string()))
     }
 
-    /// 应用退出：取消全部任务、丢弃句柄并删除 `pgs-tmp`。
+    /// 应用退出：封口新作业、取消全部任务、等待已入闸的文件写入结束并删除 `pgs-tmp`。
     pub fn shutdown_cleanup(&self) {
+        self.fs_gate.begin_shutdown();
         let mut inner = self.lock();
         for job in inner.jobs.values() {
             let _ = job.cancel_tx.send(true);
@@ -392,6 +421,8 @@ impl PgsJobManager {
         inner.queue.clear();
         inner.running = 0;
         drop(inner);
+
+        let _cleanup_guard = self.fs_gate.lock_for_cleanup();
         let _ = std::fs::remove_dir_all(&self.root_dir);
     }
 
@@ -420,6 +451,12 @@ impl PgsJobManager {
         self: &Arc<Self>,
         request: CreatePgsJobRequest,
     ) -> Result<PgsJobSnapshot, PgsApiError> {
+        if self.is_shutting_down() {
+            return Err(PgsApiError::unavailable(
+                "SERVICE_SHUTTING_DOWN",
+                "应用正在退出，无法创建渲染任务",
+            ));
+        }
         let text = validate_request_ass(Some(&request.ass_content), &self.limits)?;
 
         let resolution = PgsResolution::parse(request.resolution.trim())
@@ -533,6 +570,9 @@ impl PgsJobManager {
     }
 
     fn pump_locked(self: &Arc<Self>, inner: &mut Inner) {
+        if self.is_shutting_down() {
+            return;
+        }
         while inner.running < self.limits.max_concurrency {
             let Some(id) = inner.queue.pop_front() else {
                 break;
@@ -636,12 +676,26 @@ impl PgsJobManager {
         init: &JobInit,
         cancel: watch::Receiver<bool>,
     ) -> Result<EngineRenderResult, PgsEngineError> {
-        std::fs::create_dir_all(&init.temp_dir).map_err(|error| {
-            PgsEngineError::new(
-                PgsEngineErrorCode::EngineFailed,
-                format!("创建任务目录失败：{error}"),
-            )
-        })?;
+        {
+            let Some(_fs_guard) = manager.fs_gate.enter() else {
+                return Err(PgsEngineError::new(
+                    PgsEngineErrorCode::EngineCancelled,
+                    "应用正在退出，任务已取消",
+                ));
+            };
+            if *cancel.borrow() {
+                return Err(PgsEngineError::new(
+                    PgsEngineErrorCode::EngineCancelled,
+                    "渲染任务已取消",
+                ));
+            }
+            std::fs::create_dir_all(&init.temp_dir).map_err(|error| {
+                PgsEngineError::new(
+                    PgsEngineErrorCode::EngineFailed,
+                    format!("创建任务目录失败：{error}"),
+                )
+            })?;
+        }
 
         let paths = manager.paths.clone();
         let extra_dirs = manager.engine_config.extra_font_dirs.clone();
@@ -655,6 +709,13 @@ impl PgsJobManager {
                     )
                 })?;
 
+        if manager.is_shutting_down() || *cancel.borrow() {
+            return Err(PgsEngineError::new(
+                PgsEngineErrorCode::EngineCancelled,
+                "渲染任务已取消",
+            ));
+        }
+
         let renamed = if catalog.engine_renames.is_empty() {
             init.ass_content.clone()
         } else {
@@ -667,14 +728,38 @@ impl PgsJobManager {
         };
         let ass_content = normalize_style_colors(&renamed);
         let ass_path = init.temp_dir.join("input.ass");
-        tokio::fs::write(&ass_path, ass_content.as_bytes())
+        {
+            let fs_gate = Arc::clone(&manager.fs_gate);
+            let ass_path_clone = ass_path.clone();
+            let cancel_check = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                let Some(_fs_guard) = fs_gate.enter() else {
+                    return Err(PgsEngineError::new(
+                        PgsEngineErrorCode::EngineCancelled,
+                        "应用正在退出，任务已取消",
+                    ));
+                };
+                if *cancel_check.borrow() {
+                    return Err(PgsEngineError::new(
+                        PgsEngineErrorCode::EngineCancelled,
+                        "渲染任务已取消",
+                    ));
+                }
+                std::fs::write(&ass_path_clone, ass_content.as_bytes()).map_err(|error| {
+                    PgsEngineError::new(
+                        PgsEngineErrorCode::EngineFailed,
+                        format!("写入 ASS 失败：{error}"),
+                    )
+                })
+            })
             .await
             .map_err(|error| {
                 PgsEngineError::new(
                     PgsEngineErrorCode::EngineFailed,
-                    format!("写入 ASS 失败：{error}"),
+                    format!("写入 ASS 任务失败：{error}"),
                 )
-            })?;
+            })??;
+        }
         // 已落盘：释放内存中的 ASS 正文。
         {
             let mut inner = manager.lock();
@@ -685,14 +770,24 @@ impl PgsJobManager {
 
         let font_dir = init.temp_dir.join("fonts");
         let font_dir_clone = font_dir.clone();
-        tokio::task::spawn_blocking(move || build_engine_font_dir(&catalog, &font_dir_clone))
-            .await
-            .map_err(|error| {
-                PgsEngineError::new(
-                    PgsEngineErrorCode::EngineFailed,
-                    format!("聚合字体目录失败：{error}"),
-                )
-            })?;
+        let fs_gate = Arc::clone(&manager.fs_gate);
+        tokio::task::spawn_blocking(move || {
+            build_engine_font_dir_with_gate(&catalog, &font_dir_clone, Some(&fs_gate))
+        })
+        .await
+        .map_err(|error| {
+            PgsEngineError::new(
+                PgsEngineErrorCode::EngineFailed,
+                format!("聚合字体目录失败：{error}"),
+            )
+        })?;
+
+        if manager.is_shutting_down() || *cancel.borrow() {
+            return Err(PgsEngineError::new(
+                PgsEngineErrorCode::EngineCancelled,
+                "渲染任务已取消",
+            ));
+        }
 
         let context = PgsRenderContext {
             engine: init.engine,
@@ -704,6 +799,7 @@ impl PgsJobManager {
             timeout_ms: init.timeout_ms,
             cancel,
             bin: manager.engine_config.resolve_mkvtool_bin_now(),
+            fs_gate: Some(Arc::clone(&manager.fs_gate)),
         };
         let renderer = Arc::clone(&manager.renderer);
         match tokio::time::timeout(Duration::from_millis(init.timeout_ms), (renderer)(context))
@@ -832,6 +928,7 @@ fn default_renderer() -> PgsRenderer {
                 timeout_ms: context.timeout_ms,
                 cancel: Some(context.cancel),
                 bin: context.bin,
+                fs_gate: context.fs_gate,
             })
             .await
         })
@@ -1563,6 +1660,58 @@ mod tests {
             override_config.resolve_mkvtool_bin_now(),
             PathBuf::from("/nonexistent/mkvtool-override")
         );
+    }
+
+    #[tokio::test]
+    async fn shutdown_cleanup_rejects_new_jobs_and_waits_for_active_fs_write() {
+        let (_dir, paths) = test_paths();
+        let semaphore = Arc::new(Semaphore::new(0));
+        let manager = test_manager(
+            &paths,
+            test_limits(),
+            gated_renderer(semaphore, Arc::new(AtomicUsize::new(0))),
+        );
+
+        // 模拟已有已入闸的同步文件写入正在进行中。
+        let active_guard = manager.fs_gate.enter().expect("gate open");
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::channel();
+        let manager_clone = Arc::clone(&manager);
+        let shutdown_thread = std::thread::spawn(move || {
+            manager_clone.shutdown_cleanup();
+            let _ = shutdown_tx.send(());
+        });
+
+        // 在写入守卫释放前，shutdown_cleanup 置位退出标记并等待写入结束，不得提前完成删除。
+        wait_until(|| manager.is_shutting_down(), Duration::from_secs(2)).await;
+        assert!(shutdown_rx.recv_timeout(Duration::from_millis(50)).is_err());
+
+        // 退出封口期间，无论同步 create_job 还是桌面异步 create_job_from_request 都必须被拒绝。
+        let sync_err = manager.create_job(input()).unwrap_err();
+        assert_eq!(sync_err.code.as_deref(), Some("SERVICE_SHUTTING_DOWN"));
+        let async_err = manager
+            .create_job_from_request(CreatePgsJobRequest {
+                ass_content: input().ass_content,
+                file_name: Some("EP01.ass".to_string()),
+                engine: Some("mkvtool".to_string()),
+                resolution: "1920x1080".to_string(),
+                fps: "23.976".to_string(),
+                fallback_font: None,
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(async_err.code.as_deref(), Some("SERVICE_SHUTTING_DOWN"));
+
+        // 写入方创建目录后释放守卫，shutdown_cleanup 随后完成最终删除。
+        std::fs::create_dir_all(manager.root_dir().join("active-write/fonts")).unwrap();
+        drop(active_guard);
+
+        shutdown_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("shutdown completes after active write releases");
+        shutdown_thread.join().expect("join shutdown");
+        assert!(!manager.root_dir().exists());
+        assert_eq!(manager.job_count(), 0);
+        assert!(manager.fs_gate.enter().is_none());
     }
 
     #[test]

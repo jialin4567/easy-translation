@@ -7,6 +7,10 @@ license.workspace = true
 authors.workspace = true
 description = "字幕大师核心业务层：便携路径、字体扫描、LLM 代理与 ASS→PGS 渲染队列（无 GUI 依赖）"
 
+[features]
+# 供跨 crate 集成测试注入阻塞点，生产构建默认不启用。
+test-hooks = []
+
 [dependencies]
 encoding_rs = "0.8"
 regex = "1"
@@ -28,6 +32,7 @@ uuid = { version = "1", features = ["v4"] }
 windows-sys = { version = "0.60", features = [
   "Win32_Foundation",
   "Win32_Security",
+  "Win32_Storage_FileSystem",
   "Win32_System_JobObjects",
   "Win32_System_Threading",
 ] }

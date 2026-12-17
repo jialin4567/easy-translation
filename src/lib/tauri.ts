@@ -12,6 +12,47 @@ export interface AppInfo {
   webviewDataDir: string | null;
 }
 
+/** 与 `subtitle_core::mcp::McpSettings`（camelCase）保持一致。 */
+export interface McpSettings {
+  enabled: boolean;
+  autoStart: boolean;
+  port: number;
+  authToken: string | null;
+}
+
+/** 与 `subtitle_core::mcp::McpToolSummary`（camelCase）保持一致。 */
+export interface McpToolSummary {
+  name: string;
+  description: string;
+}
+
+/** 与 `subtitle_core::mcp::McpStatusSnapshot`（camelCase）保持一致。 */
+export interface McpStatusSnapshot {
+  enabled: boolean;
+  autoStart: boolean;
+  port: number;
+  hasAuthToken: boolean;
+  running: boolean;
+  endpointUrl: string;
+  lastError: string | null;
+  toolCount: number;
+  tools: McpToolSummary[];
+}
+
+/** 与 `subtitle_core::mcp::McpAuthTokenAction`（serde tag = mode）保持一致。 */
+export type McpAuthTokenAction =
+  | { mode: 'keep' }
+  | { mode: 'set'; token: string }
+  | { mode: 'clear' };
+
+/** 与 `subtitle_core::mcp::McpSettingsUpdate`（camelCase，字段级合并）保持一致。 */
+export interface McpSettingsUpdate {
+  enabled?: boolean;
+  autoStart?: boolean;
+  port?: number;
+  authTokenAction?: McpAuthTokenAction;
+}
+
 /**
  * 判断当前是否运行在可用的 Tauri WebView 内。
  *
@@ -51,6 +92,20 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function openCustomFontsDir(): Promise<void> {
   return invokeTauri<void>('open_custom_fonts_dir');
+}
+
+export function getMcpStatus(): Promise<McpStatusSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('MCP 服务仅在桌面端可用'));
+  }
+  return invokeTauri<McpStatusSnapshot>('mcp_get_status');
+}
+
+export function updateMcpSettings(patch: McpSettingsUpdate): Promise<McpStatusSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error('MCP 服务仅在桌面端可用'));
+  }
+  return invokeTauri<McpStatusSnapshot>('mcp_update_settings', { patch });
 }
 
 const typedArrayToStringTagGetter = Object.getOwnPropertyDescriptor(

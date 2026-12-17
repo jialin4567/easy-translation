@@ -5,8 +5,10 @@
 
 pub mod fonts;
 pub mod llm;
+pub mod mcp;
 pub mod paths;
 pub mod pgs;
+pub mod subtitle;
 
 pub use fonts::{
     list_fonts, read_font_bytes, FontFileError, FontFormat, FontNameInfo, FontSource,

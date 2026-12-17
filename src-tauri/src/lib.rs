@@ -5,12 +5,15 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use subtitle_core::fonts::{list_app_fonts, read_font_bytes, FontSource, ServerFontCatalog};
 use subtitle_core::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
+use subtitle_core::mcp::{
+    McpContext, McpServerManager, McpSettingsUpdate, McpStatusSnapshot,
+};
 use subtitle_core::paths::{AppPaths, AppPathsInput};
 use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
@@ -133,6 +136,8 @@ pub struct AppState {
     pub pgs: Arc<PgsJobManager>,
     pub llm: LlmClient,
     pub llm_cancels: LlmCancelMap,
+    pub mcp: Arc<McpServerManager>,
+    shutdown_once: OnceLock<()>,
 }
 
 enum RegisterRejection {
@@ -371,6 +376,20 @@ fn pgs_save_job_sup(
     state.pgs.save_job_sup(&id, &PathBuf::from(dest_path))
 }
 
+#[tauri::command]
+fn mcp_get_status(state: State<'_, AppState>) -> McpStatusSnapshot {
+    state.mcp.status()
+}
+
+#[tauri::command]
+async fn mcp_update_settings(
+    state: State<'_, AppState>,
+    patch: McpSettingsUpdate,
+) -> Result<McpStatusSnapshot, String> {
+    let mcp = Arc::clone(&state.mcp);
+    mcp.apply_settings_update(patch).await
+}
+
 fn format_window_title(version: &str) -> String {
     format!("字幕大师 v{version}")
 }
@@ -399,10 +418,15 @@ fn resolve_app_paths(app: &tauri::App) -> Result<AppPaths, Box<dyn std::error::E
     }))
 }
 
-fn shutdown(app: &AppHandle) {
-    if let Some(state) = app.try_state::<AppState>() {
+/// 应用退出统一协调：先用 `OnceLock` 保证重复退出事件共享同一次清理且幂等。
+///
+/// 严格顺序：① 永久封住 MCP 并等待停服排空（阻止迟到启动/设置更新与新 PGS 提交），
+/// ② 最后取消 PGS 任务并清理临时目录，避免退出过程中被迟到的 MCP 请求重建。
+fn shutdown_app_services(state: &AppState) {
+    state.shutdown_once.get_or_init(|| {
+        tauri::async_runtime::block_on(state.mcp.shutdown_for_app_exit());
         state.pgs.shutdown_cleanup();
-    }
+    });
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -419,11 +443,23 @@ pub fn run() {
                 .unwrap_or_else(|| PathBuf::from("."));
             let pgs = Arc::new(PgsJobManager::for_app(paths.clone(), exe_dir));
             let llm = LlmClient::from_env();
+            let app_version = app.package_info().version.to_string();
+            let mcp = Arc::new(McpServerManager::new(McpContext {
+                app_version,
+                paths: paths.clone(),
+                pgs: Arc::clone(&pgs),
+            }));
             app.manage(AppState {
                 paths,
                 pgs,
                 llm,
                 llm_cancels: Arc::new(Mutex::new(LlmCancelRegistry::new())),
+                mcp: Arc::clone(&mcp),
+                shutdown_once: OnceLock::new(),
+            });
+            // 不阻塞主窗口创建：异步按持久化配置决定是否自动启动本机 MCP 服务。
+            tauri::async_runtime::spawn(async move {
+                mcp.auto_start_if_configured().await;
             });
 
             let state = app.state::<AppState>();
@@ -448,11 +484,6 @@ pub fn run() {
             builder.build()?;
             Ok(())
         })
-        .on_window_event(|window, event| {
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
-                shutdown(&window.app_handle().clone());
-            }
-        })
         .invoke_handler(tauri::generate_handler![
             app_info,
             open_custom_fonts_dir,
@@ -466,13 +497,17 @@ pub fn run() {
             pgs_get_job,
             pgs_cancel_job,
             pgs_read_job_sup,
-            pgs_save_job_sup
+            pgs_save_job_sup,
+            mcp_get_status,
+            mcp_update_settings
         ])
         .build(tauri::generate_context!())
         .expect("error while building subtitle-master")
         .run(|app_handle, event| {
             if let RunEvent::Exit = event {
-                shutdown(app_handle);
+                if let Some(state) = app_handle.try_state::<AppState>() {
+                    shutdown_app_services(&state);
+                }
             }
         });
 }
@@ -594,5 +629,348 @@ mod tests {
         let later = start + Duration::from_secs(1) + EARLY_CANCEL_TTL;
         registry.cancel("req-fresh", later);
         assert_eq!(registry.early_cancel_len(), 1);
+    }
+
+    use subtitle_core::mcp::{
+        load_settings, save_settings, McpAuthTokenAction, McpSettings,
+    };
+    use subtitle_core::pgs::{
+        EngineRenderResult, PgsEngineConfig, PgsEngineError, PgsEngineId, PgsFps, PgsJobInput,
+        PgsLimits, PgsRenderContext, PgsRenderer, PgsResolution, RenderFuture,
+    };
+
+    struct TestDir(PathBuf);
+
+    impl TestDir {
+        fn new() -> Self {
+            static COUNTER: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let path = std::env::temp_dir().join(format!(
+                "subtitle-master-mcp-exit-{}-{seq}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create test dir");
+            Self(path)
+        }
+
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn free_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).expect("bind free port");
+        listener.local_addr().expect("local addr").port()
+    }
+
+    fn test_pgs_manager(paths: &AppPaths) -> Arc<PgsJobManager> {
+        let engine_config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            &paths.pgs_tmp_dir,
+            "x86_64-unknown-linux-gnu",
+        );
+        let renderer: PgsRenderer =
+            Arc::new(|_context: PgsRenderContext| -> RenderFuture {
+                Box::pin(async {
+                    std::future::pending::<Result<EngineRenderResult, PgsEngineError>>().await
+                })
+            });
+        Arc::new(PgsJobManager::new(
+            paths.clone(),
+            paths.pgs_tmp_dir.clone(),
+            PgsLimits::default(),
+            engine_config,
+            Some(renderer),
+        ))
+    }
+
+    fn test_app_state(
+        paths: AppPaths,
+        pgs: Arc<PgsJobManager>,
+        mcp: Arc<McpServerManager>,
+    ) -> AppState {
+        AppState {
+            paths,
+            pgs,
+            llm: LlmClient::from_env(),
+            llm_cancels: new_cancels(),
+            mcp,
+            shutdown_once: OnceLock::new(),
+        }
+    }
+
+    #[test]
+    fn mcp_exit_seals_late_auto_start_and_settings_updates() {
+        let dir = TestDir::new();
+        let paths = AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let pgs = test_pgs_manager(&paths);
+        let port = free_loopback_port();
+        let saved = McpSettings {
+            enabled: true,
+            auto_start: true,
+            port,
+            auth_token: Some("exit-token".to_string()),
+        };
+        save_settings(&paths, &saved).expect("save settings");
+        let mcp = Arc::new(McpServerManager::new(McpContext {
+            app_version: "1.0.0-test".to_string(),
+            paths: paths.clone(),
+            pgs: Arc::clone(&pgs),
+        }));
+        let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
+
+        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
+        assert!(started.running);
+        assert_eq!(started.port, port);
+
+        shutdown_app_services(&state);
+        assert!(!mcp.status().running);
+        assert_eq!(load_settings(&paths), saved, "退出停服不得改写磁盘配置");
+        assert!(!paths.pgs_tmp_dir.exists());
+
+        // 退出后迟到的自动启动不得重新绑定。
+        let late_start = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
+        assert!(!late_start.running);
+        assert_eq!(load_settings(&paths), saved);
+
+        // 退出后迟到的字段级与全量更新均必须被拒绝，且不改写磁盘、不绑定端口。
+        let late_patch =
+            tauri::async_runtime::block_on(mcp.apply_settings_update(McpSettingsUpdate {
+                enabled: Some(true),
+                auto_start: Some(true),
+                port: Some(port),
+                auth_token_action: Some(McpAuthTokenAction::Set {
+                    token: "changed-token".to_string(),
+                }),
+            }));
+        assert!(late_patch.is_err());
+        let late_full = tauri::async_runtime::block_on(mcp.update_settings(McpSettings {
+            enabled: true,
+            auto_start: true,
+            port,
+            auth_token: Some("changed-token".to_string()),
+        }));
+        assert!(late_full.is_err());
+        assert!(!mcp.status().running);
+        assert_eq!(load_settings(&paths), saved);
+        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("退出后端口必须保持未监听");
+        drop(probe);
+
+        // 重复退出事件共享同一次清理且幂等。
+        shutdown_app_services(&state);
+        assert!(!mcp.status().running);
+        assert_eq!(load_settings(&paths), saved);
+        assert!(!paths.pgs_tmp_dir.exists());
+    }
+
+    #[test]
+    fn mcp_exit_stops_mcp_before_clearing_pgs_jobs_and_temp_dir() {
+        let dir = TestDir::new();
+        let paths = AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let pgs = test_pgs_manager(&paths);
+        let port = free_loopback_port();
+        let saved = McpSettings {
+            enabled: true,
+            auto_start: true,
+            port,
+            auth_token: Some("exit-token".to_string()),
+        };
+        save_settings(&paths, &saved).expect("save settings");
+        let mcp = Arc::new(McpServerManager::new(McpContext {
+            app_version: "1.0.0-test".to_string(),
+            paths: paths.clone(),
+            pgs: Arc::clone(&pgs),
+        }));
+        let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
+        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
+        assert!(started.running);
+
+        let job = tauri::async_runtime::block_on(async {
+            pgs.create_job(PgsJobInput {
+                ass_content:
+                    "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
+                        .to_string(),
+                base_name: "EP01".to_string(),
+                engine: PgsEngineId::Mkvtool,
+                resolution: PgsResolution::P1920x1080,
+                fps: PgsFps::F23_976,
+                fallback_font: None,
+            })
+        })
+        .expect("create pgs job");
+        let job_dir = paths.pgs_tmp_dir.join(&job.id);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !job_dir.exists() {
+            assert!(Instant::now() < deadline, "PGS 任务临时目录未写入");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+
+        shutdown_app_services(&state);
+        assert!(!mcp.status().running);
+        assert!(pgs.get_job(&job.id).is_none(), "退出后 PGS 任务表应为空");
+        assert!(!paths.pgs_tmp_dir.exists(), "退出后 PGS 临时目录应被清理");
+
+        // 退出后迟到的 MCP 自动启动/设置更新不得重新绑定，也不得重建 PGS 临时目录。
+        let late_start = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
+        assert!(!late_start.running);
+        let late_update =
+            tauri::async_runtime::block_on(mcp.apply_settings_update(McpSettingsUpdate {
+                enabled: Some(true),
+                ..Default::default()
+            }));
+        assert!(late_update.is_err());
+        assert!(!mcp.status().running);
+        assert!(!paths.pgs_tmp_dir.exists());
+        assert_eq!(load_settings(&paths), saved);
+        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("退出后端口必须保持未监听");
+        drop(probe);
+    }
+
+    #[test]
+    fn mcp_exit_prevents_blocked_font_dir_task_from_recreating_pgs_tmp() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Condvar, Mutex};
+
+        let dir = TestDir::new();
+        let paths = AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let pgs = test_pgs_manager(&paths);
+        let port = free_loopback_port();
+        let saved = McpSettings {
+            enabled: true,
+            auto_start: true,
+            port,
+            auth_token: Some("exit-token".to_string()),
+        };
+        save_settings(&paths, &saved).expect("save settings");
+        let mcp = Arc::new(McpServerManager::new(McpContext {
+            app_version: "1.0.0-test".to_string(),
+            paths: paths.clone(),
+            pgs: Arc::clone(&pgs),
+        }));
+        let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
+        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
+        assert!(started.running);
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
+        let barrier = Arc::new((Mutex::new(false), Condvar::new()));
+        let watchdog_done = Arc::new(AtomicBool::new(false));
+
+        // 独立定时兜底线程：若测试提前失败或断言 panic，确保阻塞线程池中的屏障最终释放，防止 CI 挂死。
+        let watchdog_barrier = Arc::clone(&barrier);
+        let watchdog_done_clone = Arc::clone(&watchdog_done);
+        let watchdog = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while !watchdog_done_clone.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            let (lock, cvar) = &*watchdog_barrier;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            if !*released {
+                *released = true;
+                cvar.notify_all();
+            }
+        });
+
+        let barrier_for_hook = Arc::clone(&barrier);
+        let pre_hook = Arc::new(move |_target_dir: &std::path::Path| {
+            let _ = entered_tx.send(());
+            let (lock, cvar) = &*barrier_for_hook;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            while !*released {
+                released = cvar
+                    .wait(released)
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+            }
+        });
+        let post_hook = Arc::new(move |_target_dir: &std::path::Path| {
+            let _ = finished_tx.send(());
+        });
+        pgs.set_font_dir_hooks_for_test(Some(pre_hook), Some(post_hook));
+
+        let job = tauri::async_runtime::block_on(async {
+            pgs.create_job(PgsJobInput {
+                ass_content:
+                    "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
+                        .to_string(),
+                base_name: "EP01".to_string(),
+                engine: PgsEngineId::Mkvtool,
+                resolution: PgsResolution::P1920x1080,
+                fps: PgsFps::F23_976,
+                fallback_font: None,
+            })
+        })
+        .expect("create pgs job");
+        let job_dir = paths.pgs_tmp_dir.join(&job.id);
+        let font_dir = job_dir.join("fonts");
+
+        // 等待作业卡在字体准备阻塞任务中的 create_dir_all 之前。
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("font-prep blocking task should reach barrier before create_dir_all");
+        assert!(!font_dir.exists(), "到达屏障时 fonts 目录尚未创建");
+
+        // 触发应用退出并确认 MCP 已停、作业表已清空、pgs_tmp_dir 已删除。
+        shutdown_app_services(&state);
+        assert!(!mcp.status().running);
+        assert_eq!(pgs.job_count(), 0, "退出后 PGS 作业表必须为空");
+        assert!(pgs.get_job(&job.id).is_none());
+        assert!(!paths.pgs_tmp_dir.exists(), "退出后 pgs_tmp_dir 必须不存在");
+
+        // 释放屏障并等待该阻塞字体准备任务实际结束，确认不会重建 pgs_tmp_dir 或 jobs。
+        {
+            let (lock, cvar) = &*barrier;
+            let mut released = lock.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            *released = true;
+            cvar.notify_all();
+        }
+        finished_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("blocked font-prep task should finish after barrier release");
+
+        assert_eq!(pgs.job_count(), 0);
+        assert!(pgs.get_job(&job.id).is_none());
+        assert!(!font_dir.exists(), "阻塞工作结束后不得重建 fonts 目录");
+        assert!(!job_dir.exists(), "阻塞工作结束后不得重建任务目录");
+        assert!(
+            !paths.pgs_tmp_dir.exists(),
+            "阻塞工作结束后不得重建 pgs_tmp_dir"
+        );
+
+        // 退出后新的桌面/同步 PGS 提交也必须被拒绝。
+        let late_create = pgs.create_job(PgsJobInput {
+            ass_content:
+                "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,late\n".to_string(),
+            base_name: "EP02".to_string(),
+            engine: PgsEngineId::Mkvtool,
+            resolution: PgsResolution::P1920x1080,
+            fps: PgsFps::F23_976,
+            fallback_font: None,
+        });
+        assert_eq!(
+            late_create.unwrap_err().code.as_deref(),
+            Some("SERVICE_SHUTTING_DOWN")
+        );
+        assert_eq!(load_settings(&paths), saved);
+        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
+            .expect("退出后端口必须保持未监听");
+        drop(probe);
+
+        pgs.set_font_dir_hooks_for_test(None, None);
+        watchdog_done.store(true, Ordering::SeqCst);
+        let _ = watchdog.join();
     }
 }

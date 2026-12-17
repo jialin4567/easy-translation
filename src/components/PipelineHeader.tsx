@@ -3,6 +3,7 @@
 import { Link, useLocation } from 'react-router-dom';
 import { useEffect, useRef, useState } from 'react';
 import { ConfigBackupModal } from './ConfigBackupModal';
+import { McpSettingsModal } from './McpSettingsModal';
 import { StepKey, UiScale, usePipelineUi } from './PipelineUiContext';
 import {
   ensurePipelineStoreHydrated,
@@ -58,9 +59,11 @@ export function PipelineHeader() {
   const pathname = useLocation().pathname;
   const { steps, uiScale, setUiScale, headerActions, clearHeaderActions } = usePipelineUi();
   const [configBackupOpen, setConfigBackupOpen] = useState(false);
+  const [mcpSettingsOpen, setMcpSettingsOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const mcpSettingsBusyRef = useRef(false);
   const pendingTranslateFiles = usePipelineStore((state) => state.queues.translate.length);
   const pendingAssFiles = usePipelineStore((state) => state.queues['srt-to-ass'].length);
   const pendingPgsFiles = usePipelineStore((state) => state.queues['ass-to-pgs'].length);
@@ -104,6 +107,12 @@ export function PipelineHeader() {
   const closeConfigBackup = () => {
     setConfigBackupOpen(false);
     // 等弹窗完成卸载后再归还焦点，避免 ConfigBackupModal 的清理逻辑把焦点打回 body
+    queueMicrotask(() => triggerRef.current?.focus());
+  };
+
+  const closeMcpSettings = () => {
+    if (mcpSettingsBusyRef.current) return;
+    setMcpSettingsOpen(false);
     queueMicrotask(() => triggerRef.current?.focus());
   };
 
@@ -300,6 +309,19 @@ export function PipelineHeader() {
                   >
                     配置备份与导入导出
                   </button>
+
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      mcpSettingsBusyRef.current = false;
+                      setMcpSettingsOpen(true);
+                    }}
+                    className="flex w-full items-center rounded-md px-2.5 py-1.5 text-left text-[0.8125rem] text-fg-dim transition-colors hover:bg-elevated hover:text-fg"
+                  >
+                    MCP 服务
+                  </button>
                 </div>
               )}
             </div>
@@ -308,6 +330,15 @@ export function PipelineHeader() {
       </header>
       {configBackupOpen && (
         <ConfigBackupModal open onClose={closeConfigBackup} />
+      )}
+      {mcpSettingsOpen && (
+        <McpSettingsModal
+          open
+          onClose={closeMcpSettings}
+          onBusyChange={(busy) => {
+            mcpSettingsBusyRef.current = busy;
+          }}
+        />
       )}
     </>
   );

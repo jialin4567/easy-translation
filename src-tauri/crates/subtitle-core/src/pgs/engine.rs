@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use regex::Regex;
@@ -22,7 +22,7 @@ use tokio::sync::watch;
 use crate::paths::AppPaths;
 
 use super::config::PgsEngineConfig;
-use super::fonts::get_pgs_font_catalog;
+use super::fonts::{get_pgs_font_catalog, PgsFsGate};
 use super::process_win::ProcessTree;
 use super::types::{
     PgsCapabilities, PgsEngineCapability, PgsEngineId, PgsEngineReasonCode, PgsFps, PgsLimits,
@@ -107,7 +107,7 @@ pub struct EngineProbeResult {
     pub reason_detail: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct EngineRenderRequest {
     pub ass_path: PathBuf,
     pub work_dir: PathBuf,
@@ -117,6 +117,7 @@ pub struct EngineRenderRequest {
     pub timeout_ms: u64,
     pub cancel: Option<watch::Receiver<bool>>,
     pub bin: PathBuf,
+    pub fs_gate: Option<Arc<PgsFsGate>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -554,12 +555,33 @@ pub async fn render_with_mkvtool(
     request: EngineRenderRequest,
 ) -> Result<EngineRenderResult, PgsEngineError> {
     let cache_dir = request.work_dir.join("font-cache");
-    std::fs::create_dir_all(&cache_dir).map_err(|error| {
-        PgsEngineError::new(
-            PgsEngineErrorCode::EngineSpawnFailed,
-            format!("创建字体缓存目录失败：{error}"),
-        )
-    })?;
+    {
+        let _fs_guard = match request.fs_gate.as_deref() {
+            Some(gate) => match gate.enter() {
+                Some(guard) => Some(guard),
+                None => {
+                    return Err(PgsEngineError::new(
+                        PgsEngineErrorCode::EngineCancelled,
+                        "应用正在退出，渲染任务已取消",
+                    ));
+                }
+            },
+            None => None,
+        };
+        std::fs::create_dir_all(&cache_dir).map_err(|error| {
+            PgsEngineError::new(
+                PgsEngineErrorCode::EngineSpawnFailed,
+                format!("创建字体缓存目录失败：{error}"),
+            )
+        })?;
+    }
+
+    if request.fs_gate.as_deref().is_some_and(PgsFsGate::is_shutting_down) {
+        return Err(PgsEngineError::new(
+            PgsEngineErrorCode::EngineCancelled,
+            "应用正在退出，渲染任务已取消",
+        ));
+    }
 
     let args = build_mkvtool_args(
         &request.ass_path,
@@ -586,18 +608,31 @@ pub async fn render_with_mkvtool(
         .and_then(|stem| stem.to_str())
         .unwrap_or("input");
     let produced = request.work_dir.join(format!("{stem}.pgs"));
-    assert_pgs_magic(&produced)?;
-
     let output_path = request.work_dir.join("output.sup");
-    move_file(&produced, &output_path).map_err(|error| {
-        PgsEngineError::new(
-            PgsEngineErrorCode::EngineOutputMissing,
-            format!("移动渲染产物失败：{error}"),
-        )
-    })?;
-    let size_bytes = std::fs::metadata(&output_path)
-        .map(|metadata| metadata.len())
-        .unwrap_or(0);
+    let size_bytes = {
+        let _fs_guard = match request.fs_gate.as_deref() {
+            Some(gate) => match gate.enter() {
+                Some(guard) => Some(guard),
+                None => {
+                    return Err(PgsEngineError::new(
+                        PgsEngineErrorCode::EngineCancelled,
+                        "应用正在退出，渲染任务已取消",
+                    ));
+                }
+            },
+            None => None,
+        };
+        assert_pgs_magic(&produced)?;
+        move_file(&produced, &output_path).map_err(|error| {
+            PgsEngineError::new(
+                PgsEngineErrorCode::EngineOutputMissing,
+                format!("移动渲染产物失败：{error}"),
+            )
+        })?;
+        std::fs::metadata(&output_path)
+            .map(|metadata| metadata.len())
+            .unwrap_or(0)
+    };
     Ok(EngineRenderResult {
         output_path,
         size_bytes,
@@ -919,6 +954,7 @@ mod tests {
             timeout_ms: 10_000,
             cancel: None,
             bin: script,
+            fs_gate: None,
         })
         .await
         .expect("render");

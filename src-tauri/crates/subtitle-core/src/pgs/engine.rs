@@ -612,7 +612,8 @@ pub async fn detect_capabilities(
 ) -> PgsCapabilities {
     let enabled = config.is_enabled(PgsEngineId::Mkvtool);
     let probe = if enabled {
-        Some(probe_mkvtool(&config.mkvtool_bin).await)
+        let bin = config.resolve_mkvtool_bin_now();
+        Some(probe_mkvtool(&bin).await)
     } else {
         None
     };

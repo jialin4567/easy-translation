@@ -200,11 +200,11 @@ pub struct AppInfo {
 }
 
 #[tauri::command]
-fn app_info(state: State<'_, AppState>) -> AppInfo {
+fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
     let paths = &state.paths;
     AppInfo {
         product_name: "字幕大师".to_string(),
-        version: env!("CARGO_PKG_VERSION").to_string(),
+        version: app.package_info().version.to_string(),
         portable: paths.portable,
         data_dir: display(&paths.data_dir),
         custom_fonts_dir: display(&paths.custom_fonts_dir),
@@ -371,6 +371,10 @@ fn pgs_save_job_sup(
     state.pgs.save_job_sup(&id, &PathBuf::from(dest_path))
 }
 
+fn format_window_title(version: &str) -> String {
+    format!("字幕大师 v{version}")
+}
+
 fn display(path: &std::path::Path) -> String {
     path.to_string_lossy().to_string()
 }
@@ -423,10 +427,11 @@ pub fn run() {
             });
 
             let state = app.state::<AppState>();
+            let window_title = format_window_title(&app.package_info().version.to_string());
             #[allow(unused_mut)]
             let mut builder =
                 WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-                    .title("字幕大师")
+                    .title(&window_title)
                     .inner_size(1360.0, 880.0)
                     .min_inner_size(960.0, 640.0)
                     .resizable(true)
@@ -478,6 +483,11 @@ mod tests {
 
     fn new_cancels() -> LlmCancelMap {
         Arc::new(Mutex::new(LlmCancelRegistry::new()))
+    }
+
+    #[test]
+    fn window_title_formats_version() {
+        assert_eq!(format_window_title("1.2.3"), "字幕大师 v1.2.3");
     }
 
     #[test]

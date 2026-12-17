@@ -1,5 +1,33 @@
 # DEVLOG
 
+## 2026-12-17 工作日志
+
+### 今日已完成
+
+- **仓库与 `.git` 权限修复**
+  - 修复 `.git` 及工作区异常 `000` 权限（属主/执行位），恢复 `git status` / `git log` / 提交正常运作。
+- **`v1.0.1` 待办 ①：窗口标题栏动态版本号**
+  - `src-tauri/src/lib.rs` 统一由 `app.package_info().version` 生成 `字幕大师 vX.Y.Z` 作为主窗口标题，并同步至 `app_info.version`，去掉硬编码版本来源；补充标题格式化单测，已通过单测与交叉审查。
+- **`v1.0.1` 待办 ②：`mkvtool` 动态热检测与跨平台指引**
+  - `src-tauri/crates/subtitle-core/src/pgs/{config,engine,manager}.rs` 实现免重启热扫描：`PgsEngineConfig::resolve_mkvtool_bin_now()` 在能力检测（`pgs_capabilities`）与渲染执行时实时重扫 `exe_dir` 与 `bin/`；支持官方 `mkvtool-osx-arm64` / `mkvtool-osx-amd64` 命名，并在双架构文件共存时按本机 target 架构优先匹配，显式 `MKVTOOL_BIN` 覆盖仍最高优先。
+  - `src/modules/ass-to-pgs/components/MkvtoolHelp.tsx` 补齐 Windows / macOS / Linux 以及 Web / Docker 形态的说明指引。
+  - 91 项 Rust 测试与 `tsc` / `eslint` 全通过。
+- **翻译模块与 LLM 请求只读核查**（`src/lib/llm/llmClient.ts`、`src/lib/llm/configStore.ts`、`src/modules/translator/protocol.ts`、`src/modules/translator/resumeStore.ts`、`src/modules/translator/batchRunner.ts`、`src-tauri/crates/subtitle-core/src/llm.rs`）：
+  - **批量与时间轴剔除**：已符合最佳实践（默认 20 条/批，范围 `1..100`，上文参考 3 条，并发 3；完全不发时间轴/文件名/批次号，内联标签占位保护）。
+  - **Prompt Caching 友好度**：`system` 消息顺序固定（风格提示词 → 语言方向 → 固定输出协议 → 术语表），动态内容均在 `user` 消息，跨批前缀严格逐字一致，天然利于自动前缀缓存；暂未支持显式 `cache_control`、无首批预热、未统计 `cached_tokens`。
+  - **思考模式与 `usage` 统计**：已有 `lowLatencyMode`（默认 `false`，开启发 `reasoning_effort: 'low'` / `reasoning: { effort: 'low' }`，400 自动剥离重试）；暂未覆盖 `enable_thinking: false` / `none` 档位，且未读取/展示响应 `usage`（含 `reasoning_tokens`、`cached_tokens`）。
+
+### 下次开工前置事项与待确认项
+
+- **继续推进 `v1.0.1` 待办清单**（① ② 已完成，顺序不变）：
+  1. ~~窗口标题栏版本号~~（已完成）
+  2. ~~`mkvtool` 热检测~~（已完成）
+  3. MCP 接口（已定形态：**桌面端本机 HTTP MCP 服务**，参考本机 `127.0.0.1` 开关/自启形态，全量暴露诊断与核心字幕操作能力）
+  4. 文档收尾
+  5. 桌面端 LLM 重构与全局代理
+  6. 可选 `stream: true`
+- **新增可选增强项**（建议并入任务 5）：补充更彻底的思考关闭参数与响应 `usage`（`cached_tokens` / `reasoning_tokens`）统计。
+
 ## 2026-12-16 工作日志
 
 ### 今日已完成

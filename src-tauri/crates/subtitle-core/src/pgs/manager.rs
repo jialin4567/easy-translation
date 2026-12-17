@@ -703,7 +703,7 @@ impl PgsJobManager {
             fps: init.fps,
             timeout_ms: init.timeout_ms,
             cancel,
-            bin: manager.engine_config.mkvtool_bin.clone(),
+            bin: manager.engine_config.resolve_mkvtool_bin_now(),
         };
         let renderer = Arc::clone(&manager.renderer);
         match tokio::time::timeout(Duration::from_millis(init.timeout_ms), (renderer)(context))
@@ -1438,6 +1438,131 @@ mod tests {
         manager.shutdown_cleanup();
         assert!(!manager.root_dir().exists());
         assert!(manager.get_job(&job.id).is_none());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hot_detects_new_mkvtool_without_restart() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_dir, paths) = test_paths();
+        let exe_dir = tempfile::tempdir().unwrap();
+        let engine_config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            exe_dir.path(),
+            "x86_64-unknown-linux-gnu",
+        );
+        let captured_bin: Arc<Mutex<Option<PathBuf>>> = Arc::new(Mutex::new(None));
+        let captured_renderer = Arc::clone(&captured_bin);
+        let renderer: PgsRenderer = Arc::new(move |context: PgsRenderContext| {
+            let captured = Arc::clone(&captured_renderer);
+            Box::pin(async move {
+                *captured.lock().unwrap() = Some(context.bin.clone());
+                let output_path = context.work_dir.join("output.sup");
+                tokio::fs::write(&output_path, [0x50u8, 0x47])
+                    .await
+                    .unwrap();
+                Ok(EngineRenderResult {
+                    output_path,
+                    size_bytes: 2,
+                })
+            })
+        });
+        let manager = Arc::new(PgsJobManager::new(
+            paths.clone(),
+            exe_dir.path().to_path_buf(),
+            test_limits(),
+            engine_config,
+            Some(renderer),
+        ));
+
+        // 构造时目录为空：仅断言路径回退到裸名，不依赖宿主 PATH 是否已安装 mkvtool。
+        assert_eq!(
+            manager.engine_config.resolve_mkvtool_bin_now(),
+            PathBuf::from("mkvtool")
+        );
+
+        // 运行期往 bin/ 放入可执行脚本，不重建配置/manager 即可识别并渲染。
+        let bin_dir = exe_dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let placed = bin_dir.join("mkvtool");
+        std::fs::write(
+            &placed,
+            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"mkvtool v5.6.4\"; fi\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&placed).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&placed, perms).unwrap();
+
+        assert_eq!(manager.engine_config.resolve_mkvtool_bin_now(), placed);
+        let after = manager.capabilities().await;
+        assert!(after.available);
+        assert_eq!(after.engines[0].version.as_deref(), Some("5.6.4"));
+
+        let job = manager.create_job(input()).unwrap();
+        wait_until(
+            || manager.get_job(&job.id).map(|job| job.status) == Some(PgsJobStatus::Done),
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(*captured_bin.lock().unwrap(), Some(placed.clone()));
+
+        // 删除后立即回退到裸名（仍不依赖宿主 PATH 做失败断言）。
+        std::fs::remove_file(&placed).unwrap();
+        assert_eq!(
+            manager.engine_config.resolve_mkvtool_bin_now(),
+            PathBuf::from("mkvtool")
+        );
+
+        // 可控本地热切换：改放另一候选名，无需重建即可命中新路径。
+        let switched = bin_dir.join("mkvtool-linux-amd64");
+        std::fs::write(
+            &switched,
+            "#!/bin/sh\nif [ \"$1\" = \"version\" ]; then echo \"mkvtool v5.6.5\"; fi\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&switched).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&switched, perms).unwrap();
+        assert_eq!(
+            manager.engine_config.resolve_mkvtool_bin_now(),
+            switched
+        );
+        let switched_caps = manager.capabilities().await;
+        assert!(switched_caps.available);
+        assert_eq!(
+            switched_caps.engines[0].version.as_deref(),
+            Some("5.6.5")
+        );
+        let switched_job = manager.create_job(input()).unwrap();
+        wait_until(
+            || {
+                manager
+                    .get_job(&switched_job.id)
+                    .map(|job| job.status == PgsJobStatus::Done)
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        assert_eq!(
+            *captured_bin.lock().unwrap(),
+            Some(switched.clone())
+        );
+
+        // 显式覆盖始终优先于 exe_dir/bin 中的新文件。
+        let mut env = HashMap::new();
+        env.insert(
+            "MKVTOOL_BIN".to_string(),
+            "/nonexistent/mkvtool-override".to_string(),
+        );
+        let override_config =
+            PgsEngineConfig::from_map(&env, exe_dir.path(), "x86_64-unknown-linux-gnu");
+        assert_eq!(
+            override_config.resolve_mkvtool_bin_now(),
+            PathBuf::from("/nonexistent/mkvtool-override")
+        );
     }
 
     #[test]

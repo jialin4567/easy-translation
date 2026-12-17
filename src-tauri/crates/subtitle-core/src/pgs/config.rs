@@ -95,6 +95,12 @@ pub struct PgsEngineConfig {
     pub mkvtool_bin: PathBuf,
     /// `PGS_FONT_DIR`：额外字体目录，与内置/自定义字体池合并。
     pub extra_font_dirs: Vec<PathBuf>,
+    /// 构造时的可执行文件所在目录，供运行期动态重扫（热检测）使用。
+    pub exe_dir: Option<PathBuf>,
+    /// 构造时显式覆盖 mkvtool 路径（`MKVTOOL_BIN` / `PGS_MKVTOOL_BIN`）。
+    pub mkvtool_bin_override: Option<PathBuf>,
+    /// 构造时使用的 target triple，用于动态扫描候选文件名。
+    pub target_triple: String,
 }
 
 impl PgsEngineConfig {
@@ -137,12 +143,36 @@ impl PgsEngineConfig {
             .collect();
 
         let exists = |path: &Path| path.is_file();
+        let mkvtool_bin_override = mkvtool_bin_override(env);
         Self {
             enabled_engines,
             default_engine,
             mkvtool_bin: resolve_mkvtool_bin(env, exe_dir, target_triple, &exists),
             extra_font_dirs,
+            exe_dir: Some(exe_dir.to_path_buf()),
+            mkvtool_bin_override,
+            target_triple: target_triple.to_string(),
         }
+    }
+
+    /// 实时重新解析 mkvtool 路径，识别运行期新放入的可执行文件。
+    ///
+    /// - 存在构造时的显式覆盖时始终优先返回覆盖路径；
+    /// - 否则在构造时的 `exe_dir` 及其 `bin/` 子目录按候选名实时扫描；
+    /// - 没有 `exe_dir` 上下文（例如手动构造配置）时回退到启动时路径。
+    pub fn resolve_mkvtool_bin_now(&self) -> PathBuf {
+        if let Some(path) = &self.mkvtool_bin_override {
+            return path.clone();
+        }
+        if let Some(exe_dir) = &self.exe_dir {
+            let groups = mkvtool_name_groups(&self.target_triple);
+            let exists = |path: &Path| path.is_file();
+            if let Some(found) = scan_mkvtool_candidates(exe_dir, &groups, &exists) {
+                return found;
+            }
+            return mkvtool_path_fallback(&self.target_triple);
+        }
+        self.mkvtool_bin.clone()
     }
 
     /// 该引擎是否被 `PGS_ENABLED_ENGINES` 显式禁用。
@@ -195,27 +225,156 @@ fn current_target_triple() -> &'static str {
     }
 }
 
-fn mkvtool_names(target_triple: &str) -> Vec<String> {
-    let windows = target_triple.contains("windows") || cfg!(windows);
-    let mut names = Vec::new();
-    if windows {
-        names.push("mkvtool.exe".to_string());
-        if !target_triple.is_empty() {
-            names.push(format!("mkvtool-{target_triple}.exe"));
-        }
-        names.push("mkvtool-windows-amd64.exe".to_string());
-        names.push("mkvtool-windows-arm64.exe".to_string());
+struct MkvtoolNameGroups {
+    /// 通用名与 target-triple Sidecar 名。
+    generic: Vec<String>,
+    /// 本机架构发行名（macOS 官方名优先，兼容别名随后）。
+    native_release: Vec<String>,
+    /// 异架构发行名，仅在本机架构完全缺失时回退。
+    other_release: Vec<String>,
+}
+
+fn mkvtool_name_groups(target_triple: &str) -> MkvtoolNameGroups {
+    let windows = target_triple.contains("windows") || (target_triple.is_empty() && cfg!(windows));
+    // 同一目录同时存在双架构发行文件时，按 target triple 推荐本机架构，同时保留另一架构回退。
+    let prefer_arm64 = target_triple.contains("aarch64") || target_triple.contains("arm64");
+    let (native_arch, other_arch) = if prefer_arm64 {
+        ("arm64", "amd64")
     } else {
-        names.push("mkvtool".to_string());
+        ("amd64", "arm64")
+    };
+    let mut generic = Vec::new();
+    if windows {
+        generic.push("mkvtool.exe".to_string());
         if !target_triple.is_empty() {
-            names.push(format!("mkvtool-{target_triple}"));
+            generic.push(format!("mkvtool-{target_triple}.exe"));
         }
-        names.push("mkvtool-linux-amd64".to_string());
-        names.push("mkvtool-linux-arm64".to_string());
-        names.push("mkvtool-macos-amd64".to_string());
-        names.push("mkvtool-macos-arm64".to_string());
+        return MkvtoolNameGroups {
+            generic,
+            native_release: vec![format!("mkvtool-windows-{native_arch}.exe")],
+            other_release: vec![format!("mkvtool-windows-{other_arch}.exe")],
+        };
     }
-    names
+
+    generic.push("mkvtool".to_string());
+    if !target_triple.is_empty() {
+        generic.push(format!("mkvtool-{target_triple}"));
+    }
+    let macos = target_triple.contains("macos")
+        || target_triple.contains("darwin")
+        || (target_triple.is_empty() && cfg!(target_os = "macos"));
+    let linux = target_triple.contains("linux")
+        || (target_triple.is_empty() && cfg!(target_os = "linux"));
+    if macos == linux {
+        // 未知 Unix 目标或非标准 triple：保留全部候选名，保持兼容。
+        let release_names = |arch: &str| {
+            vec![
+                format!("mkvtool-linux-{arch}"),
+                format!("mkvtool-osx-{arch}"),
+                format!("mkvtool-macos-{arch}"),
+            ]
+        };
+        MkvtoolNameGroups {
+            generic,
+            native_release: release_names(native_arch),
+            other_release: release_names(other_arch),
+        }
+    } else if linux {
+        MkvtoolNameGroups {
+            generic,
+            native_release: vec![format!("mkvtool-linux-{native_arch}")],
+            other_release: vec![format!("mkvtool-linux-{other_arch}")],
+        }
+    } else {
+        // 官方 Release 使用 mkvtool-osx-*；mkvtool-macos-* 仅作为兼容别名保留在后面。
+        let release_names = |arch: &str| {
+            vec![
+                format!("mkvtool-osx-{arch}"),
+                format!("mkvtool-macos-{arch}"),
+            ]
+        };
+        MkvtoolNameGroups {
+            generic,
+            native_release: release_names(native_arch),
+            other_release: release_names(other_arch),
+        }
+    }
+}
+
+fn mkvtool_bin_override(env: &HashMap<String, String>) -> Option<PathBuf> {
+    for key in ["MKVTOOL_BIN", "PGS_MKVTOOL_BIN"] {
+        if let Some(value) = env.get(key).map(|value| value.trim()) {
+            if !value.is_empty() {
+                return Some(PathBuf::from(value));
+            }
+        }
+    }
+    None
+}
+
+fn scan_names_in_exe_dir_and_bin(
+    exe_dir: &Path,
+    names: &[String],
+    file_exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    for name in names {
+        let candidate = exe_dir.join(name);
+        if file_exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    for name in names {
+        let candidate = exe_dir.join("bin").join(name);
+        if file_exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn scan_names_in_name_order(
+    exe_dir: &Path,
+    names: &[String],
+    file_exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    // 发行名按候选名优先级逐个检查：同名候选先 exe_dir 再 bin，
+    // 确保官方名在 bin/ 时也优先于 exe_dir/ 里的兼容别名。
+    for name in names {
+        let candidate = exe_dir.join(name);
+        if file_exists(&candidate) {
+            return Some(candidate);
+        }
+        let candidate = exe_dir.join("bin").join(name);
+        if file_exists(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+fn scan_mkvtool_candidates(
+    exe_dir: &Path,
+    groups: &MkvtoolNameGroups,
+    file_exists: &dyn Fn(&Path) -> bool,
+) -> Option<PathBuf> {
+    // 通用名与 sidecar 保持先扫 exe_dir 全部候选，再扫 exe_dir/bin。
+    if let Some(found) = scan_names_in_exe_dir_and_bin(exe_dir, &groups.generic, file_exists) {
+        return Some(found);
+    }
+    for names in [&groups.native_release, &groups.other_release] {
+        if let Some(found) = scan_names_in_name_order(exe_dir, names, file_exists) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn mkvtool_path_fallback(target_triple: &str) -> PathBuf {
+    if target_triple.contains("windows") || (target_triple.is_empty() && cfg!(windows)) {
+        PathBuf::from("mkvtool.exe")
+    } else {
+        PathBuf::from("mkvtool")
+    }
 }
 
 /// 解析 mkvtool 可执行文件：
@@ -229,33 +388,15 @@ pub fn resolve_mkvtool_bin(
     target_triple: &str,
     file_exists: &dyn Fn(&Path) -> bool,
 ) -> PathBuf {
-    for key in ["MKVTOOL_BIN", "PGS_MKVTOOL_BIN"] {
-        if let Some(value) = env.get(key).map(|value| value.trim()) {
-            if !value.is_empty() {
-                return PathBuf::from(value);
-            }
-        }
+    if let Some(path) = mkvtool_bin_override(env) {
+        return path;
     }
 
-    let names = mkvtool_names(target_triple);
-    for name in &names {
-        let candidate = exe_dir.join(name);
-        if file_exists(&candidate) {
-            return candidate;
-        }
+    let groups = mkvtool_name_groups(target_triple);
+    if let Some(found) = scan_mkvtool_candidates(exe_dir, &groups, file_exists) {
+        return found;
     }
-    for name in &names {
-        let candidate = exe_dir.join("bin").join(name);
-        if file_exists(&candidate) {
-            return candidate;
-        }
-    }
-
-    if target_triple.contains("windows") || cfg!(windows) {
-        PathBuf::from("mkvtool.exe")
-    } else {
-        PathBuf::from("mkvtool")
-    }
+    mkvtool_path_fallback(target_triple)
 }
 
 #[cfg(test)]
@@ -351,6 +492,234 @@ mod tests {
                 "x86_64-pc-windows-msvc",
                 &|_| false
             ),
+            PathBuf::from("mkvtool.exe")
+        );
+    }
+
+    #[test]
+    fn resolve_mkvtool_bin_now_rescans_dynamic_candidates() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            dir.path(),
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(config.resolve_mkvtool_bin_now(), PathBuf::from("mkvtool"));
+
+        // 新放入同级目录：无需重建配置即可识别。
+        let plain = dir.path().join("mkvtool-linux-amd64");
+        std::fs::write(&plain, b"fake").unwrap();
+        assert_eq!(config.resolve_mkvtool_bin_now(), plain);
+
+        std::fs::remove_file(&plain).unwrap();
+        assert_eq!(config.resolve_mkvtool_bin_now(), PathBuf::from("mkvtool"));
+
+        // 新放入 bin/ 子目录同样实时生效。
+        let nested_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        let nested = nested_dir.join("mkvtool-linux-arm64");
+        std::fs::write(&nested, b"fake").unwrap();
+        assert_eq!(config.resolve_mkvtool_bin_now(), nested);
+
+        // 删除后回退到 PATH 裸名。
+        std::fs::remove_file(&nested).unwrap();
+        assert_eq!(config.resolve_mkvtool_bin_now(), PathBuf::from("mkvtool"));
+    }
+
+    #[test]
+    fn resolve_mkvtool_bin_now_prefers_override_and_keeps_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("bin")).unwrap();
+        std::fs::write(dir.path().join("bin/mkvtool"), b"fake").unwrap();
+
+        let config = PgsEngineConfig::from_map(
+            &env(&[("MKVTOOL_BIN", " /custom/mkvtool ")]),
+            dir.path(),
+            "x86_64-unknown-linux-gnu",
+        );
+        assert_eq!(
+            config.resolve_mkvtool_bin_now(),
+            PathBuf::from("/custom/mkvtool")
+        );
+
+        let manual = PgsEngineConfig {
+            enabled_engines: None,
+            default_engine: None,
+            mkvtool_bin: PathBuf::from("/manual/mkvtool"),
+            extra_font_dirs: Vec::new(),
+            exe_dir: None,
+            mkvtool_bin_override: None,
+            target_triple: "x86_64-unknown-linux-gnu".to_string(),
+        };
+        assert_eq!(
+            manual.resolve_mkvtool_bin_now(),
+            PathBuf::from("/manual/mkvtool")
+        );
+    }
+
+    #[test]
+    fn resolves_official_macos_release_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exists = |path: &Path| path.is_file();
+
+        let arm64 = bin_dir.join("mkvtool-osx-arm64");
+        std::fs::write(&arm64, b"fake").unwrap();
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "aarch64-apple-darwin",
+                &exists
+            ),
+            arm64
+        );
+
+        std::fs::remove_file(&arm64).unwrap();
+        let amd64 = bin_dir.join("mkvtool-osx-amd64");
+        std::fs::write(&amd64, b"fake").unwrap();
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "x86_64-apple-darwin",
+                &exists
+            ),
+            amd64
+        );
+    }
+
+    #[test]
+    fn prefers_matching_architecture_when_both_release_files_exist() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exists = |path: &Path| path.is_file();
+
+        let mac_arm = bin_dir.join("mkvtool-osx-arm64");
+        let mac_intel = bin_dir.join("mkvtool-osx-amd64");
+        std::fs::write(&mac_arm, b"fake").unwrap();
+        std::fs::write(&mac_intel, b"fake").unwrap();
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "aarch64-apple-darwin",
+                &exists
+            ),
+            mac_arm
+        );
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "x86_64-apple-darwin",
+                &exists
+            ),
+            mac_intel
+        );
+
+        let win_arm = bin_dir.join("mkvtool-windows-arm64.exe");
+        let win_x64 = bin_dir.join("mkvtool-windows-amd64.exe");
+        std::fs::write(&win_arm, b"fake").unwrap();
+        std::fs::write(&win_x64, b"fake").unwrap();
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "aarch64-pc-windows-msvc",
+                &exists
+            ),
+            win_arm
+        );
+        assert_eq!(
+            resolve_mkvtool_bin(
+                &HashMap::new(),
+                dir.path(),
+                "x86_64-pc-windows-msvc",
+                &exists
+            ),
+            win_x64
+        );
+    }
+
+    #[test]
+    fn prefers_native_architecture_alias_over_other_architecture_official() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let other_official = bin_dir.join("mkvtool-osx-amd64");
+        let native_alias = bin_dir.join("mkvtool-macos-arm64");
+        std::fs::write(&other_official, b"fake").unwrap();
+        std::fs::write(&native_alias, b"fake").unwrap();
+
+        let config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            dir.path(),
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(config.resolve_mkvtool_bin_now(), native_alias);
+    }
+
+    #[test]
+    fn finds_native_architecture_in_bin_before_other_architecture_in_exe_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let other_arch = dir.path().join("mkvtool-osx-amd64");
+        let native_arch = bin_dir.join("mkvtool-osx-arm64");
+        std::fs::write(&other_arch, b"fake").unwrap();
+        std::fs::write(&native_arch, b"fake").unwrap();
+
+        let config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            dir.path(),
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(config.resolve_mkvtool_bin_now(), native_arch);
+    }
+
+    #[test]
+    fn prefers_official_name_in_bin_over_alias_in_exe_dir() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let alias_in_exe_dir = dir.path().join("mkvtool-macos-arm64");
+        let official_in_bin = bin_dir.join("mkvtool-osx-arm64");
+        std::fs::write(&alias_in_exe_dir, b"fake").unwrap();
+        std::fs::write(&official_in_bin, b"fake").unwrap();
+
+        let config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            dir.path(),
+            "aarch64-apple-darwin",
+        );
+        assert_eq!(config.resolve_mkvtool_bin_now(), official_in_bin);
+    }
+
+    #[test]
+    fn resolves_windows_candidates_dynamically() {
+        let dir = tempfile::tempdir().unwrap();
+        let config = PgsEngineConfig::from_map(
+            &HashMap::new(),
+            dir.path(),
+            "x86_64-pc-windows-msvc",
+        );
+        assert_eq!(
+            config.resolve_mkvtool_bin_now(),
+            PathBuf::from("mkvtool.exe")
+        );
+
+        let bin_dir = dir.path().join("bin");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        let exe = bin_dir.join("mkvtool-windows-amd64.exe");
+        std::fs::write(&exe, b"fake").unwrap();
+        assert_eq!(config.resolve_mkvtool_bin_now(), exe);
+
+        std::fs::remove_file(&exe).unwrap();
+        assert_eq!(
+            config.resolve_mkvtool_bin_now(),
             PathBuf::from("mkvtool.exe")
         );
     }

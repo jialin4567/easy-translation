@@ -1,6 +1,6 @@
 {
   "name": "subtitle-pipeline",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "private": true,
   "description": "Self-hosted four-step subtitle workbench: SDH cleaning, LLM translation, SRT to ASS styling, and ASS to PGS rendering.",
   "license": "MIT",

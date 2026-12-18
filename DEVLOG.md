@@ -14,6 +14,8 @@
   - 更新 `docker-compose.yml` 清理已删除的 `docker-publish.yml`、`ghcr.io` 与旧 `/api/llm-proxy` 注释（通过 `docker compose config -q` 校验）。
   - 更新 `CHANGELOG.md`：保持当前发布版本 `1.0.0`，补齐 `[1.0.0]` 桌面端正式发布与 13 个 IPC 命令说明，将已完成待发项归类至 `[Unreleased]`（含新增 4 个 IPC 命令累计 17 个），并通过交叉审查核销。
   - 同步重写 `fonts/README.md` 与 `bin/README.md`（去除旧 Docker/`nextjs` 残留，适配 Tauri 桌面版与 Windows 便携包分发）。
+- **`v1.0.1` 版本号升级与发版准备**
+  - 同步升级 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md` 与 `CHANGELOG.md` 归档 `## [1.0.1] - 2026-12-18`，完成前后端全量验证通过。
 - **今日收工基线验证**：
   - Rust：`cargo test --workspace` **150/150 通过**（`subtitle-core` 142 + `subtitle-master` 8）
   - 前端：`npx tsc --noEmit`、`npx eslint src tests` 通过；`npx vitest run` **29 文件 / 550 项通过**（其中 `tests/llmClient.test.ts` 45 项）；`npm run build` 通过。
@@ -21,10 +23,8 @@
 
 ### 今日收工节点与后续接续
 
-- **收工节点**：`v1.0.1` 核心开发与文档收尾全部完成（待办 ①–⑤ 及 1 条 `llmClient.ts` 审查遗留均已闭环）。
-- **后续接续（剩余项）**：
-  - （低优先级 / 可选）为 LLM 新增 `stream: true` SSE 保活接收。
-  - 升版本号（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`CHANGELOG.md`）、打包 Windows / macOS 实机回归验证并发布 `v1.0.1`。
+- **收工节点**：`v1.0.1` 核心开发、文档收尾、版本号升级与发版准备全部完成（待办 ①–⑤ 及 1 条 `llmClient.ts` 审查遗留均已闭环，前后端全量验证通过）。
+- **后续接续**：可直接推送 `main` 并打 `v1.0.1` tag 触发 `.github/workflows/build-desktop.yml` 产出 Windows / macOS 安装包进行实机回归验收。
 
 ## 2026-12-17 工作日志
 

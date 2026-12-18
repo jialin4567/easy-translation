@@ -4,26 +4,39 @@
 
 ## [Unreleased]
 
-### 计划 / 优化方向
+### 新增
 
 - 桌面窗口标题栏动态显示版本号（`字幕大师 vX.Y.Z`）。
-- 修复 `mkvtool` 热检测：`pgs_capabilities` 与渲染执行动态重扫 `exe_dir` 与 `bin/`，免重启生效；同步补全 macOS / Linux 文件名指引。
-- 新增本机 MCP 检查接口（stdio 或仅监听 `127.0.0.1` 的可选服务），暴露版本/便携路径、字体池、PGS 引擎能力、ASS 字体预检、任务状态等诊断工具。
-- 更新 `README.md` / `docker-compose.yml` 过时的 GHCR Docker 自动发布说明，补充桌面版（安装版与 Windows 绿色便携版）使用说明。
-- **桌面端重构 LLM 连接模式并新增全局统一网络代理（审阅 + 翻译共用）**：
-  - 移除/替换桌面端遗留的旧 Web 概念与误导文案：去掉「服务端安全代理 / 浏览器直连」二选一，以及 `src/lib/llm/configStore.ts:120` 中过时的 `ALLOWED_PUBLIC_LLM_HOSTS` 环境变量提示（可同步清理未被引用的旧服务端文件 `src/lib/llm/ssrfGuard.ts`）；
-  - 桌面端统一走 Rust 本地 HTTP 客户端（免 CORS），新增**全局共享的网络代理设置**，同时套用到「清理与审阅（`AiReviewModal.tsx`）」与「大模型翻译（`TranslatorSettingsModal.tsx` / `TranslatorWorkspace.tsx`）」两处，支持三种清晰模式：
-    1. **直连**（不经代理，Rust 侧 `no_proxy()`）
-    2. **跟随系统代理**（自动沿用 Windows/macOS 系统代理）
-    3. **自定义代理**（支持填写 `http://` / `https://` / `socks5://` 代理地址，如 `http://127.0.0.1:7890`）
-  - 涉及文件：`src-tauri/crates/subtitle-core/src/llm.rs`（增加代理模式与自定义代理 URL 支持，含 HTTP/SOCKS5）、`src/lib/llm/configStore.ts`、`src/lib/llm/llmClient.ts`、`src/lib/configExportImport.ts`、`src/modules/translator/TranslatorSettingsModal.tsx`、`src/modules/translator/TranslatorWorkspace.tsx`、`src/modules/cleaner/AiReviewModal.tsx`。
+- 本机 HTTP MCP 服务与设置弹窗：
+  - 仅监听 `127.0.0.1:<port>`（默认端口 `8901`），采用 Streamable HTTP（`2025-03-26`）：`POST /mcp`、`GET /health`（`/health` 免鉴权），默认地址 `http://127.0.0.1:8901/mcp`，支持可选 Bearer Token 鉴权。
+  - 应用顶栏「···」菜单 →「MCP 服务」设置弹窗：开关、启动时自动开启、端口修改、Token 脱敏展示、一键复制连接地址与 `mcpServers` 客户端 JSON 配置（适配 Cursor / T3 Code / Cherry Studio 等）。
+  - 全量暴露 11 个工具：`subtitle_app_info`、`subtitle_list_fonts`、`subtitle_clean_srt`、`subtitle_srt_to_ass`、`subtitle_pgs_capabilities`、`subtitle_pgs_normalize_ass`、`subtitle_pgs_check_fonts`、`subtitle_pgs_create_job`、`subtitle_pgs_get_job`、`subtitle_pgs_cancel_job`、`subtitle_pgs_save_job_sup`。
+  - 配置持久化到 `<data_dir>/mcp-settings.json`，`.sup` 导出限定写入 `<data_dir>/exports/`。
+  - 新增 Tauri IPC 命令 `mcp_get_status`、`mcp_update_settings` 管理 MCP 服务状态与设置。
+- 桌面端新增全局共享网络代理设置（AI 审阅与翻译共用），支持 `direct`（直连）、`system`（跟随系统代理）、`custom`（自定义 `http://` / `https://` / `socks5://` / `socks5h://` 代理），并新增 Tauri IPC 命令 `llm_get_proxy_settings`、`llm_update_proxy_settings`；上述 4 个新增 IPC 命令使总命令数由 13 个增至 17 个。
+
+### 优化与修复
+
+- 修复 `mkvtool` 探测：`pgs_capabilities` 与渲染执行动态重扫可执行文件同级目录与 `bin/`，支持免重启热检测；补全 Windows / macOS（官方 `mkvtool-osx-arm64` / `mkvtool-osx-amd64` 等）文件名指引。
+- 桌面端重构 LLM 请求链路：彻底移除旧 Web 代理、连接模式切换、公网白名单与 CORS 提示，所有 LLM 请求统一由 Rust 本地 HTTP 客户端发出并支持真实中断（`llm_cancel`）；`localhost` / `127.0.0.1` 自动直连；代理配置落盘 `<data_dir>/llm-proxy-settings.json`（Unix 权限 `0o600`），界面脱敏展示凭据；API Key 仍保存在桌面 WebView 本地 `localStorage`，导出个人配置备份时自动清空 Key。
+- 新增低延迟思考参数（`reasoning_effort` / `enable_thinking`）自动分级剥离重试，并在翻译与 AI 审阅中实时展示 token `usage`（输入 / 输出 / 总计 / 思考 / 缓存命中）。
+- 文档与配置收尾：重写 `README.md` 为桌面版结构与使用说明，补充 Windows 安装版/便携版、macOS DMG、`mkvtool` 热检测、MCP 服务、全局代理与 Tauri IPC / 工具概览；清理 `docker-compose.yml` 中过时的镜像与代理注释。
+
+### 后续规划
+
 - **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
-- 继续完善 PGS 渲染引擎兼容性与错误提示。
-- 补充更多可复现的合成测试样本与文档示例。
+- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例。
+- 完成 Windows / macOS 实机回归并正式发布 `v1.0.1`。
 
 ## [1.0.0] - 2026-12-03
 
 正式发布 1.0.0。
+
+### 桌面端正式发布
+
+- 完成 Tauri v2 桌面壳与前端 IPC 贯通：Vite + React 19 前端通过 13 个 Tauri IPC 命令调用 Rust `subtitle-core` 核心层，支持标准安装与 Windows 绿色便携模式。
+- 删除过时的 `docker-publish.yml` 工作流，新增 `.github/workflows/build-desktop.yml`（检查、Windows x64 / macOS arm64 / macOS x64 构建与 Release 发布）。
+- 发布产物：Windows x64 安装版（`subtitle-master-{VERSION}-windows-x64-setup.exe`）与绿色便携版（`subtitle-master-{VERSION}-windows-x64-portable.zip`）、macOS Apple Silicon / Intel 安装包（`subtitle-master-{VERSION}-macos-arm64.dmg`、`subtitle-master-{VERSION}-macos-x64.dmg`），并附带 `SHA256SUMS.txt` 校验文件。
 
 ### 修复
 

@@ -3,9 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile
-    # 发布前请替换为你的 GitHub 用户名 / 仓库名（镜像名必须全小写）。
-    # 推送 v* tag 后由 .github/workflows/docker-publish.yml 自动构建并推送到 GHCR。
-    image: ghcr.io/your-username/subtitle-pipeline:latest
+    # 说明：本文件为早期 Next.js Web / Docker 形态的历史遗留，仅保留本地 build: 参考；
+    # 桌面版构建与发布请见 .github/workflows/build-desktop.yml 与 README.md。
     container_name: subtitle-pipeline
     restart: unless-stopped
     ports:
@@ -44,8 +43,8 @@ services:
       # - LLM_PROXY_MAX_BODY_BYTES=2097152     # 单次请求体上限，默认 2MB
       # - LLM_PROXY_TIMEOUT_MS=120000          # 上游非流式超时，默认 120 秒；
       #                                        # 使用本地 Ollama/LM Studio 时建议调大至 300000（5 分钟）或在页面减小“每批条数”
-      # 代理说明：/api/llm-proxy 为防止 SSRF 采用固定 IP 直连目标，不读取 HTTP_PROXY / HTTPS_PROXY；
-      # 如需容器出网走代理，请自行在镜像内配置，或改用宿主机侧透明代理。
+      # 说明：桌面版已改为 Rust 本地 HTTP 客户端与全局统一代理（支持直连 / 系统代理 / 自定义代理），
+      # 代理设置说明请见 README.md 的「桌面端 LLM 全局代理与用量统计」。
     volumes:
       # 宿主机 ./fonts 中的 .ttf/.otf/.woff2/.woff 会出现在“自定义字体”分组，
       # 无需重打镜像；宿主机文件需对容器内 uid 1001 可读。

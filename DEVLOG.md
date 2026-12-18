@@ -1,5 +1,31 @@
 # DEVLOG
 
+## 2026-12-18 工作日志
+
+### 今日已完成
+
+- **仓库权限修复**
+  - 恢复 `.git` 对象及 `tests/llmProxyAndUsage.test.ts` 的异常 `000` 权限，恢复完整 `git status` / `git log` 与测试执行。
+- **收口 `llmClient.ts` 无结构化 HTTP 400 边界审查遗留（100% 核销）**
+  - 修复 `src/lib/llm/llmClient.ts` 括号包裹目标参数与独立旁述区分、逐行防跨换行绑定、token 前后参数名边界与句末句号区分、`STANDALONE_REASONING_TOKEN` 互斥分支防回溯、多行配对引号词法扫描器 `sanitizeQuotedTargets`（含连续反斜杠奇偶转义判定 `isEscapedAt`、整句引号旁述透传、英文撇号免疫与保留换行占位符）。
+  - `tests/llmClient.test.ts` 扩充至 45 条用例，已通过终审交叉审查全部核销。
+- **`v1.0.1` 待办 ④：文档与 Compose 收尾**
+  - 重写 `README.md` 全面对齐当前 Vite + React 19 + Tauri v2 桌面端架构（桌面安装版与 Windows 便携版、macOS arm64/x64 与 `SHA256SUMS.txt`、无 Linux 桌面包、`mkvtool` 免重启热检测、本机 HTTP MCP 11 工具与客户端配置示例、全局代理三模式与 `usage` 统计、17 个 Tauri IPC 命令分组、真实目录结构与本地开发命令），清理全部过时 GHCR / Next.js / `/api/llm-proxy` 描述；同步修正 `README.md:222` 的 `LLM_PROXY_TIMEOUT_MS` 说明（仅对去除首尾空白后可解析为 `u64` 的越界值钳制至 `1000–600000` 毫秒，无法解析为 `u64` 的值含负数、小数、非数字或超出 `u64` 范围一律回退默认值 `180000` 毫秒，与 `src-tauri/crates/subtitle-core/src/llm.rs:1144` 实现一致）。
+  - 更新 `docker-compose.yml` 清理已删除的 `docker-publish.yml`、`ghcr.io` 与旧 `/api/llm-proxy` 注释（通过 `docker compose config -q` 校验）。
+  - 更新 `CHANGELOG.md`：保持当前发布版本 `1.0.0`，补齐 `[1.0.0]` 桌面端正式发布与 13 个 IPC 命令说明，将已完成待发项归类至 `[Unreleased]`（含新增 4 个 IPC 命令累计 17 个），并通过交叉审查核销。
+  - 同步重写 `fonts/README.md` 与 `bin/README.md`（去除旧 Docker/`nextjs` 残留，适配 Tauri 桌面版与 Windows 便携包分发）。
+- **今日收工基线验证**：
+  - Rust：`cargo test --workspace` **150/150 通过**（`subtitle-core` 142 + `subtitle-master` 8）
+  - 前端：`npx tsc --noEmit`、`npx eslint src tests` 通过；`npx vitest run` **29 文件 / 550 项通过**（其中 `tests/llmClient.test.ts` 45 项）；`npm run build` 通过。
+  - 差异检查：`git diff --check` 通过。
+
+### 今日收工节点与后续接续
+
+- **收工节点**：`v1.0.1` 核心开发与文档收尾全部完成（待办 ①–⑤ 及 1 条 `llmClient.ts` 审查遗留均已闭环）。
+- **后续接续（剩余项）**：
+  - （低优先级 / 可选）为 LLM 新增 `stream: true` SSE 保活接收。
+  - 升版本号（`package.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`CHANGELOG.md`）、打包 Windows / macOS 实机回归验证并发布 `v1.0.1`。
+
 ## 2026-12-17 工作日志
 
 ### 今日已完成

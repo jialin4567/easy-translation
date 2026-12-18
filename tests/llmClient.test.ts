@@ -471,6 +471,444 @@ describe('llmClient - graded 400 stripping retry', () => {
     expect(sentBodies[1].reasoning_effort).toBeUndefined();
     expect(sentBodies[1].enable_thinking).toBe(false);
   });
+
+  it('does not bind Unknown parameter across a newline to a positive reasoning_effort hint', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(400, {
+        error: {
+          message: 'Unknown parameter: (temperature)\nreasoning_effort is supported',
+        },
+      }),
+    ) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('strips reasoning_effort when the Unknown parameter target itself is parenthesized', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      if (sentBodies.length === 1) {
+        return jsonResponse(400, {
+          error: { message: 'Unknown parameter: (reasoning_effort)' },
+        });
+      }
+      return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+    }) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), lowLatencyMode: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('OK');
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[1].reasoning_effort).toBeUndefined();
+    expect(sentBodies[1].enable_thinking).toBe(false);
+  });
+
+  it('does not strip reasoning_effort from a bare parenthetical remark attached to another parameter', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(400, {
+        error: { message: 'Unknown parameter: temperature (reasoning_effort)' },
+      }),
+    ) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('does not strip reasoning fields for parenthesized targets whose names share a token prefix or suffix', async () => {
+    for (const message of [
+      'Unknown parameter: (temperature)',
+      'Unknown parameter: (reasoning_effort_backup)',
+      'Unknown parameter: (reasoning-effort-extra)',
+      'Unknown parameter: (reasoning_effort.backup)',
+      'Unknown parameter: (foo_reasoning_effort)',
+      'Unknown parameter: (enable_thinking_v2)',
+      'Unknown parameter: (foo_enable_thinking)',
+    ]) {
+      const fetchImpl = vi.fn(async () =>
+        jsonResponse(400, { error: { message } }),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          { ...config(), lowLatencyMode: true },
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('strips reasoning_effort when the parenthesized target is wrapped in quotes', async () => {
+    for (const message of [
+      'Unknown parameter: ("reasoning_effort")',
+      'Unknown parameter: (\'reasoning_effort\')',
+      'Unknown parameter: (`reasoning_effort`)',
+      'Unknown parameter: (“reasoning_effort”)',
+      'Unknown parameter: (‘reasoning_effort’)',
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1].reasoning_effort).toBeUndefined();
+      expect(sentBodies[1].enable_thinking).toBe(false);
+    }
+  });
+
+  it('keeps recognizing hyphenated parameter aliases in parenthesized targets', async () => {
+    for (const [message, strippedKey, keptKey, keptValue] of [
+      ['Unknown parameter: (reasoning-effort)', 'reasoning_effort', 'enable_thinking', false],
+      ['Unknown parameter: (enable-thinking)', 'enable_thinking', 'reasoning_effort', 'low'],
+    ] as const) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1][strippedKey]).toBeUndefined();
+      expect(sentBodies[1][keptKey]).toBe(keptValue);
+    }
+  });
+
+  it('strips enable_thinking for Chinese rejection prefixes and quoted full-width targets', async () => {
+    for (const message of [
+      '未知参数：（“enable_thinking”）',
+      'Unknown parameter：（`enable_thinking`）',
+      '不支持参数：enable_thinking',
+      '未知参数：‘enable_thinking’',
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1].enable_thinking).toBeUndefined();
+      expect(sentBodies[1].reasoning_effort).toBe('low');
+    }
+  });
+
+  it('still strips reasoning_effort when rejection and reason are split across lines', async () => {
+    const sentBodies: Array<Record<string, unknown>> = [];
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      sentBodies.push(body);
+      if (sentBodies.length === 1) {
+        return jsonResponse(400, {
+          error: { message: 'Unknown parameter: reasoning_effort\nis not supported' },
+        });
+      }
+      return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+    }) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), lowLatencyMode: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('OK');
+    expect(sentBodies).toHaveLength(2);
+    expect(sentBodies[1].reasoning_effort).toBeUndefined();
+    expect(sentBodies[1].enable_thinking).toBe(false);
+  });
+
+  it('does not bind rejection across a newline when the parameter name is on the next line', async () => {
+    const fetchImpl = vi.fn(async () =>
+      jsonResponse(400, {
+        error: { message: 'Unknown parameter:\nreasoning_effort' },
+      }),
+    ) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({ status: 400 });
+
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it('strips reasoning_effort when a bare or quoted parenthesized target ends with a sentence period', async () => {
+    for (const message of [
+      'Unknown parameter: reasoning_effort.',
+      'Unknown parameter: reasoning_effort. Please remove it',
+      'Unknown parameter: ("reasoning_effort").',
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[0].enable_thinking).toBe(false);
+      expect(sentBodies[1].reasoning_effort).toBeUndefined();
+      expect(sentBodies[1].enable_thinking).toBe(false);
+    }
+  });
+
+  it('does not strip reasoning_effort when a period extends the parameter path or name prefix', async () => {
+    for (const message of [
+      'Unknown parameter: reasoning_effort.backup',
+      'Unknown parameter: reasoning_effort. backup',
+      'Unknown parameter: reasoning_effort. 0',
+      'Unknown parameter: reasoning_effort . backup',
+      'Unknown parameter: "reasoning_effort. Backup"',
+      'Unknown parameter: ("reasoning_effort").backup',
+      'Unknown parameter: .reasoning_effort',
+      'Unknown parameter: foo.reasoning_effort',
+      'foo . reasoning_effort is not supported',
+      'Unknown parameter: enable_thinking . backup',
+    ]) {
+      const fetchImpl = vi.fn(async () =>
+        jsonResponse(400, { error: { message } }),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          { ...config(), lowLatencyMode: true },
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it('strips reasoning on /responses when reasoning or reasoning.effort ends with a sentence period', async () => {
+    for (const message of [
+      'Unknown parameter: reasoning.effort.',
+      'Unknown parameter: reasoning.effort. Please remove it',
+      'Unknown parameter: "reasoning.effort". Please remove it',
+      'Unknown parameter: reasoning. effort.',
+      'Unknown parameter: reasoning. effort. Please remove it',
+      'Unknown parameter: ("reasoning. effort")',
+      'Unknown parameter: ("reasoning. effort").',
+      'Unknown parameter: reasoning. Please remove it',
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { output_text: 'OK' });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        {
+          ...config(),
+          apiUrl: 'https://api.openai.com/v1/responses',
+          lowLatencyMode: true,
+        },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[0].reasoning).toEqual({ effort: 'low' });
+      expect(sentBodies[1].reasoning).toBeUndefined();
+    }
+  });
+
+  it('does not strip reasoning on /responses for extended or spaced dotted paths', async () => {
+    for (const message of [
+      'Unknown parameter: reasoning.other',
+      'Unknown parameter: reasoning. other',
+      'Unknown parameter: reasoning . other',
+      'Unknown parameter: reasoning. 0',
+      'Unknown parameter: reasoning.effort.backup',
+      'Unknown parameter: reasoning.effort. 0',
+      'Unknown parameter: reasoning.effort. 12',
+      'Unknown parameter: reasoning. effort.backup',
+      'Unknown parameter: reasoning. effort_backup',
+      'Unknown parameter: reasoning. effort-extra',
+      'Unknown parameter: reasoning. effort. backup',
+      'Unknown parameter: reasoning. effort. 0',
+      'Unknown parameter: reasoning . effort.backup',
+      'Unknown parameter: "reasoning. effort. Backup"',
+      'Unknown parameter: "reasoning. effort. (Backup)"',
+      'Unknown parameter: "reasoning. effort. (Backup is not supported)"',
+      String.raw`Unknown parameter: "reasoning. effort. (\"Backup\")"`,
+      String.raw`Unknown parameter: "reasoning. effort. \\"`,
+      'Unknown parameter: "reasoning. effort.\n Backup"',
+      'Unknown parameter: "reasoning. effort.\n Backup',
+      "Unknown parameter: 'reasoning. effort. Backup'",
+      'Unknown parameter: `reasoning. effort. Backup`',
+      'Unknown parameter: “reasoning. effort. Backup”',
+      'Unknown parameter: "reasoning. effort. 0"',
+      'Unknown parameter: ("reasoning. effort.backup")',
+      'Unknown parameter: ("reasoning. effort. Backup")',
+      'Unknown parameter: ("reasoning. effort. (Backup)")',
+      'Unknown parameter: ("reasoning.effort. 0")',
+      'Unknown parameter: ("reasoning. effort").backup',
+      'Unknown parameter: ("reasoning. effort"). 0',
+      'Unknown parameter: ("reasoning . other")',
+      'Unknown parameter: ("reasoning. other")',
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        sentBodies.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+        return jsonResponse(400, { error: { message } });
+      }) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          {
+            ...config(),
+            apiUrl: 'https://api.openai.com/v1/responses',
+            lowLatencyMode: true,
+          },
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({ status: 400 });
+
+      expect(fetchImpl).toHaveBeenCalledTimes(1);
+      expect(sentBodies).toHaveLength(1);
+      expect(sentBodies[0].reasoning).toEqual({ effort: 'low' });
+    }
+  });
+
+  it('preserves apostrophes and full-sentence quoted rejection errors', async () => {
+    for (const message of [
+      "model's reasoning_effort isn't supported",
+      '"Unknown parameter: reasoning_effort"',
+      '"Unsupported parameter: reasoning_effort"',
+      'API error: "reasoning_effort is not supported"',
+      '"reasoning_effort (optional) is not supported"',
+      String.raw`"reasoning_effort (default: \"low\") is not supported"`,
+      String.raw`"reasoning_effort (path: \\) is not supported"`,
+      String.raw`\"prefix \"reasoning_effort (optional) is not supported\"`,
+    ]) {
+      const sentBodies: Array<Record<string, unknown>> = [];
+      const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+        const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        sentBodies.push(body);
+        if (sentBodies.length === 1) {
+          return jsonResponse(400, { error: { message } });
+        }
+        return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+      }) as unknown as typeof fetch;
+
+      const result = await completeLlmText(
+        { ...config(), lowLatencyMode: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      );
+
+      expect(result.text).toBe('OK');
+      expect(sentBodies).toHaveLength(2);
+      expect(sentBodies[1].reasoning_effort).toBeUndefined();
+      expect(sentBodies[1].enable_thinking).toBe(false);
+    }
+
+    const responsesBodies: Array<Record<string, unknown>> = [];
+    const responsesFetch = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as Record<string, unknown>;
+      responsesBodies.push(body);
+      if (responsesBodies.length === 1) {
+        return jsonResponse(400, {
+          error: { message: '“reasoning.effort（可选）is not supported”' },
+        });
+      }
+      return jsonResponse(200, { output_text: 'OK' });
+    }) as unknown as typeof fetch;
+
+    const responsesResult = await completeLlmText(
+      {
+        ...config(),
+        apiUrl: 'https://api.openai.com/v1/responses',
+        lowLatencyMode: true,
+      },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl: responsesFetch },
+    );
+
+    expect(responsesResult.text).toBe('OK');
+    expect(responsesBodies).toHaveLength(2);
+    expect(responsesBodies[0].reasoning).toEqual({ effort: 'low' });
+    expect(responsesBodies[1].reasoning).toBeUndefined();
+  });
 });
 
 describe('llmClient - cancellation guards before send and after response.text()', () => {

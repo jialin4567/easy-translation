@@ -371,11 +371,24 @@ interface ReasoningRejectionMatch {
   specificKeys: ReasoningPayloadKey[];
 }
 
-const ENABLE_THINKING_TOKEN = /enable[_-]?thinking/i;
-const REASONING_EFFORT_TOKEN = /reasoning[_-]?effort/i;
-// 独立 reasoning（含 reasoning.effort / reasoning-effort），排除 reasoning_effort 与 reasoning-preview 等模型名。
-const STANDALONE_REASONING_TOKEN =
-  /(?<![A-Za-z0-9_-])reasoning(?:[.-]\s*effort)?(?![A-Za-z0-9_-])/i;
+const LEFT_TOKEN_BOUNDARY = String.raw`(?<![A-Za-z0-9_.-]|[ \t]\.[ \t]*)`;
+const RIGHT_TOKEN_BOUNDARY = String.raw`(?![A-Za-z0-9_-]|\.+[A-Za-z0-9_-]|[ \t]+\.[ \t]*[A-Za-z0-9_-])`;
+
+// 右边界区分句末句号与路径/名称扩展：允许 reasoning_effort.，拒绝 reasoning_effort.backup 与空白分隔点路径。
+const ENABLE_THINKING_TOKEN = new RegExp(
+  `${LEFT_TOKEN_BOUNDARY}enable[_-]?thinking${RIGHT_TOKEN_BOUNDARY}`,
+  'i',
+);
+const REASONING_EFFORT_TOKEN = new RegExp(
+  `${LEFT_TOKEN_BOUNDARY}reasoning[_-]?effort${RIGHT_TOKEN_BOUNDARY}`,
+  'i',
+);
+// 独立 reasoning（含同一行内的 reasoning.effort / reasoning. effort / reasoning-effort），
+// 若已识别到点号/连字符后的 effort，则禁止在完整候选因扩展失败时回退为裸 reasoning。
+const STANDALONE_REASONING_TOKEN = new RegExp(
+  String.raw`${LEFT_TOKEN_BOUNDARY}reasoning(?:[.-][ \t]*effort${RIGHT_TOKEN_BOUNDARY}|(?![.-][ \t]*effort)${RIGHT_TOKEN_BOUNDARY})`,
+  'i',
+);
 
 const REASONING_KEY_TOKEN_PATTERNS: ReadonlyArray<{
   key: ReasoningPayloadKey;
@@ -387,10 +400,161 @@ const REASONING_KEY_TOKEN_PATTERNS: ReadonlyArray<{
 ];
 
 const REJECTION_BEFORE_TOKEN =
-  /(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)\s+(?:request\s+)?(?:parameters?|arguments?|fields?)(?:\s+supplied)?\s*(?:[:=]|is)?\s*['"`[]?\s*)$/i;
+  /(?:(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)\s+(?:request\s+)?(?:parameters?|arguments?|fields?)(?:\s+supplied)?)|(?:(?:未知|未识别|不支持|无法识别|无效|多余)(?:的)?(?:请求)?(?:参数名|参数|字段)))\s*(?:[:=：]|is)?\s*['"`[“‘]?\s*$/i;
 
 const REJECTION_AFTER_TOKEN =
-  /^['"`\]]?\s*(?:(?:is\s+)?not\s+(?:a\s+)?(?:supported|allowed|permitted|accepted|recognized|valid|disallowed)|(?:is\s+)?(?:unsupported|unrecognized|disallowed)|is\s+an?\s+(?:unknown|unrecognized|unsupported|invalid|unexpected)\s+(?:parameter|argument|field))\b/i;
+  /^['"`\]”’]?\s*(?:(?:(?:is\s+)?not|isn['’]t)\s+(?:a\s+)?(?:supported|allowed|permitted|accepted|recognized|valid|disallowed)|(?:is\s+)?(?:unsupported|unrecognized|disallowed)|is\s+an?\s+(?:unknown|unrecognized|unsupported|invalid|unexpected)\s+(?:parameter|argument|field))\b/i;
+
+// 句末句号后通常接大写开头或中文下一句（如 "reasoning. Please remove it"），
+// 而 ". other" / ". 0" / ". backup" 等小写、数字开头或带路径/下划线后缀的续接属于同一参数路径，不得视作句末句号。
+const SPACED_DOT_PATH_CONTINUATION =
+  /^\.[ \t]+(?:[a-z0-9_]|[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+|_[A-Za-z0-9_-]+))/;
+
+const EXACT_TARGET_CORE = String.raw`(?:enable[_-]?thinking|reasoning[_-]?effort|reasoning(?:[.-][ \t]*effort)?)`;
+const EXACT_QUOTED_TARGET = new RegExp(
+  String.raw`^${EXACT_TARGET_CORE}\.?$`,
+  'i',
+);
+const TARGET_PREFIX_IN_QUOTES = new RegExp(
+  String.raw`^(${EXACT_TARGET_CORE})(.*)$`,
+  'is',
+);
+const TARGET_KEYWORD_IN_QUOTES = /enable[_-]?thinking|reasoning/i;
+const REJECTION_BEFORE_QUOTE =
+  /(?:(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)[ \t]+(?:request[ \t]+)?(?:parameters?|arguments?|fields?)(?:[ \t]+supplied)?)|(?:(?:未知|未识别|不支持|无法识别|无效|多余)(?:的)?(?:请求)?(?:参数名|参数|字段)))[ \t]*(?:[:=：]|is)?[ \t]*$/i;
+
+const OPENING_TO_CLOSING_QUOTE: Readonly<Record<string, string>> = {
+  '"': '"',
+  "'": "'",
+  '`': '`',
+  '“': '”',
+  '‘': '’',
+};
+
+function isEscapedAt(text: string, index: number): boolean {
+  let backslashCount = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i -= 1) {
+    backslashCount += 1;
+  }
+  return backslashCount % 2 === 1;
+}
+
+function isWordApostrophe(text: string, index: number): boolean {
+  const ch = text[index];
+  if (ch !== "'" && ch !== '’') return false;
+  return index > 0 && /[A-Za-z0-9]/.test(text[index - 1]);
+}
+
+function isClosingWordApostrophe(text: string, index: number): boolean {
+  const ch = text[index];
+  if (ch !== "'" && ch !== '’') return false;
+  return (
+    index > 0 &&
+    index + 1 < text.length &&
+    /[A-Za-z0-9]/.test(text[index - 1]) &&
+    /[A-Za-z]/.test(text[index + 1])
+  );
+}
+
+function findMatchingClosingQuote(
+  text: string,
+  openIndex: number,
+  closingQuote: string,
+): number {
+  for (let i = openIndex + 1; i < text.length; i += 1) {
+    if (
+      text[i] === closingQuote &&
+      !isEscapedAt(text, i) &&
+      !isClosingWordApostrophe(text, i)
+    ) {
+      return i;
+    }
+  }
+  return -1;
+}
+
+function maskPreservingNewlines(span: string): string {
+  const newlineCount = (span.match(/\r?\n/g) ?? []).length;
+  return newlineCount > 0 ? ` __${'\n'.repeat(newlineCount)}__ ` : ' __ ';
+}
+
+/**
+ * 在剥离括号旁述和按行切分之前，先在原始多行文本上扫描配对引号：
+ * - 精准保留精确参数字面量（如 "reasoning.effort"）以及引号包住的完整错误句子（如 "Unsupported parameter: reasoning_effort"）；
+ * - 屏蔽紧跟拒绝前缀或以参数字面量开头的扩展目标（如 "reasoning. effort. (Backup)"、"reasoning. effort.\n Backup"），
+ *   并在替换跨行引号时保留换行符数量，防止把上下行合并为同一行。
+ */
+function sanitizeQuotedTargets(text: string): string {
+  let result = '';
+  let i = 0;
+
+  while (i < text.length) {
+    const ch = text[i];
+    const closingQuote = OPENING_TO_CLOSING_QUOTE[ch];
+    if (!closingQuote || isEscapedAt(text, i) || isWordApostrophe(text, i)) {
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    const beforeQuote = result.slice(Math.max(0, result.length - 120));
+    const hasRejectionPrefix = REJECTION_BEFORE_QUOTE.test(beforeQuote);
+    const closeIndex = findMatchingClosingQuote(text, i, closingQuote);
+
+    if (closeIndex === -1) {
+      const rest = text.slice(i + 1);
+      if (
+        hasRejectionPrefix &&
+        TARGET_KEYWORD_IN_QUOTES.test(rest) &&
+        (!EXACT_QUOTED_TARGET.test(rest.trim()) || /[\r\n]/.test(rest))
+      ) {
+        result += maskPreservingNewlines(text.slice(i));
+        break;
+      }
+      result += ch;
+      i += 1;
+      continue;
+    }
+
+    const content = text.slice(i + 1, closeIndex);
+    const trimmed = content.trim();
+    if (!TARGET_KEYWORD_IN_QUOTES.test(content)) {
+      result += text.slice(i, closeIndex + 1);
+      i = closeIndex + 1;
+      continue;
+    }
+
+    if (!/[\r\n]/.test(content) && EXACT_QUOTED_TARGET.test(trimmed)) {
+      result += text.slice(i, closeIndex + 1);
+      i = closeIndex + 1;
+      continue;
+    }
+
+    const prefixMatch = TARGET_PREFIX_IN_QUOTES.exec(trimmed);
+    const strippedAfterPrefix = prefixMatch
+      ? stripParentheticalRemarks(prefixMatch[2])
+      : '';
+    const isQuotedFullSentenceWithVerb =
+      Boolean(prefixMatch) &&
+      !/[\r\n]/.test(prefixMatch![2]) &&
+      REJECTION_AFTER_TOKEN.test(strippedAfterPrefix);
+    const isExtendedQuotedTarget =
+      hasRejectionPrefix || (Boolean(prefixMatch) && !isQuotedFullSentenceWithVerb);
+
+    if (isExtendedQuotedTarget) {
+      result += maskPreservingNewlines(text.slice(i, closeIndex + 1));
+      i = closeIndex + 1;
+      continue;
+    }
+
+    // 整句错误被外层引号包裹（如 "Unknown parameter: 'reasoning. effort. (Backup)'"）：
+    // 保留外层引号并继续向内扫描，避免放过内层扩展目标或误伤整句内的精确参数。
+    result += ch;
+    i += 1;
+  }
+
+  return result;
+}
 
 function tokenAdjacentToRejection(text: string, token: RegExp): boolean {
   const globalFlags = token.flags.includes('g') ? token.flags : `${token.flags}g`;
@@ -400,11 +564,28 @@ function tokenAdjacentToRejection(text: string, token: RegExp): boolean {
     const end = start + match[0].length;
     const before = text.slice(Math.max(0, start - 80), start);
     const after = text.slice(end, end + 80);
+    if (SPACED_DOT_PATH_CONTINUATION.test(after)) {
+      continue;
+    }
     if (REJECTION_BEFORE_TOKEN.test(before) || REJECTION_AFTER_TOKEN.test(after)) {
       return true;
     }
   }
   return false;
+}
+
+// 仅当括号内（去除外层空白与配对引号，允许尾部最多一个句号）整体精确等于目标参数名时才解包，
+// 如 "Unknown parameter: (reasoning_effort)"；"Unknown parameter: ("reasoning. effort. Backup")"
+// 与 "temperature (reasoning_effort)" 一律留给 stripParentheticalRemarks 整体剥离。
+const EXACT_PARENTHESIZED_TARGET =
+  String.raw`(?:enable[_-]?thinking|reasoning[_-]?effort|reasoning(?:[.-][ \t]*effort)?)\.?`;
+const PARENTHESIZED_REJECTED_TARGET = new RegExp(
+  String.raw`((?:(?:\b(?:unknown|unrecognized|unsupported|unexpected|invalid|extra)[ \t]+(?:request[ \t]+)?(?:parameters?|arguments?|fields?)(?:[ \t]+supplied)?)|(?:(?:未知|未识别|不支持|无法识别|无效|多余)(?:的)?(?:请求)?(?:参数名|参数|字段)))[ \t]*(?:[:=：]|is)?[ \t]*['"\`[“‘]?[ \t]*)[(（][ \t]*['"\`“‘]?[ \t]*(${EXACT_PARENTHESIZED_TARGET})[ \t]*['"\`”’]?[ \t]*[)）]`,
+  'gi',
+);
+
+function unwrapParenthesizedRejectedTarget(text: string): string {
+  return text.replace(PARENTHESIZED_REJECTED_TARGET, '$1$2');
 }
 
 function stripParentheticalRemarks(text: string): string {
@@ -490,7 +671,7 @@ function parseErrorBody(bodyText: string): ParsedErrorBody {
 /**
  * 低延迟模式 400 分级降级判定：仅当 HTTP 400 且错误体明确指向推理参数被拒时才返回对应字段。
  * - 存在结构化参数路径（error.param / detail[].loc）时仅按完整精确路径判定，绝不回退正文文本；
- * - 仅当完全无结构化路径时，才先剥离括号旁述、再对错误消息做“拒绝语义 + 参数名邻近绑定”的纯文本判定；
+ * - 仅当完全无结构化路径时，才先还原括号包裹的目标参数、剥离独立括号旁述，再逐行做“拒绝语义 + 参数名邻近绑定”的纯文本判定，避免跨换行绑定；
  * - 无关 400（如 Unknown parameter: temperature、Model reasoning-preview not found）
  *   或仅泛化的 invalid_request_error 绝不返回任何字段。
  */
@@ -517,10 +698,16 @@ function detectRejectedReasoningFields(
     return { matched: specificKeys.length > 0, specificKeys };
   }
 
-  const text = stripParentheticalRemarks(messageText).trim();
+  const text = stripParentheticalRemarks(
+    sanitizeQuotedTargets(unwrapParenthesizedRejectedTarget(messageText)),
+  ).trim();
   if (text) {
-    for (const { key, token } of REASONING_KEY_TOKEN_PATTERNS) {
-      if (tokenAdjacentToRejection(text, token)) addKey(key);
+    for (const line of text.split(/\r?\n/)) {
+      const trimmedLine = line.trim();
+      if (!trimmedLine) continue;
+      for (const { key, token } of REASONING_KEY_TOKEN_PATTERNS) {
+        if (tokenAdjacentToRejection(trimmedLine, token)) addKey(key);
+      }
     }
   }
 

@@ -1,5 +1,36 @@
 # DEVLOG
 
+## 2026-12-21 工作日志
+
+### 今日已完成
+
+- **内置本地视频回环流媒体播放器与双页面实时字幕预览（`v1.1.0`，Commit `81cf994`）**
+  - **Rust 媒体探测与回环流媒体服务（`subtitle-core::media` + `src-tauri/src/media_ipc.rs`）**：
+    - 新增 `src-tauri/crates/subtitle-core/src/media/ffmpeg.rs` 与 `mod.rs`：复用 `mkvtool` 同款热探测机制（`FFMPEG_BIN` / `FFPROBE_BIN` → 程序目录与 `bin/` → 系统 `PATH`），支持 Windows `CREATE_NO_WINDOW` 与 `stdin(null)`；实现 `probe_video`（跳过封面图、优先默认音轨并记录 `audio_stream_index`、无音轨安全返回 `None`）及无 FFmpeg 时标准 MP4/M4V/MOV/WebM 优雅降级（MKV/HEVC 明确返回 `ffmpeg_required`）。
+    - 新增 `src-tauri/crates/subtitle-core/src/media/server.rs`：零新增 HTTP 框架依赖手写 `127.0.0.1:0` 回环 HTTP/1.1 服务，含随机 32-hex Token 常量时间鉴权、`/media/<id>` 路径白名单、64 槽 LRU 与活跃保护、`Direct / Remux / Transcode` 三级策略、HTTP Range 206 / 416 / HEAD、FFmpeg 实时 fMP4 推流（10s 首包缓冲防假 200、读/写全链路 `write_all_cancelable` 响应取消、`start_kill` + `wait` 防僵尸进程）。
+    - 新增 `src-tauri/src/media_ipc.rs` 并接入 `src-tauri/src/lib.rs`：注册 `prepare_video_playback`、`stop_video_playback`、`media_probe_capabilities` 3 个 IPC 命令（总 IPC 命令数增至 20 个），实现 `AppState` 惰性初始化、`epoch` 并发仲裁与 `RunEvent::Exit` 3s 优雅回收。全部后端改动经交叉审查核销通过（二审闭环 FFmpeg 写阻塞可取消 High 项）。
+  - **前端跨页共享视频状态与播放器核心（`src/modules/video-preview/`）**：
+    - 新增 `ipc.ts`、`store.ts`、`useVideoPlayback.ts`、`VideoPlayerBar.tsx`：SRT→ASS 与 ASS→PGS 跨页共享本地片源、进度与倍速/音量/静音偏好；实现 5 Ref 防竞态、过期流局部回收、双模式 `toRealTimeMs`、暂停冻结帧 `<canvas>` 防黑屏、`onError` 自动回退强制转码 1 次与全局 `Space`/`M` 快捷键。经交叉审查终审核销 R1–R4 与 React 19 `StrictMode` 生命周期边界。
+  - **SRT 转 ASS 真实视频预览改造（`src/modules/ass-converter/AssWorkspace.tsx`）**：
+    - 保留未加载视频时的原模拟画布；加载本地视频后无缝替换片源底图，自动对齐真实视频分辨率并接管单一时间源，实时叠加字体/双语/描边/`picture` 与 `letterbox` 模式/安全区与坐标 HUD，支持字幕上下条跳转续播（审查核销空字幕不遮挡视频画面）。
+  - **ASS 转 PGS 双模式真实视频预览与纯前端 `.sup` 解码器**：
+    - 新增 `src/modules/ass-to-pgs/lib/assPreviewParser.ts`（完整解析 PlayRes、样式表、Alpha 反转颜色与常用覆写标签）与 `src/modules/ass-to-pgs/lib/pgsDecoder.ts`（零依赖纯 TypeScript Blu-ray PGS `.sup` 解码器：PCS/PDS/ODS/END、BT.709/BT.601 YCbCr→RGBA、5 分支 RLE、跨包拼接、`crop` 与非 Normal 状态缓存失效）。
+    - 新增 `src/modules/ass-to-pgs/components/PgsVideoPreviewCard.tsx` 并接入 `src/modules/ass-to-pgs/AssToPgsWorkspace.tsx`：支持与 SRT→ASS 共享本地视频，提供「渲染前 ASS 样式预览」与「渲染后真实 PGS 位图 (.sup)」双模式一键对比、隐藏字幕对照、同名改内容绑定隔离与 HTTP 410 产物过期自动联动（二审核销 High-1/2/3 与 Medium-1/2 全部 5 项）。
+- **`v1.1.0` 发版与远端推送（Commit `26d3ad8` / Tag `v1.1.0`）**
+  - 修复挂载文件系统 `.git` 偶发 `000` 权限，恢复 `main...origin/main` 与既有 `v1.0.1` tag 状态。
+  - 同步升级 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md` 与 `CHANGELOG.md` 归档 `## [1.1.0] - 2026-12-21`。
+  - 已推送 `main` 分支与 `v1.1.0` 注释标签至 `https://github.com/jialin4567/easy-translation.git`，自动触发 `.github/workflows/build-desktop.yml` 构建桌面端发布产物。
+- **今日收工基线验证**：
+  - Rust：`cargo test --workspace` **179/179 通过**（`subtitle-core` 165 + `subtitle-master` 14，无警告）
+  - 前端：`npx tsc --noEmit`、`npx eslint src tests` 通过；`npx vitest run` **32 文件 / 600 项通过**（新增 `tests/videoPreview.test.ts` 22 项、`tests/pgsPreviewDecoders.test.ts` 13 项、`tests/pgsVideoPreviewCard.test.ts` 15 项）；`npm run build` 通过；`git diff --check` 通过。
+
+### 今日收工节点与后续接续
+
+- **收工节点**：`v1.1.0` 内置视频播放器与 SRT→ASS / ASS→PGS 双页真实视频字幕预览已全部研发、交叉审查闭环、验证并推送发版。
+- **后续接续**：
+  1. 待 GitHub Actions `v1.1.0` 桌面构建完成后，在 Windows / macOS 实机下载安装版/便携版回归验证 MP4（`Direct`）、MKV（`Remux`）、HEVC（`Transcode`）及 `.sup` 位图叠加效果。
+  2. 按 `[Unreleased]` 规划按需推进 LLM 可选 `stream: true` SSE 流式保活开关或 PGS 渲染引擎进一步优化。
+
 ## 2026-12-18 工作日志
 
 ### 今日已完成

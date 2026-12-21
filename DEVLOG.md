@@ -20,6 +20,7 @@
   - 修复挂载文件系统 `.git` 偶发 `000` 权限，恢复 `main...origin/main` 与既有 `v1.0.1` tag 状态。
   - 同步升级 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md` 与 `CHANGELOG.md` 归档 `## [1.1.0] - 2026-12-21`。
   - 已推送 `main` 分支与 `v1.1.0` 注释标签至 `https://github.com/jialin4567/easy-translation.git`，自动触发 `.github/workflows/build-desktop.yml` 构建桌面端发布产物。
+  - 修复 CI `ubuntu-latest` 并发测试中既有 `mcp::tests::mcp_dispatch_lifecycle_cancels_uncommitted_export_on_shutdown_and_timeout` 场景 C 的 `80ms` 超时偶发竞态（放宽至 `500ms`/`800ms` 并断言 `after_commit_approved` 钩子命中，经交叉审查通过）并重推 `v1.1.0` 标签。
 - **今日收工基线验证**：
   - Rust：`cargo test --workspace` **179/179 通过**（`subtitle-core` 165 + `subtitle-master` 14，无警告）
   - 前端：`npx tsc --noEmit`、`npx eslint src tests` 通过；`npx vitest run` **32 文件 / 600 项通过**（新增 `tests/videoPreview.test.ts` 22 项、`tests/pgsPreviewDecoders.test.ts` 13 项、`tests/pgsVideoPreviewCard.test.ts` 15 项）；`npm run build` 通过；`git diff --check` 通过。

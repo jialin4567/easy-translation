@@ -3109,17 +3109,21 @@ Dialogue: 0,0:00:01.00,0:00:02.00,First,,0,0,0,,{\\c&H00FFFF&}Hello &H00FFFFFF&\
             let (_dir, ctx) = test_context();
             let manager = McpServerManager::new(ctx.clone());
             let started = manager
-                .start_ephemeral_with_timeout_for_test(Duration::from_millis(80))
+                .start_ephemeral_with_timeout_for_test(Duration::from_millis(500))
                 .await
                 .expect("start ephemeral with short timeout");
             let url = format!("http://127.0.0.1:{}/mcp", started.port);
             let job_id = create_completed_pgs_job(&ctx, "COMMITTED-RACE").await;
 
+            let after_commit_approved_triggered = Arc::new(AtomicBool::new(false));
+            let after_commit_approved_triggered_hook =
+                Arc::clone(&after_commit_approved_triggered);
             protocol::set_export_test_hooks(
                 &job_id,
                 protocol::ExportTestHooks {
-                    after_commit_approved: Some(Arc::new(|_| {
-                        std::thread::sleep(Duration::from_millis(160));
+                    after_commit_approved: Some(Arc::new(move |_| {
+                        after_commit_approved_triggered_hook.store(true, Ordering::SeqCst);
+                        std::thread::sleep(Duration::from_millis(800));
                     })),
                     ..Default::default()
                 },
@@ -3143,6 +3147,10 @@ Dialogue: 0,0:00:01.00,0:00:02.00,First,,0,0,0,,{\\c&H00FFFF&}Hello &H00FFFFFF&\
             protocol::clear_export_test_hooks(&job_id);
             assert_eq!(resp.status().as_u16(), 200);
             let resp_json: Value = resp.json().await.unwrap();
+            assert!(
+                after_commit_approved_triggered.load(Ordering::SeqCst),
+                "after_commit_approved 钩子必须被触发：{resp_json}"
+            );
             assert!(
                 resp_json.get("error").is_none(),
                 "已获准提交不得误报超时/取消：{resp_json}"

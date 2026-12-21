@@ -14,6 +14,7 @@ use subtitle_core::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use subtitle_core::mcp::{
     McpContext, McpServerManager, McpSettingsUpdate, McpStatusSnapshot,
 };
+use subtitle_core::media::{MediaCapabilities, MediaServer};
 use subtitle_core::paths::{AppPaths, AppPathsInput};
 use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
@@ -22,6 +23,12 @@ use subtitle_core::pgs::{
 use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
+
+mod media_ipc;
+
+use media_ipc::{
+    PrepareVideoPlaybackRequest, PrepareVideoPlaybackResponse, StopVideoPlaybackRequest,
+};
 
 const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
 const EARLY_CANCEL_MAX: usize = 256;
@@ -137,6 +144,8 @@ pub struct AppState {
     pub llm: LlmClient,
     pub llm_cancels: LlmCancelMap,
     pub mcp: Arc<McpServerManager>,
+    pub media_server: Arc<tokio::sync::OnceCell<MediaServer>>,
+    pub playback_session: Arc<Mutex<media_ipc::PlaybackSessionState>>,
     shutdown_once: OnceLock<()>,
 }
 
@@ -405,6 +414,27 @@ async fn mcp_update_settings(
     mcp.apply_settings_update(patch).await
 }
 
+#[tauri::command]
+async fn prepare_video_playback(
+    state: State<'_, AppState>,
+    req: PrepareVideoPlaybackRequest,
+) -> Result<PrepareVideoPlaybackResponse, media_ipc::MediaApiError> {
+    media_ipc::prepare_video_playback(&state.media_server, &state.playback_session, req).await
+}
+
+#[tauri::command]
+fn stop_video_playback(
+    state: State<'_, AppState>,
+    req: Option<StopVideoPlaybackRequest>,
+) -> Result<(), media_ipc::MediaApiError> {
+    media_ipc::stop_video_playback(&state.media_server, &state.playback_session, req)
+}
+
+#[tauri::command]
+fn media_probe_capabilities() -> MediaCapabilities {
+    media_ipc::media_probe_capabilities()
+}
+
 fn format_window_title(version: &str) -> String {
     format!("字幕大师 v{version}")
 }
@@ -435,12 +465,19 @@ fn resolve_app_paths(app: &tauri::App) -> Result<AppPaths, Box<dyn std::error::E
 
 /// 应用退出统一协调：先用 `OnceLock` 保证重复退出事件共享同一次清理且幂等。
 ///
-/// 严格顺序：① 永久封住 MCP 并等待停服排空（阻止迟到启动/设置更新与新 PGS 提交），
-/// ② 最后取消 PGS 任务并清理临时目录，避免退出过程中被迟到的 MCP 请求重建。
+/// 严格顺序：① 封住 MCP 并等待停服排空（阻止迟到启动/设置更新与新 PGS 提交），
+/// ② 若媒体服务已启动则优雅停服并等待在途连接退出，
+/// ③ 最后取消 PGS 任务并清理临时目录，避免退出过程中被迟到的 MCP 请求重建。
 fn shutdown_app_services(state: &AppState) {
     state.shutdown_once.get_or_init(|| {
-        tauri::async_runtime::block_on(state.mcp.shutdown_for_app_exit());
-        state.pgs.shutdown_cleanup();
+        media_ipc::mark_shutting_down(&state.playback_session);
+        tauri::async_runtime::block_on(async {
+            state.mcp.shutdown_for_app_exit().await;
+            if let Some(server) = state.media_server.get() {
+                server.shutdown_and_wait(Duration::from_secs(3)).await;
+            }
+            state.pgs.shutdown_cleanup();
+        });
     });
 }
 
@@ -471,6 +508,8 @@ pub fn run() {
                 llm,
                 llm_cancels: Arc::new(Mutex::new(LlmCancelRegistry::new())),
                 mcp: Arc::clone(&mcp),
+                media_server: Arc::new(tokio::sync::OnceCell::new()),
+                playback_session: Arc::new(Mutex::new(media_ipc::PlaybackSessionState::default())),
                 shutdown_once: OnceLock::new(),
             });
             // 不阻塞主窗口创建：异步按持久化配置决定是否自动启动本机 MCP 服务。
@@ -517,7 +556,10 @@ pub fn run() {
             pgs_read_job_sup,
             pgs_save_job_sup,
             mcp_get_status,
-            mcp_update_settings
+            mcp_update_settings,
+            prepare_video_playback,
+            stop_video_playback,
+            media_probe_capabilities
         ])
         .build(tauri::generate_context!())
         .expect("error while building subtitle-master")
@@ -721,6 +763,8 @@ mod tests {
             llm: LlmClient::from_env(),
             llm_cancels: new_cancels(),
             mcp,
+            media_server: Arc::new(tokio::sync::OnceCell::new()),
+            playback_session: Arc::new(Mutex::new(media_ipc::PlaybackSessionState::default())),
             shutdown_once: OnceLock::new(),
         }
     }

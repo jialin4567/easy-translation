@@ -7,7 +7,7 @@ import { isTauriRuntime } from '@/lib/tauri';
 import { ToastContainer, useToast } from '@/components/Toast';
 import { exportPgsSup, PgsApiError } from './lib/api';
 import type { PgsEngineId, PgsFps, PgsResolution } from './lib/api';
-import { formatElapsed, resolutionLabel } from './lib/format';
+import { formatElapsed, resolutionLabel, toEpochMs } from './lib/format';
 import { usePgsCapabilities } from './hooks/usePgsCapabilities';
 import { useRelayAssFiles } from './hooks/useRelayAssFiles';
 import { useFontCheck } from './hooks/useFontCheck';
@@ -17,6 +17,7 @@ import { CapabilityPanel } from './components/CapabilityPanel';
 import { RenderParamsPanel } from './components/RenderParamsPanel';
 import { PrereqNav } from './components/PrereqNav';
 import { InputSourceCard } from './components/InputSourceCard';
+import { PgsVideoPreviewCard } from './components/PgsVideoPreviewCard';
 import { FontCheckCard } from './components/FontCheckCard';
 import type { MissingFontStrategy } from './components/FontCheckCard';
 import { JobStatusCard } from './components/JobStatusCard';
@@ -30,6 +31,54 @@ function engineSummary(engine: PgsEngineId | null): string {
 
 function paramLabel(resolution: PgsResolution, fps: PgsFps): string {
   return `${resolutionLabel(resolution)} · ${fps} fps`;
+}
+
+export interface PgsJobBinding {
+  fileId: string;
+  content: string;
+}
+
+export interface PgsJobMatchCandidate {
+  id: string;
+  fileName: string;
+  status: string;
+  artifactExpired?: boolean;
+  expiresAt: number | string | null;
+}
+
+export interface AssFileMatchCandidate {
+  id: string;
+  fileName: string;
+  content: string;
+}
+
+/**
+ * 解析当前选中 ASS 可关联的已完成 PGS 任务 ID（纯函数，便于单测）。
+ * - 有会话内绑定的任务必须同时匹配文件 ID 与内容，避免同名改内容误关联旧 `.sup`；
+ * - 无绑定（如跨刷新恢复的历史记录）按文件名兜底匹配。
+ */
+export function resolveCompletedJobIdForAssFile(
+  selected: AssFileMatchCandidate | null,
+  snapshot: PgsJobMatchCandidate | null,
+  history: readonly PgsJobMatchCandidate[],
+  now: number,
+  jobBindings: Readonly<Record<string, PgsJobBinding>>,
+): string | null {
+  if (!selected) return null;
+  const isAvailable = (item: PgsJobMatchCandidate) => {
+    if (item.status !== 'done' || item.artifactExpired) return false;
+    const binding = jobBindings[item.id];
+    if (binding) {
+      if (binding.fileId !== selected.id || binding.content !== selected.content) return false;
+    } else if (item.fileName !== selected.fileName) {
+      return false;
+    }
+    const expires = toEpochMs(item.expiresAt);
+    return expires === null || expires > now;
+  };
+  if (snapshot && isAvailable(snapshot)) return snapshot.id;
+  const historyMatch = history.find((entry) => isAvailable(entry));
+  return historyMatch?.id ?? null;
 }
 
 export function AssToPgsWorkspace() {
@@ -60,6 +109,24 @@ export function AssToPgsWorkspace() {
   const [ignoreConfirmed, setIgnoreConfirmed] = useState(false);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
   const renderLockRef = useRef(false);
+  const [jobBindings, setJobBindings] = useState<Record<string, PgsJobBinding>>({});
+  const jobBindingsRef = useRef<Record<string, PgsJobBinding>>({});
+  const pendingBindingRef = useRef<PgsJobBinding | null>(null);
+
+  // 任务快照出现/切换时，把提交时暂存的源文件绑定落到对应 jobId。
+  const snapshotJobId = job.state.snapshot?.id ?? null;
+  useEffect(() => {
+    const pending = pendingBindingRef.current;
+    if (!snapshotJobId || !pending) return;
+    if (jobBindingsRef.current[snapshotJobId]) {
+      pendingBindingRef.current = null;
+      return;
+    }
+    const next = { ...jobBindingsRef.current, [snapshotJobId]: pending };
+    jobBindingsRef.current = next;
+    setJobBindings(next);
+    pendingBindingRef.current = null;
+  }, [snapshotJobId]);
 
   const engines = caps?.engines ?? [];
   const mkvtoolEngine = engines.find((item) => item.id === 'mkvtool') ?? null;
@@ -82,6 +149,20 @@ export function AssToPgsWorkspace() {
         : supportedFps[0] ?? '23.976';
 
   const missingCount = fontCheck.result?.missing.length ?? 0;
+
+  // 已完成且匹配当前选中 ASS 的任务 ID：刚渲染完成的任务立即解锁真实 PGS 位图预览，
+  // 同时兼容从历史记录中恢复已完成任务。
+  const completedJobId = useMemo(
+    () =>
+      resolveCompletedJobIdForAssFile(
+        selected,
+        job.state.snapshot,
+        job.history,
+        job.now,
+        jobBindings,
+      ),
+    [job.history, job.now, job.state.snapshot, jobBindings, selected],
+  );
 
   // 默认回退字体：优先内置中文字体（Noto Sans SC），否则任取一款内置字体。
   const preferredFallback = useMemo(() => {
@@ -145,6 +226,7 @@ export function AssToPgsWorkspace() {
       return;
     }
     renderLockRef.current = true;
+    pendingBindingRef.current = { fileId: selected.id, content: selected.content };
     void job
       .submit({
         assContent: selected.content,
@@ -200,6 +282,14 @@ export function AssToPgsWorkspace() {
     [downloadingId, markArtifactExpired, pushToast],
   );
 
+  const handleArtifactExpired = useCallback(
+    (jobId: string) => {
+      markArtifactExpired(jobId);
+      pushToast('产物已过期，请重新渲染', 'err');
+    },
+    [markArtifactExpired, pushToast],
+  );
+
   const handleRetryHistory = useCallback(
     (entry: { fileName: string; engine: PgsEngineId; resolution: PgsResolution; fps: PgsFps }) => {
       if (job.hasActiveJob || job.state.requestPending) {
@@ -229,6 +319,7 @@ export function AssToPgsWorkspace() {
       setEngine(entry.engine);
       setResolution(entry.resolution);
       setFps(entry.fps);
+      pendingBindingRef.current = { fileId: selected.id, content: selected.content };
       void job.submit({
         assContent: selected.content,
         fileName: selected.fileName,
@@ -396,6 +487,13 @@ export function AssToPgsWorkspace() {
                 onSelect={relay.selectFile}
                 onUpload={relay.ingestFiles}
                 onRemove={relay.removeFile}
+              />
+              <PgsVideoPreviewCard
+                assContent={selected?.content ?? null}
+                targetResolution={effectiveResolution}
+                completedJobId={completedJobId}
+                fileName={selected?.fileName ?? null}
+                onArtifactExpired={handleArtifactExpired}
               />
               <FontCheckCard
                 status={fontCheck.status}

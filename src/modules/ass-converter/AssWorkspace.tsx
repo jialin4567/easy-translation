@@ -16,6 +16,9 @@ import {
   usePipelineStore,
 } from '@/modules/pipeline/store';
 import { createPipelineFile, normalizeBaseName } from '@/modules/pipeline/types';
+import { useVideoPreviewStore } from '@/modules/video-preview/store';
+import { useVideoPlayback } from '@/modules/video-preview/useVideoPlayback';
+import { VideoPlayerBar } from '@/modules/video-preview/VideoPlayerBar';
 import type { ServerFontItem } from '@/lib/serverFonts';
 import {
   AssCue,
@@ -52,6 +55,7 @@ import {
   computeSubtitleCoordHud,
   computeSubtitleVerticalSpacing,
   DEFAULT_PREVIEW_PREFERENCE,
+  formatAspectLabel,
   getPreviewDevice,
   getSafeAreaInsets,
   loadPreviewPreference,
@@ -622,12 +626,34 @@ export function AssWorkspace() {
   const scrubMsRef = useRef(0);
   const videoMockRef = useRef<HTMLDivElement | null>(null);
   const screenMockRef = useRef<HTMLDivElement | null>(null);
+  const videoRef = useRef<HTMLVideoElement | null>(null);
+  const freezeCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const subtitleBlockRef = useRef<HTMLDivElement | null>(null);
   const stageObserverRef = useRef<ResizeObserver | null>(null);
   const videoObserverRef = useRef<ResizeObserver | null>(null);
   const screenObserverRef = useRef<ResizeObserver | null>(null);
   const incomingConsumedRef = useRef(false);
   const pipelineHydrated = usePipelineStore((state) => state.hydrated);
+  const videoSource = useVideoPreviewStore((state) => state.source);
+  const {
+    timeMs: videoTimeMs,
+    videoWidth: loadedVideoWidth,
+    videoHeight: loadedVideoHeight,
+    playbackSession: videoPlaybackSession,
+    hasFreezeFrame: videoHasFreezeFrame,
+    togglePlay: toggleVideoPlayback,
+    pause: pauseVideoPlayback,
+    seekToMs: seekVideoMs,
+    jumpToCueMs: jumpVideoToCueMs,
+    onLoadedMetadata: onVideoLoadedMetadata,
+    onTimeUpdate: onVideoTimeUpdate,
+    onEnded: onVideoEnded,
+    onError: onVideoError,
+  } = useVideoPlayback({
+    videoRef,
+    freezeCanvasRef,
+    enabledShortcuts: Boolean(videoSource),
+  });
 
   const [serverFonts, setServerFonts] = useState<ServerFontItem[]>([]);
   const [serverFontCounts, setServerFontCounts] = useState({
@@ -815,15 +841,28 @@ export function AssWorkspace() {
     screenObserverRef.current = ro;
   }, []);
 
-  const sourceDim = useMemo(
-    () =>
-      resolveSourceDimensions({
-        sourcePreset: previewPref.sourcePreset,
-        customSourceW: previewPref.customSourceW,
-        customSourceH: previewPref.customSourceH,
-      }),
-    [previewPref.sourcePreset, previewPref.customSourceW, previewPref.customSourceH],
-  );
+  const sourceDim = useMemo(() => {
+    if (loadedVideoWidth > 0 && loadedVideoHeight > 0) {
+      const aspect = loadedVideoWidth / loadedVideoHeight;
+      return {
+        width: loadedVideoWidth,
+        height: loadedVideoHeight,
+        aspect,
+        aspectLabel: formatAspectLabel(aspect),
+      };
+    }
+    return resolveSourceDimensions({
+      sourcePreset: previewPref.sourcePreset,
+      customSourceW: previewPref.customSourceW,
+      customSourceH: previewPref.customSourceH,
+    });
+  }, [
+    loadedVideoWidth,
+    loadedVideoHeight,
+    previewPref.sourcePreset,
+    previewPref.customSourceW,
+    previewPref.customSourceH,
+  ]);
 
   const layout = useMemo(
     () => computePreviewLayout(previewPref.device, previewPref.fit, sourceDim),
@@ -959,10 +998,16 @@ export function AssWorkspace() {
     return Math.max(...currentFile.cues.map((c) => c.end)) + 500;
   }, [currentFile]);
 
+  const effectiveScrubMs = videoSource ? videoTimeMs : scrubMs;
+  const hasSubtitleCues = Boolean(currentFile && currentFile.cues.length > 0);
+
   const activeCue = useMemo(() => {
     if (!currentFile || currentFile.cues.length === 0) return null;
-    return currentFile.cues.find((c) => scrubMs >= c.start && scrubMs <= c.end) ?? null;
-  }, [currentFile, scrubMs]);
+    return (
+      currentFile.cues.find((c) => effectiveScrubMs >= c.start && effectiveScrubMs <= c.end) ??
+      null
+    );
+  }, [currentFile, effectiveScrubMs]);
 
   const activeCueIndex = useMemo(() => {
     if (!currentFile || !activeCue) return -1;
@@ -1270,21 +1315,31 @@ export function AssWorkspace() {
 
   const handlePrevCue = () => {
     if (!currentFile || currentFile.cues.length === 0) return;
-    setPlaying(false);
-    const earlier = currentFile.cues.filter((c) => c.start < scrubMs - 1);
+    const earlier = currentFile.cues.filter((c) => c.start < effectiveScrubMs - 1);
     const prev = earlier.length
       ? earlier.reduce((a, b) => (b.start > a.start ? b : a))
       : null;
     const earliest = currentFile.cues.reduce((a, b) => (b.start < a.start ? b : a));
-    setScrubMs(prev ? prev.start : earliest.start);
+    const target = prev ?? earliest;
+    if (videoSource) {
+      void jumpVideoToCueMs(target.start, target.end);
+      return;
+    }
+    setPlaying(false);
+    setScrubMs(target.start);
   };
 
   const handleNextCue = () => {
     if (!currentFile || currentFile.cues.length === 0) return;
-    const later = currentFile.cues.filter((c) => c.start > scrubMs + 1);
+    const later = currentFile.cues.filter((c) => c.start > effectiveScrubMs + 1);
     const next = later.length ? later.reduce((a, b) => (b.start < a.start ? b : a)) : null;
     const latest = currentFile.cues.reduce((a, b) => (b.start > a.start ? b : a));
-    setScrubMs(next ? next.start : latest.start);
+    const target = next ?? latest;
+    if (videoSource) {
+      void jumpVideoToCueMs(target.start, target.end);
+      return;
+    }
+    setScrubMs(target.start);
   };
 
   const handleTogglePlay = useCallback(() => {
@@ -1298,7 +1353,12 @@ export function AssWorkspace() {
   }, [scrubMs]);
 
   useEffect(() => {
-    if (!playing) return;
+    if (!videoSource) return;
+    queueMicrotask(() => setPlaying(false));
+  }, [videoSource]);
+
+  useEffect(() => {
+    if (!playing || videoSource) return;
     const timer = window.setInterval(() => {
       const next = Math.min(totalMs, scrubMsRef.current + 100);
       scrubMsRef.current = next;
@@ -1306,16 +1366,16 @@ export function AssWorkspace() {
       if (next >= totalMs) setPlaying(false);
     }, 100);
     return () => window.clearInterval(timer);
-  }, [playing, totalMs]);
+  }, [playing, totalMs, videoSource]);
 
   useEffect(() => {
-    if (!playing) return;
+    if (!playing || videoSource) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') setPlaying(false);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [playing]);
+  }, [playing, videoSource]);
 
   const handleDownloadFile = useCallback((file: ImportedAssFile) => {
     if (file.cues.length === 0) return;
@@ -1873,6 +1933,26 @@ export function AssWorkspace() {
     ],
     [],
   );
+
+  const videoHandlers = useMemo(
+    () => ({
+      onLoadedMetadata: onVideoLoadedMetadata,
+      onTimeUpdate: onVideoTimeUpdate,
+      onEnded: onVideoEnded,
+      onError: onVideoError,
+    }),
+    [onVideoLoadedMetadata, onVideoTimeUpdate, onVideoEnded, onVideoError],
+  );
+
+  const videoPlayerBarProps = {
+    onTogglePlay: toggleVideoPlayback,
+    onSeek: seekVideoMs,
+    onPrevCue: handlePrevCue,
+    onNextCue: handleNextCue,
+    hasCues: hasSubtitleCues,
+    fallbackDurationMs: totalMs,
+    onBeforeClear: pauseVideoPlayback,
+  };
 
   const subtitleLayer = (
     <div
@@ -2959,22 +3039,58 @@ You can preview bilingual styles and lyric styles in real time.`}
                 {/* 片源视频框：字幕层、网格与安全区都挂在这里 */}
                 <div
                   ref={setVideoNode}
-                  className="absolute left-1/2 top-1/2 overflow-hidden rounded-[2px] border border-line bg-[linear-gradient(160deg,var(--video-a)_0%,var(--video-b)_60%,var(--video-c)_100%)]"
+                  className={[
+                    'absolute left-1/2 top-1/2 overflow-hidden rounded-[2px] border border-line',
+                    videoSource
+                      ? 'bg-black'
+                      : 'bg-[linear-gradient(160deg,var(--video-a)_0%,var(--video-b)_60%,var(--video-c)_100%)]',
+                  ].join(' ')}
                   style={{
                     width: `${layout.videoBox.widthPct}%`,
                     height: `${layout.videoBox.heightPct}%`,
                     transform: 'translate(-50%, -50%)',
                   }}
                 >
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute inset-0"
-                    style={{
-                      backgroundImage:
-                        'linear-gradient(var(--grid-line) 1px, transparent 1px), linear-gradient(90deg, var(--grid-line) 1px, transparent 1px)',
-                      backgroundSize: '32px 32px',
-                    }}
-                  />
+                  {videoSource && (
+                    <>
+                      {/* 始终挂载 <video>（冻结帧期间用 hidden 隐藏而非卸载）：
+                          useVideoPlayback 恢复播放时依赖 videoRef.current 仍指向该节点。 */}
+                      <video
+                        ref={videoRef}
+                        src={videoPlaybackSession?.url}
+                        playsInline
+                        preload="auto"
+                        className={[
+                          'pointer-events-none absolute inset-0 h-full w-full',
+                          layout.fit === 'cover' ? 'object-cover' : 'object-contain',
+                          videoHasFreezeFrame && !videoPlaybackSession?.url ? 'hidden' : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' ')}
+                        {...videoHandlers}
+                      />
+                      <canvas
+                        ref={freezeCanvasRef}
+                        aria-hidden="true"
+                        className={[
+                          'pointer-events-none absolute inset-0 h-full w-full transition-opacity duration-100',
+                          layout.fit === 'cover' ? 'object-cover' : 'object-contain',
+                          videoHasFreezeFrame ? 'opacity-100' : 'opacity-0',
+                        ].join(' ')}
+                      />
+                    </>
+                  )}
+                  {!videoSource && (
+                    <div
+                      aria-hidden="true"
+                      className="pointer-events-none absolute inset-0"
+                      style={{
+                        backgroundImage:
+                          'linear-gradient(var(--grid-line) 1px, transparent 1px), linear-gradient(90deg, var(--grid-line) 1px, transparent 1px)',
+                        backgroundSize: '32px 32px',
+                      }}
+                    />
+                  )}
                   {previewPref.showCoords && (
                     <div
                       aria-hidden="true"
@@ -2983,22 +3099,26 @@ You can preview bilingual styles and lyric styles in real time.`}
                   )}
 
                   {!currentFile || currentFile.cues.length === 0 ? (
-                    <div className="absolute inset-0 flex flex-col items-center justify-center overflow-y-auto p-5 text-center">
-                      <div className="text-[1.0625rem] font-semibold text-fg">
-                        {currentFile?.error ?? '该文件未解析到有效字幕条目'}
+                    videoSource ? null : (
+                      <div className="absolute inset-0 flex flex-col items-center justify-center overflow-y-auto p-5 text-center">
+                        <div className="text-[1.0625rem] font-semibold text-fg">
+                          {currentFile?.error ?? '该文件未解析到有效字幕条目'}
+                        </div>
+                        <p className="mt-1.5 max-w-md text-[0.875rem] text-fg-dim">
+                          请重新检查该文件的编码与内容后再次导入。
+                        </p>
                       </div>
-                      <p className="mt-1.5 max-w-md text-[0.875rem] text-fg-dim">
-                        请重新检查该文件的编码与内容后再次导入。
-                      </p>
-                    </div>
+                    )
                   ) : (
                     <>
-                      <div
-                        aria-hidden="true"
-                        className="pointer-events-none absolute left-1/2 top-[42%] flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-fg/15 bg-fg/5"
-                      >
-                        <div className="ml-1 h-0 w-0 border-y-[8px] border-l-[13px] border-y-transparent border-l-white/35" />
-                      </div>
+                      {!videoSource && (
+                        <div
+                          aria-hidden="true"
+                          className="pointer-events-none absolute left-1/2 top-[42%] flex h-12 w-12 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-fg/15 bg-fg/5"
+                        >
+                          <div className="ml-1 h-0 w-0 border-y-[8px] border-l-[13px] border-y-transparent border-l-white/35" />
+                        </div>
+                      )}
 
                       {isCurrentLyric && (
                         <div className="pointer-events-none absolute left-3 top-2.5 flex items-center gap-2">
@@ -3036,6 +3156,18 @@ You can preview bilingual styles and lyric styles in real time.`}
               <div className="text-[0.8125rem] text-fg-dim">正在测量预览画布…</div>
             )}
           </div>
+
+          {videoSource && (!currentFile || currentFile.cues.length === 0) && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="rounded-lg border border-info/40 bg-info-dim/50 px-3 py-1.5 text-[0.75rem] leading-relaxed text-fg-dim"
+            >
+              <b className="font-semibold text-fg">未加载有效字幕：</b>
+              {currentFile?.error ?? '该文件未解析到有效字幕条目'}
+              。当前仅预览视频画面，导入包含有效字幕条目的文件后即可叠加字幕预览。
+            </div>
+          )}
 
           {/* 视口与字号读数 */}
           <div
@@ -3177,76 +3309,83 @@ You can preview bilingual styles and lyric styles in real time.`}
             </p>
           )}
 
-          {/* 时间轴控制条 */}
-          <div className="flex shrink-0 flex-col gap-1.5">
-            <div className="relative pt-1.5">
-              <div className="pointer-events-none absolute inset-x-0 top-0 h-2">
-                {currentFile?.cues.map((c, i) => (
-                  <div
-                    key={`${c.start}-${i}`}
-                    className="absolute top-0 h-2 w-[3px] rounded-sm"
-                    style={{
-                      left: `${Math.min(100, (c.start / totalMs) * 100)}%`,
-                      backgroundColor:
-                        config.lyric.enabled && isLyricCue(c, config.lyric.symbols)
-                          ? 'var(--ok-soft)'
-                          : 'var(--accent)',
-                      opacity: 0.7,
-                    }}
+          {/* 时间轴控制条 / 真实视频播放控制 */}
+          {videoSource ? (
+            <VideoPlayerBar {...videoPlayerBarProps} />
+          ) : (
+            <>
+              <VideoPlayerBar {...videoPlayerBarProps} />
+              <div className="flex shrink-0 flex-col gap-1.5">
+                <div className="relative pt-1.5">
+                  <div className="pointer-events-none absolute inset-x-0 top-0 h-2">
+                    {currentFile?.cues.map((c, i) => (
+                      <div
+                        key={`${c.start}-${i}`}
+                        className="absolute top-0 h-2 w-[3px] rounded-sm"
+                        style={{
+                          left: `${Math.min(100, (c.start / totalMs) * 100)}%`,
+                          backgroundColor:
+                            config.lyric.enabled && isLyricCue(c, config.lyric.symbols)
+                              ? 'var(--ok-soft)'
+                              : 'var(--accent)',
+                          opacity: 0.7,
+                        }}
+                      />
+                    ))}
+                  </div>
+                  <input
+                    type="range"
+                    aria-label="预览时间轴"
+                    min={0}
+                    max={totalMs}
+                    step={1}
+                    value={Math.min(scrubMs, totalMs)}
+                    onChange={(e) => setScrubMs(Number(e.target.value))}
+                    className="w-full cursor-pointer"
                   />
-                ))}
-              </div>
-              <input
-                type="range"
-                aria-label="预览时间轴"
-                min={0}
-                max={totalMs}
-                step={1}
-                value={Math.min(scrubMs, totalMs)}
-                onChange={(e) => setScrubMs(Number(e.target.value))}
-                className="w-full cursor-pointer"
-              />
-            </div>
+                </div>
 
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex gap-1.5">
-                <button
-                  type="button"
-                  title="上一条字幕"
-                  onClick={handlePrevCue}
-                  className="rounded-md border border-line bg-elevated px-2.5 py-1 text-[0.8125rem] text-fg hover:border-line-strong"
-                >
-                  ‹ 上一条
-                </button>
-                <button
-                  type="button"
-                  title={playing ? '暂停' : '播放预览'}
-                  aria-pressed={playing}
-                  disabled={!currentFile || currentFile.cues.length === 0}
-                  onClick={handleTogglePlay}
-                  className={[
-                    'rounded-md border px-3 py-1 text-[0.8125rem] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
-                    playing
-                      ? 'border-accent bg-accent-dim font-semibold text-accent'
-                      : 'border-line bg-elevated text-fg hover:border-line-strong',
-                  ].join(' ')}
-                >
-                  {playing ? '暂停' : '播放'}
-                </button>
-                <button
-                  type="button"
-                  title="下一条字幕"
-                  onClick={handleNextCue}
-                  className="rounded-md border border-line bg-elevated px-2.5 py-1 text-[0.8125rem] text-fg hover:border-line-strong"
-                >
-                  下一条 ›
-                </button>
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex gap-1.5">
+                    <button
+                      type="button"
+                      title="上一条字幕"
+                      onClick={handlePrevCue}
+                      className="rounded-md border border-line bg-elevated px-2.5 py-1 text-[0.8125rem] text-fg hover:border-line-strong"
+                    >
+                      ‹ 上一条
+                    </button>
+                    <button
+                      type="button"
+                      title={playing ? '暂停' : '播放预览'}
+                      aria-pressed={playing}
+                      disabled={!currentFile || currentFile.cues.length === 0}
+                      onClick={handleTogglePlay}
+                      className={[
+                        'rounded-md border px-3 py-1 text-[0.8125rem] transition-colors disabled:cursor-not-allowed disabled:opacity-40',
+                        playing
+                          ? 'border-accent bg-accent-dim font-semibold text-accent'
+                          : 'border-line bg-elevated text-fg hover:border-line-strong',
+                      ].join(' ')}
+                    >
+                      {playing ? '暂停' : '播放'}
+                    </button>
+                    <button
+                      type="button"
+                      title="下一条字幕"
+                      onClick={handleNextCue}
+                      className="rounded-md border border-line bg-elevated px-2.5 py-1 text-[0.8125rem] text-fg hover:border-line-strong"
+                    >
+                      下一条 ›
+                    </button>
+                  </div>
+                  <div className="font-mono text-[0.8125rem] text-fg">
+                    {msToClock(scrubMs)} / {currentFile ? msToClock(totalMs) : '00:00:00'}
+                  </div>
+                </div>
               </div>
-              <div className="font-mono text-[0.8125rem] text-fg">
-                {msToClock(scrubMs)} / {currentFile ? msToClock(totalMs) : '00:00:00'}
-              </div>
-            </div>
-          </div>
+            </>
+          )}
 
           {/* 当前时间点字幕拆解条 */}
           <div className="max-h-[4.75rem] shrink-0 overflow-y-auto rounded-lg border border-line bg-elevated px-3.5 py-2 text-[0.8125rem] leading-relaxed text-fg-dim">

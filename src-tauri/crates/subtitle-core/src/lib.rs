@@ -6,6 +6,7 @@
 pub mod fonts;
 pub mod llm;
 pub mod mcp;
+pub mod media;
 pub mod paths;
 pub mod pgs;
 pub mod subtitle;

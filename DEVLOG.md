@@ -16,20 +16,20 @@
   - **ASS 转 PGS 双模式真实视频预览与纯前端 `.sup` 解码器**：
     - 新增 `src/modules/ass-to-pgs/lib/assPreviewParser.ts`（完整解析 PlayRes、样式表、Alpha 反转颜色与常用覆写标签）与 `src/modules/ass-to-pgs/lib/pgsDecoder.ts`（零依赖纯 TypeScript Blu-ray PGS `.sup` 解码器：PCS/PDS/ODS/END、BT.709/BT.601 YCbCr→RGBA、5 分支 RLE、跨包拼接、`crop` 与非 Normal 状态缓存失效）。
     - 新增 `src/modules/ass-to-pgs/components/PgsVideoPreviewCard.tsx` 并接入 `src/modules/ass-to-pgs/AssToPgsWorkspace.tsx`：支持与 SRT→ASS 共享本地视频，提供「渲染前 ASS 样式预览」与「渲染后真实 PGS 位图 (.sup)」双模式一键对比、隐藏字幕对照、同名改内容绑定隔离与 HTTP 410 产物过期自动联动（二审核销 High-1/2/3 与 Medium-1/2 全部 5 项）。
-- **`v1.1.0` 发版与远端推送（Commit `26d3ad8` / Tag `v1.1.0`）**
+- **`v1.1.0` 发版、CI 修复与正式发布（Commit `26d3ad8` / `6856b0b` / Tag `v1.1.0`）**
   - 修复挂载文件系统 `.git` 偶发 `000` 权限，恢复 `main...origin/main` 与既有 `v1.0.1` tag 状态。
   - 同步升级 `package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md` 与 `CHANGELOG.md` 归档 `## [1.1.0] - 2026-12-21`。
-  - 已推送 `main` 分支与 `v1.1.0` 注释标签至 `https://github.com/jialin4567/easy-translation.git`，自动触发 `.github/workflows/build-desktop.yml` 构建桌面端发布产物。
-  - 修复 CI `ubuntu-latest` 并发测试中既有 `mcp::tests::mcp_dispatch_lifecycle_cancels_uncommitted_export_on_shutdown_and_timeout` 场景 C 的 `80ms` 超时偶发竞态（放宽至 `500ms`/`800ms` 并断言 `after_commit_approved` 钩子命中，经交叉审查通过）并重推 `v1.1.0` 标签。
+  - 首次推送 `v1.1.0` 时在 CI `ubuntu-latest` 并发测试中触发既有 `mcp::tests::mcp_dispatch_lifecycle_cancels_uncommitted_export_on_shutdown_and_timeout` 场景 C 的 `80ms` 超时偶发竞态；已提交 `6856b0b` 放宽至 `500ms`/`800ms` 并断言 `after_commit_approved` 钩子命中（经交叉审查通过）后重推 `v1.1.0` 标签。
+  - GitHub Actions 构建全绿通过（Run `50762048221`：`Check`、`Build windows-x64`、`Build macos-arm64`、`Build macos-x64`、`Release` 全部 `success`），`v1.1.0` 正式发布于 `https://github.com/jialin4567/easy-translation/releases/tag/v1.1.0`，已产出 `subtitle-master-1.1.0-windows-x64-setup.exe`、`subtitle-master-1.1.0-windows-x64-portable.zip`、`subtitle-master-1.1.0-macos-arm64.dmg`、`subtitle-master-1.1.0-macos-x64.dmg` 与 `SHA256SUMS.txt`。
 - **今日收工基线验证**：
   - Rust：`cargo test --workspace` **179/179 通过**（`subtitle-core` 165 + `subtitle-master` 14，无警告）
   - 前端：`npx tsc --noEmit`、`npx eslint src tests` 通过；`npx vitest run` **32 文件 / 600 项通过**（新增 `tests/videoPreview.test.ts` 22 项、`tests/pgsPreviewDecoders.test.ts` 13 项、`tests/pgsVideoPreviewCard.test.ts` 15 项）；`npm run build` 通过；`git diff --check` 通过。
 
 ### 今日收工节点与后续接续
 
-- **收工节点**：`v1.1.0` 内置视频播放器与 SRT→ASS / ASS→PGS 双页真实视频字幕预览已全部研发、交叉审查闭环、验证并推送发版。
+- **收工节点**：`v1.1.0` 内置视频播放器与 SRT→ASS / ASS→PGS 双页真实视频字幕预览已全部研发、交叉审查闭环、验证并完成 GitHub Release 正式发布（Windows / macOS 全平台产物已上线）。
 - **后续接续**：
-  1. 待 GitHub Actions `v1.1.0` 桌面构建完成后，在 Windows / macOS 实机下载安装版/便携版回归验证 MP4（`Direct`）、MKV（`Remux`）、HEVC（`Transcode`）及 `.sup` 位图叠加效果。
+  1. 在 Windows / macOS 实机下载 `v1.1.0` 安装版/便携版回归验收 MP4（`Direct`）、MKV（`Remux`）、HEVC（`Transcode`）及 `.sup` 真实位图叠加效果。
   2. 按 `[Unreleased]` 规划按需推进 LLM 可选 `stream: true` SSE 流式保活开关或 PGS 渲染引擎进一步优化。
 
 ## 2026-12-18 工作日志

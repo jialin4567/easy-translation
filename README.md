@@ -27,7 +27,7 @@
 
 ## 下载与安装（桌面版）
 
-发布产物由 [`.github/workflows/build-desktop.yml`](./.github/workflows/build-desktop.yml) 在推送 `v*` 标签（或手动触发）时构建；资产文件名中的 `{VERSION}` 取自 `src-tauri/tauri.conf.json`（当前为 `1.0.1`）。发布页附带 `SHA256SUMS.txt` 校验文件。**不提供 Linux 桌面安装包**。
+发布产物由 [`.github/workflows/build-desktop.yml`](./.github/workflows/build-desktop.yml) 在推送 `v*` 标签（或手动触发）时构建；资产文件名中的 `{VERSION}` 取自 `src-tauri/tauri.conf.json`（当前为 `1.1.0`）。发布页附带 `SHA256SUMS.txt` 校验文件。**不提供 Linux 桌面安装包**。
 
 ### Windows x64
 

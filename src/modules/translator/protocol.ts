@@ -11,7 +11,7 @@ import {
 export { applyPostRemoveChars, finalizeTranslatedText } from './srtCodec';
 export { normalizeTranslatedEllipsis };
 
-import { DEFAULT_STYLE_PROMPT } from './promptPresets';
+import { DEFAULT_STYLE_PROMPT, STRIP_FILLER_WORDS_PROMPT_RULE } from './promptPresets';
 
 export interface TranslationPromptSettings {
   sourceLanguage?: string;
@@ -19,6 +19,12 @@ export interface TranslationPromptSettings {
   systemPrompt: string;
   glossary: string;
   contextLines: number;
+  /** 下文参考行数：紧随当前批次之后的字幕行，默认 0（不附带） */
+  contextAfterLines?: number;
+  /** 影片背景与人物备注，仅供理解剧情与人物关系 */
+  storyContext?: string;
+  /** 是否精简冗余口语助词，默认关闭 */
+  stripFillerWords?: boolean;
   /** 翻译完成后自动从译文正文中移除的字符集合（不会破坏内联样式标签） */
   postRemoveChars?: string;
 }
@@ -65,7 +71,7 @@ export const LOCKED_ALIGNMENT_PROTOCOL_RULES = [
   '1. 必须严格按照 <l id="编号">译文</l> 格式逐条输出，返回条数与全部 id 编号必须与输入 100% 一致，禁止合并、拆行、漏翻或输出任何额外说明。',
   '2. 输入中如包含 {{T0}}、{{T1}} 等样式占位符，必须在对应译文中原封不动保留完全相同的占位符与出现次数，禁止删除、改写或重复。',
   '3. 每条译文必须保持单行（禁止在 <l>...</l> 内部插入换行符）。',
-  '4. 若提供了「上文参考」，仅用于理解上下文与人称称呼，绝对不要将其翻译或输出。',
+  '4. 若用户消息中提供了「上文参考」或「下文参考」，均仅供理解语境与人物主语，严禁将其翻译或输出参考区中的任何内容。',
 ].join('\n');
 
 export const PROXY_BODY_WARNING_THRESHOLD_BYTES = Math.floor(1.5 * 1024 * 1024); // 1.5 MB
@@ -78,6 +84,7 @@ export function prepareTranslationBatch(
   batchCues: readonly TranslateCue[],
   contextCues: readonly TranslateCue[],
   settings: TranslationPromptSettings,
+  followingContextCues: readonly TranslateCue[] = [],
 ): PreparedBatch {
   const items: PreparedBatchItem[] = batchCues.map((cue, idx) => {
     const singleSource = collapseToSingleLine(cue.originalText);
@@ -99,6 +106,17 @@ export function prepareTranslationBatch(
       : `目标语言：${settings.targetLanguage.trim() || '简体中文'}`;
 
   const systemParts: string[] = [userStylePrompt, langLine, LOCKED_ALIGNMENT_PROTOCOL_RULES];
+
+  if (settings.stripFillerWords === true) {
+    systemParts.push(STRIP_FILLER_WORDS_PROMPT_RULE);
+  }
+
+  const trimmedStoryContext = settings.storyContext?.trim();
+  if (trimmedStoryContext) {
+    systemParts.push(
+      `[影片背景与人物备注（仅供理解剧情与人物关系，请勿直接输出）]\n${trimmedStoryContext}`,
+    );
+  }
 
   const trimmedGlossary = settings.glossary.trim();
   if (trimmedGlossary) {
@@ -124,6 +142,15 @@ export function prepareTranslationBatch(
   userParts.push(
     `[待翻译字幕（共 ${items.length} 条，请仅输出对应的 <l id="N">译文</l> 行，不要输出其他任何说明）]\n${linesXml}`,
   );
+
+  const afterLines = Math.max(0, Math.floor(settings.contextAfterLines ?? 0));
+  if (followingContextCues.length > 0 && afterLines > 0) {
+    const upcomingContext = followingContextCues.slice(0, afterLines);
+    const afterText = upcomingContext
+      .map((c, idx) => `(${idx + 1}) ${collapseToSingleLine(c.originalText)}`)
+      .join('\n');
+    userParts.push(`[下文参考（仅供理解后续对话与主语指代，请勿翻译输出）]\n${afterText}`);
+  }
 
   const messages: LlmChatMessage[] = [
     { role: 'system', content: systemParts.join('\n\n') },
@@ -246,6 +273,12 @@ export function parseAndValidateTranslationResponse(
   return { ok: true, translations };
 }
 
+const UTF8_ENCODER = new TextEncoder();
+
+function jsonEncodedByteLength(text: string): number {
+  return UTF8_ENCODER.encode(JSON.stringify(text)).byteLength;
+}
+
 /**
  * 估算当前参数下最大单批 JSON 请求体大小（UTF-8 字节），用于前端 1.5MB 提前预警。
  */
@@ -270,27 +303,77 @@ export function estimateWorstCaseBatchBytes(
     return estimateProxyRequestBytes(config, batch.messages);
   }
 
-  // 寻找字符总长度最大的连续 batchSize 窗口，给出最坏情况估算
-  let worstStart = 0;
-  let worstChars = -1;
-  let windowChars = 0;
+  const total = cues.length;
+  const ctxCount = Number.isFinite(settings.contextLines)
+    ? Math.max(0, Math.floor(settings.contextLines))
+    : 0;
+  const afterCount = Number.isFinite(settings.contextAfterLines)
+    ? Math.max(0, Math.floor(settings.contextAfterLines ?? 0))
+    : 0;
 
-  for (let i = 0; i < cues.length; i++) {
-    windowChars += cues[i].originalText.length;
-    if (i >= safeBatchSize) {
-      windowChars -= cues[i - safeBatchSize].originalText.length;
-    }
-    const startIdx = Math.max(0, i - safeBatchSize + 1);
-    if (windowChars > worstChars) {
-      worstChars = windowChars;
-      worstStart = startIdx;
+  // 按真实 JSON 序列化尺寸预计算三条线性前缀和：
+  // 1) 正文行（含 <l> 标签与样式占位处理后的文本）；2) 上文参考行（含已有译文）；
+  // 3) 下文参考行。窗口排名不再受 JSON 转义或已有译文漏计影响。
+  const bodyWeight: number[] = new Array(total);
+  const beforeWeight: number[] = new Array(total);
+  const afterWeight: number[] = new Array(total);
+  const idPlaceholder = '9'.repeat(String(safeBatchSize).length);
+
+  for (let i = 0; i < total; i++) {
+    const cue = cues[i];
+    const singleLine = collapseToSingleLine(cue.originalText);
+    const { maskedText } = protectInlineTags(singleLine);
+    bodyWeight[i] = jsonEncodedByteLength(
+      `<l id="${idPlaceholder}">${maskedText}</l>`,
+    );
+    const transHint = cue.translatedText.trim()
+      ? ` => ${collapseToSingleLine(cue.translatedText)}`
+      : '';
+    beforeWeight[i] = jsonEncodedByteLength(`(1) ${singleLine}${transHint}`);
+    afterWeight[i] = jsonEncodedByteLength(`(1) ${singleLine}`);
+  }
+
+  const bodyPrefix: number[] = new Array(total + 1).fill(0);
+  const beforePrefix: number[] = new Array(total + 1).fill(0);
+  const afterPrefix: number[] = new Array(total + 1).fill(0);
+  for (let i = 0; i < total; i++) {
+    bodyPrefix[i + 1] = bodyPrefix[i] + bodyWeight[i];
+    beforePrefix[i + 1] = beforePrefix[i] + beforeWeight[i];
+    afterPrefix[i + 1] = afterPrefix[i] + afterWeight[i];
+  }
+
+  const fixedHeaderBytes =
+    jsonEncodedByteLength(
+      `[待翻译字幕（共 ${safeBatchSize} 条，请仅输出对应的 <l id="N">译文</l> 行，不要输出其他任何说明）]\n`,
+    ) +
+    jsonEncodedByteLength('[上文参考（仅供理解上下文，请勿翻译输出）]\n') +
+    jsonEncodedByteLength('[下文参考（仅供理解后续对话与主语指代，请勿翻译输出）]\n');
+
+  let worstStart = 0;
+  let worstSpanBytes = -1;
+
+  for (let start = 0; start < total; start++) {
+    const batchEnd = Math.min(total, start + safeBatchSize);
+    const ctxStart = Math.max(0, start - ctxCount);
+    const afterEnd = Math.min(total, batchEnd + afterCount);
+    const spanBytes =
+      beforePrefix[start] -
+      beforePrefix[ctxStart] +
+      (bodyPrefix[batchEnd] - bodyPrefix[start]) +
+      (afterPrefix[afterEnd] - afterPrefix[batchEnd]) +
+      fixedHeaderBytes;
+    if (spanBytes > worstSpanBytes) {
+      worstSpanBytes = spanBytes;
+      worstStart = start;
     }
   }
 
   const slice = cues.slice(worstStart, worstStart + safeBatchSize);
-  const ctxStart = Math.max(0, worstStart - Math.max(0, settings.contextLines));
+  const ctxStart = Math.max(0, worstStart - ctxCount);
   const ctxSlice = cues.slice(ctxStart, worstStart);
+  const afterStart = worstStart + slice.length;
+  const followingSlice = afterCount > 0 ? cues.slice(afterStart, afterStart + afterCount) : [];
 
-  const prepared = prepareTranslationBatch(slice, ctxSlice, settings);
+  const prepared = prepareTranslationBatch(slice, ctxSlice, settings, followingSlice);
   return estimateProxyRequestBytes(config, prepared.messages);
 }

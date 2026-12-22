@@ -19,6 +19,12 @@ export interface TranslatorPreferences {
   bilingualOrder: 'targetFirst' | 'originalFirst';
   batchSize: number;
   contextLines: number;
+  /** 下文参考行数：紧随当前批次之后的字幕行，仅作上下文提示，默认 3 */
+  contextAfterLines: number;
+  /** 影片背景与人物备注，仅供理解剧情与人物关系，默认空 */
+  storyContext: string;
+  /** 是否精简冗余口语助词，默认关闭 */
+  stripFillerWords: boolean;
   concurrency: number;
   useCache: boolean;
   exportNameTemplate: string;
@@ -44,6 +50,9 @@ export const DEFAULT_TRANSLATOR_PREFERENCES: TranslatorPreferences = {
   bilingualOrder: 'targetFirst',
   batchSize: 20,
   contextLines: 3,
+  contextAfterLines: 3,
+  storyContext: '',
+  stripFillerWords: false,
   concurrency: 3,
   useCache: true,
   exportNameTemplate: '{name}_{mode}.srt',
@@ -374,6 +383,10 @@ export interface TranslationCacheFingerprintParams {
   /** 实际生效的系统提示词（预设或自定义） */
   systemPrompt?: string;
   glossary?: string;
+  /** 影片背景与人物备注；仅非空时写入指纹，保持默认指纹与旧版一致 */
+  storyContext?: string;
+  /** 是否精简冗余口语助词；仅 true 时写入指纹，保持默认指纹与旧版一致 */
+  stripFillerWords?: boolean;
 }
 
 export interface TranslationCacheAccess {
@@ -403,7 +416,7 @@ export function normalizeGlossaryForCache(glossary?: string): string {
 export function buildTranslationCacheFingerprint(
   params: TranslationCacheFingerprintParams,
 ): string {
-  return JSON.stringify({
+  const payload: Record<string, unknown> = {
     v: TRANSLATION_CACHE_VERSION,
     sourceLang: params.sourceLang?.trim() || 'auto',
     targetLang: params.targetLang.trim(),
@@ -412,7 +425,15 @@ export function buildTranslationCacheFingerprint(
     model: params.model.trim(),
     systemPrompt: (params.systemPrompt ?? '').trim(),
     glossary: normalizeGlossaryForCache(params.glossary),
-  });
+  };
+  const trimmedStoryContext = params.storyContext?.trim();
+  if (trimmedStoryContext) {
+    payload.storyContext = trimmedStoryContext;
+  }
+  if (params.stripFillerWords === true) {
+    payload.stripFillerWords = true;
+  }
+  return JSON.stringify(payload);
 }
 
 /** 稳定短哈希（FNV-1a），仅用于生成紧凑 cacheKey；碰撞由 fingerprint + originalText 双重校验兜底。 */
@@ -643,6 +664,16 @@ export function sanitizeTranslatorPreferences(
       typeof parsed.contextLines === 'number' && Number.isFinite(parsed.contextLines)
         ? Math.min(10, Math.max(0, Math.floor(parsed.contextLines)))
         : defaults.contextLines,
+    contextAfterLines:
+      typeof parsed.contextAfterLines === 'number' && Number.isFinite(parsed.contextAfterLines)
+        ? Math.min(10, Math.max(0, Math.floor(parsed.contextAfterLines)))
+        : 3,
+    storyContext:
+      typeof parsed.storyContext === 'string'
+        ? parsed.storyContext.trim().slice(0, 2000)
+        : '',
+    stripFillerWords:
+      typeof parsed.stripFillerWords === 'boolean' ? parsed.stripFillerWords : false,
     concurrency: normalizeTranslatorConcurrency(parsed.concurrency, defaults.concurrency),
     useCache: typeof parsed.useCache === 'boolean' ? parsed.useCache : defaults.useCache,
     bilingualOrder:

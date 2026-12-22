@@ -466,6 +466,7 @@ export function TranslatorWorkspace() {
       positionedLineKeep: prefs.positionedLineKeep,
       postRemoveChars: prefs.postRemoveChars,
       targetLanguage: prefs.targetLanguage,
+      stripFillerWords: prefs.stripFillerWords,
     }),
     [
       prefs.bilingualOrder,
@@ -474,20 +475,25 @@ export function TranslatorWorkspace() {
       prefs.positionedLineKeep,
       prefs.postRemoveChars,
       prefs.targetLanguage,
+      prefs.stripFillerWords,
     ],
   );
 
   const displayTranslatedText = useCallback(
-    (cue: TranslateCue): string =>
-      cue.rawTranslatedText !== undefined
+    (cue: TranslateCue): string => {
+      const previewOutputMode: TranslateOutputMode =
+        prefs.exportMode === 'targetOnly' ? 'targetOnly' : 'bilingual';
+      return cue.rawTranslatedText !== undefined
         ? finalizeTranslatedText(
             cue.rawTranslatedText,
             cue.originalText,
             prefs.postRemoveChars,
             prefs.targetLanguage,
+            { outputMode: previewOutputMode, stripFillerWords: prefs.stripFillerWords },
           )
-        : cue.translatedText,
-    [prefs.postRemoveChars, prefs.targetLanguage],
+        : cue.translatedText;
+    },
+    [prefs.postRemoveChars, prefs.targetLanguage, prefs.exportMode, prefs.stripFillerWords],
   );
 
   useEffect(() => {
@@ -503,6 +509,9 @@ export function TranslatorWorkspace() {
       systemPrompt: activePrompt.content,
       glossary: effectiveGlossaryText,
       contextLines: prefs.contextLines,
+      contextAfterLines: prefs.contextAfterLines,
+      storyContext: prefs.storyContext,
+      stripFillerWords: prefs.stripFillerWords,
       postRemoveChars: prefs.postRemoveChars,
     });
   }, [currentJob, prefs, llmConfig, activePrompt.content, effectiveGlossaryText]);
@@ -878,6 +887,8 @@ export function TranslatorWorkspace() {
             model: activeConfig.model,
             systemPrompt: activePrompt.content,
             glossary: effectiveGlossaryText,
+            storyContext: prefs.storyContext,
+            stripFillerWords: prefs.stripFillerWords,
           }),
           getBatch: getTranslationCacheBatch,
           putBatch: putTranslationCacheBatch,
@@ -993,6 +1004,9 @@ export function TranslatorWorkspace() {
             systemPrompt: activePrompt.content,
             glossary: effectiveGlossaryText,
             contextLines: prefs.contextLines,
+            contextAfterLines: prefs.contextAfterLines,
+            storyContext: prefs.storyContext,
+            stripFillerWords: prefs.stripFillerWords,
             postRemoveChars: prefs.postRemoveChars,
           },
           batchSize: prefs.batchSize,
@@ -1953,7 +1967,7 @@ export function TranslatorWorkspace() {
                 </div>
               </div>
 
-              <div className="grid grid-cols-3 gap-2">
+              <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label htmlFor="translate-batch-size" className="mb-1 block text-[0.75rem] text-fg-dim">
                     每批条数
@@ -1995,6 +2009,29 @@ export function TranslatorWorkspace() {
                   />
                 </div>
                 <div>
+                  <label htmlFor="translate-context-after-lines" className="mb-1 block text-[0.75rem] text-fg-dim">
+                    下文行数
+                  </label>
+                  <input
+                    id="translate-context-after-lines"
+                    type="number"
+                    min={0}
+                    max={10}
+                    value={prefs.contextAfterLines}
+                    disabled={isRunning}
+                    onChange={(e) => {
+                      const n = Number.parseInt(e.target.value, 10);
+                      if (Number.isFinite(n)) {
+                        setPrefs((p) => ({
+                          ...p,
+                          contextAfterLines: Math.min(10, Math.max(0, n)),
+                        }));
+                      }
+                    }}
+                    className="w-full rounded-lg border border-line bg-bg px-2 py-1.5 font-mono text-[0.8125rem] text-fg focus:border-accent"
+                  />
+                </div>
+                <div>
                   <label htmlFor="translate-concurrency" className="mb-1 block text-[0.75rem] text-fg-dim">
                     并发数
                   </label>
@@ -2016,8 +2053,59 @@ export function TranslatorWorkspace() {
               </div>
 
               <p className="text-[0.6875rem] leading-snug text-fg-faint">
-                支持单文件内多批并行，建议 3 并发；多文件共享同一并发上限，避免把中转站打成 429。
+                前后文只读参考，减少省略主语猜错。支持单文件内多批并行，建议 3 并发；多文件共享同一并发上限，避免把中转站打成 429。
               </p>
+
+              <div className="rounded-lg border border-line-soft bg-bg px-2.5 py-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="text-[0.8125rem] font-medium text-fg">精简冗余口语助词</div>
+                    <div className="text-[0.75rem] leading-snug text-fg-faint">
+                      默认关闭；开启后将省译句首/分句前无实义填充词（Uh/Um/Well/아/あの 等），保留独立情绪叹词
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={prefs.stripFillerWords}
+                    aria-label="精简冗余口语助词"
+                    disabled={isRunning}
+                    onClick={() =>
+                      setPrefs((p) => ({ ...p, stripFillerWords: !p.stripFillerWords }))
+                    }
+                    className={[
+                      'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-45',
+                      prefs.stripFillerWords ? 'bg-accent' : 'bg-line-strong',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'inline-block h-3.5 w-3.5 rounded-full bg-accent-ink transition-transform',
+                        prefs.stripFillerWords ? 'translate-x-4.5' : 'translate-x-1',
+                      ].join(' ')}
+                    />
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label htmlFor="translate-story-context" className="mb-1 block text-[0.75rem] text-fg-dim">
+                  影片背景与人物备注（可选）
+                </label>
+                <textarea
+                  id="translate-story-context"
+                  rows={3}
+                  maxLength={2000}
+                  value={prefs.storyContext}
+                  disabled={isRunning}
+                  onChange={(e) => setPrefs((p) => ({ ...p, storyContext: e.target.value }))}
+                  placeholder="例：现代悬疑片；主角陈默（男）与林岚（女）为搭档，语气克制"
+                  className="w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 text-[0.8125rem] text-fg focus:border-accent disabled:opacity-60"
+                />
+                <p className="mt-1 text-[0.6875rem] leading-snug text-fg-faint">
+                  注入全局上下文帮助判断主语与称谓，留空不启用
+                </p>
+              </div>
 
               <div className="rounded-lg border border-accent/35 bg-accent-dim/20 px-2.5 py-2">
                 <div className="flex items-center justify-between gap-2">
@@ -2143,6 +2231,9 @@ export function TranslatorWorkspace() {
                   placeholder="留空则不移除；例：。"
                   className="w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[0.8125rem] text-fg focus:border-accent"
                 />
+                <p className="mt-1 text-[0.6875rem] leading-snug text-fg-faint">
+                  双语模式中文行自动去除常规标点；仅译文模式保留规范全角 ？/！
+                </p>
               </div>
 
               <div>

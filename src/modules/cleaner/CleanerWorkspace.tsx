@@ -1907,6 +1907,10 @@ export function CleanerWorkspace() {
                     管理符号 ({options.customSymbols.length})
                   </button>
                 </div>
+                <p className="text-[0.7rem] leading-snug text-fg-faint">
+                  建议保留原句的 <code className="font-mono">, . ? !</code>{' '}
+                  等句子标点给第 2 步 AI 翻译判断疑问与反问语气（双语中文字幕在第 2 步会自动去标点）。
+                </p>
               </div>
             )}
           </section>
@@ -3339,6 +3343,10 @@ Wait for me.
             <h3 className="text-[1rem] font-semibold text-[var(--text)]">管理自定义符号列表</h3>
             <p className="mt-1 text-[0.8125rem] text-[var(--text-dim)]">
               每行一个符号或符号组合。撇号已内置英文缩写保护，不误删 You&apos;re / don&apos;t。
+            </p>
+            <p className="mt-1 text-[0.75rem] leading-snug text-fg-faint">
+              建议保留原句的 <code className="font-mono">, . ? !</code>{' '}
+              等句子标点给第 2 步 AI 翻译判断疑问与反问语气（双语中文字幕在第 2 步会自动去标点）。
             </p>
             <textarea
               value={symbolsDraft}

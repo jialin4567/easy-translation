@@ -233,6 +233,11 @@ export function applyPostRemoveChars(text: string, charsToRemove?: string): stri
   return collapseToSingleLine(cleaned);
 }
 
+/** 去除 ASS/HTML 内联样式标签，仅用于判断正文是否已被显式删除清空。 */
+function stripInlineStyleTags(text: string): string {
+  return text.replace(INLINE_TAG_ONLY_RE, '');
+}
+
 const TRAILING_ELLIPSIS_WITH_DECOR_RE =
   /[ \t]*(?:…+|\.{3,})[ \t]*((?:(?:[♪♩♫♬]|\{\\[^{}\r\n]*\}|<\/?(?:i|b|u|s|font)(?:\s+[^>]*)?>)[ \t]*)*)$/i;
 
@@ -266,19 +271,33 @@ export function normalizeTranslatedEllipsis(
   if (!translated) return translated;
 
   const normalizeChineseEllipsis = isChineseTargetLanguage(targetLanguage);
-  const segments = translated.split(INLINE_TAG_SPLIT_RE);
+  const protectedUrls: string[] = [];
+  const segments = splitProtectedSegments(translated);
   let normalized = segments
     .map((seg, idx) => {
-      // 奇数索引为 ASS/HTML 内联标签，原样保留，避免误改标签属性。
-      if (idx % 2 === 1) return seg;
+      // 奇数索引为受保护片段：标签原样保留，URL 用占位符隔离，避免被省略号逻辑误改。
+      if (idx % 2 === 1) {
+        if (isStyleTagSegment(seg)) return seg;
+        const placeholder = `\uE000${protectedUrls.length}\uE001`;
+        protectedUrls.push(seg);
+        return placeholder;
+      }
       if (!normalizeChineseEllipsis) return seg;
       return seg.replace(/\.{3,}/g, '……').replace(/…+/g, '……');
     })
     .join('');
 
-  const plainSource = sourceText.replace(INLINE_TAG_ONLY_RE, '');
+  const restoreUrls = (value: string): string =>
+    protectedUrls.length === 0
+      ? value
+      : value.replace(/\uE000(\d+)\uE001/g, (_match, index: string) => {
+          const url = protectedUrls[Number.parseInt(index, 10)];
+          return url ?? '';
+        });
+
+  const plainSource = stripProtectedSegments(sourceText);
   if (SOURCE_INTERRUPTION_MARKER_RE.test(plainSource)) {
-    return normalized;
+    return restoreUrls(normalized);
   }
 
   // 循环剥离多个尾部省略号（模型偶尔会输出 `…… ……`），但绝不把正文剥空；
@@ -294,23 +313,439 @@ export function normalizeTranslatedEllipsis(
     normalized = next;
   }
 
-  return normalized;
+  return restoreUrls(normalized);
+}
+
+export interface FinalizeTranslatedTextOptions {
+  outputMode?: TranslateOutputMode;
+  stripFillerWords?: boolean;
+}
+
+const VISIBLE_CHAR_RE = /[\p{L}\p{N}]/u;
+const MUSIC_NOTE_RE = /[♪♩♫♬]/;
+const BILINGUAL_CLEAR_PUNCTUATION = new Set(Array.from('?？!！。…"“”「」『』《》〈〉—–'));
+const BILINGUAL_SPACE_PUNCTUATION = new Set(Array.from(',，、;；'));
+const FILLER_ISOLATED_BOUNDARY = '(^|[\\s，,、；;：:])';
+const STANDALONE_FILLER_RE = /^[额呃啊哦嗯哎\s\p{P}\p{S}]+$/u;
+const URL_PROTECTED_SOURCE =
+  "(?:https?:\\/\\/|www\\.)[^\\s<>{}'\"`，。！？；：、（）【】《》「」『』…]+";
+const BILINGUAL_PAUSE_CHAR_RE = /[\s,，、;；:：]/;
+const TRAILING_OPENING_STYLE_TAG_RE =
+  /(?:(?:<(?!\/)(?:i|b|u|s|font)(?:\s+[^>]*)?>|\{\\[^}]*\}))+$/i;
+
+function isStyleTagSegment(segment: string): boolean {
+  return /^[<{]/.test(segment);
+}
+
+/** 在待补空格处插入单个空格；若末尾是紧邻正文的开标签，则把空格放到开标签之外。 */
+function insertSpaceBeforeContent(text: string): string {
+  if (!text) return text;
+  const match = TRAILING_OPENING_STYLE_TAG_RE.exec(text);
+  const insertAt = match && match.index > 0 ? match.index : text.length;
+  const before = insertAt > 0 ? text[insertAt - 1] : '';
+  if (before && /\s/.test(before)) return text;
+  return `${text.slice(0, insertAt)} ${text.slice(insertAt)}`;
 }
 
 /**
- * 统一译文后处理：先按「翻译后移除字符」清理，再规范化省略号。
- * 入库、预览、导出与送入第 3 步必须共用，确保各处输出完全一致。
+ * 按受保护片段（ASS/HTML 内联标签、URL）切分文本，返回偶数位为普通正文、
+ * 奇数位为受保护片段的交替数组；URL 末尾紧跟的中英文句末标点归入普通正文。
+ */
+function splitProtectedSegments(text: string): string[] {
+  const segments: string[] = [];
+  const re = new RegExp(`${INLINE_TAG_ONLY_RE.source}|${URL_PROTECTED_SOURCE}`, 'gi');
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+
+  while ((match = re.exec(text)) !== null) {
+    const raw = match[0];
+    const start = match.index;
+    let end = start + raw.length;
+    let token = raw;
+    const isInlineTag = /^[<{]/.test(raw);
+    if (!isInlineTag) {
+      const trimmed = raw.replace(/[.,!?;:'")\]]+$/, '');
+      if (trimmed.length === 0) continue;
+      if (trimmed.length < raw.length) {
+        token = trimmed;
+        end = start + token.length;
+        // 回退到被剥离的尾随标点，确保其按普通正文继续处理。
+        re.lastIndex = end;
+      }
+    }
+    segments.push(text.slice(cursor, start));
+    segments.push(token);
+    cursor = end;
+  }
+
+  segments.push(text.slice(cursor));
+  return segments;
+}
+
+/** 去掉内联标签与 URL 等受保护片段，仅保留普通正文。 */
+function stripProtectedSegments(text: string): string {
+  return splitProtectedSegments(text)
+    .filter((_, idx) => idx % 2 === 0)
+    .join('');
+}
+
+/**
+ * 规范化中文译文标点（纯函数，不修改入参）：
+ * 1. 仅中文目标语言生效；按内联标签与 URL 分段，只处理正文段，保护 ASS/HTML 标签与 URL；
+ * 2. 半角 `?` / `!` 统一为全角 `？` / `！`；
+ * 3. 原文（剥离内联标签与 URL 后）完全没有问号（含 `¿`）时删除译文所有 `？`，
+ *    完全没有叹号（含 `¡`）时删除译文所有 `！`；连续问号/叹号视为一个边界，
+ *    若边界前后均为可见汉字/字母数字则替换为单空格，避免粘连；
+ * 4. 数字小数点（如 `3.5`）、时间（如 `10:30`）与歌词音符 `♪♫` 不受影响。
+ */
+export function normalizeChinesePunctuation(
+  translated: string,
+  originalText: string,
+  targetLanguage?: string,
+): string {
+  if (!translated) return translated;
+  if (!isChineseTargetLanguage(targetLanguage)) return translated;
+
+  const plainSource = stripProtectedSegments(originalText);
+  const sourceHasQuestion = /[?？¿]/.test(plainSource);
+  const sourceHasExclamation = /[!！¡]/.test(plainSource);
+
+  const segments = splitProtectedSegments(translated);
+  const PENDING_SPACE = '\uE000';
+
+  const hasVisibleBefore = (segIdx: number): boolean => {
+    for (let j = segIdx - 1; j >= 0; j--) {
+      const candidate = segments[j];
+      if (j % 2 === 1) {
+        if (!isStyleTagSegment(candidate)) return false;
+        continue;
+      }
+      if (candidate.length === 0) continue;
+      return VISIBLE_CHAR_RE.test(candidate[candidate.length - 1]);
+    }
+    return false;
+  };
+
+  const hasVisibleAfter = (segIdx: number): boolean => {
+    for (let j = segIdx + 1; j < segments.length; j++) {
+      const candidate = segments[j];
+      if (j % 2 === 1) {
+        if (!isStyleTagSegment(candidate)) return false;
+        continue;
+      }
+      if (candidate.length === 0) continue;
+      return VISIBLE_CHAR_RE.test(candidate[0]);
+    }
+    return false;
+  };
+
+  const removePunctuation = (
+    segIdx: number,
+    text: string,
+    mark: '？' | '！',
+  ): string =>
+    text.replace(
+      new RegExp(`${mark}+`, 'g'),
+      (sequence: string, offset: number, full: string) => {
+        const prevVisible =
+          offset > 0
+            ? VISIBLE_CHAR_RE.test(full[offset - 1])
+            : hasVisibleBefore(segIdx);
+        const end = offset + sequence.length;
+        const nextVisible =
+          end < full.length ? VISIBLE_CHAR_RE.test(full[end]) : hasVisibleAfter(segIdx);
+        return prevVisible && nextVisible ? PENDING_SPACE : '';
+      },
+    );
+
+  const processed = segments.map((seg, idx) => {
+    if (idx % 2 === 1) return seg;
+    let out = seg.replace(/\?/g, '？').replace(/!/g, '！');
+    if (!sourceHasQuestion) out = removePunctuation(idx, out, '？');
+    if (!sourceHasExclamation) out = removePunctuation(idx, out, '！');
+    return out;
+  });
+
+  let output = '';
+  let pendingSpace = false;
+  const flushPendingSpace = () => {
+    if (!pendingSpace) return;
+    pendingSpace = false;
+    output = insertSpaceBeforeContent(output);
+  };
+
+  for (let idx = 0; idx < processed.length; idx++) {
+    const token = processed[idx];
+    if (idx % 2 === 1) {
+      if (isStyleTagSegment(token)) {
+        output += token;
+      } else {
+        flushPendingSpace();
+        output += token;
+      }
+      continue;
+    }
+
+    const parts = token.split(PENDING_SPACE);
+    for (let partIdx = 0; partIdx < parts.length; partIdx++) {
+      if (partIdx > 0) pendingSpace = true;
+      const part = parts[partIdx];
+      if (part.length === 0) continue;
+      if (pendingSpace) flushPendingSpace();
+      output += part;
+    }
+  }
+
+  return output;
+}
+
+function stripBilingualSegment(seg: string, allowLeadingSpace: boolean): string {
+  let out = '';
+  const pushPauseSpace = () => {
+    if (out.length > 0 && !out.endsWith(' ')) out += ' ';
+  };
+  const pushSourceSpace = () => {
+    if (out.length > 0) {
+      if (!out.endsWith(' ')) out += ' ';
+    } else if (allowLeadingSpace) {
+      out += ' ';
+    }
+  };
+
+  for (let i = 0; i < seg.length; i++) {
+    const ch = seg[i];
+    const prev = i > 0 ? seg[i - 1] : '';
+    const next = i + 1 < seg.length ? seg[i + 1] : '';
+
+    if (/\s/.test(ch)) {
+      pushSourceSpace();
+      continue;
+    }
+    if (MUSIC_NOTE_RE.test(ch)) {
+      out += ch;
+      continue;
+    }
+    if (ch === '.') {
+      // 保护小数点（如 3.5）；其余英文句点（含 ...）一律清除。
+      if (/[0-9]/.test(prev) && /[0-9]/.test(next)) out += ch;
+      continue;
+    }
+    if (ch === ':' || ch === '：') {
+      // 保护时间格式（如 10:30）；非时间冒号视为句中停顿替为空格。
+      if (/[0-9]/.test(prev) && /[0-9]/.test(next)) {
+        out += ch;
+      } else {
+        pushPauseSpace();
+      }
+      continue;
+    }
+    if (BILINGUAL_SPACE_PUNCTUATION.has(ch)) {
+      pushPauseSpace();
+      continue;
+    }
+    if (BILINGUAL_CLEAR_PUNCTUATION.has(ch)) {
+      continue;
+    }
+    if (ch === "'" || ch === '’') {
+      // 保护英文缩写/人名撇号（如 don't / O'Brien）；独立引号一律清除。
+      if (/[A-Za-z]/.test(prev) && /[A-Za-z]/.test(next)) out += ch;
+      continue;
+    }
+    out += ch;
+  }
+
+  return out;
+}
+
+/**
+ * 双语模式中文行专用标点清理（纯函数，不修改入参）：
+ * - 仅中文目标语言生效；按内联标签分段，保护 ASS/HTML 标签、歌词音符 `♪♩♫♬`；
+ * - 句中停顿标点（逗号/顿号/分号/非时间冒号）替换为单个空格；
+ * - 句末及独立常规标点（问叹号、句号、省略号、引号、书名号、破折号等）直接清除；
+ * - 严格保护小数点 `3.5`、时间冒号 `10:30`、英文撇号 `don't`；
+ * - 舞台提示圆括号 `（）` / `()` 统一保留，避免破坏 SDH 舞台提示；
+ * - 最后折叠连续空格与首尾空白。
+ */
+export function stripChinesePunctuationForBilingual(
+  text: string,
+  targetLanguage?: string,
+): string {
+  if (!text) return text;
+  if (!isChineseTargetLanguage(targetLanguage)) return text;
+
+  const segments = splitProtectedSegments(text);
+  let output = '';
+  let pendingExternalSpace = false;
+
+  const flushPendingSpace = () => {
+    if (!pendingExternalSpace) return;
+    pendingExternalSpace = false;
+    output = insertSpaceBeforeContent(output);
+  };
+
+  const segmentHasVisibleContent = (seg: string): boolean =>
+    stripBilingualSegment(seg, true).trim().length > 0;
+
+  const hasVisibleBefore = (segIdx: number): boolean => {
+    for (let j = segIdx - 1; j >= 0; j--) {
+      const candidate = segments[j];
+      if (j % 2 === 1) {
+        if (isStyleTagSegment(candidate)) continue;
+        return true;
+      }
+      if (segmentHasVisibleContent(candidate)) return true;
+    }
+    return false;
+  };
+
+  const hasVisibleAfter = (segIdx: number): boolean => {
+    for (let j = segIdx + 1; j < segments.length; j++) {
+      const candidate = segments[j];
+      if (j % 2 === 1) {
+        if (isStyleTagSegment(candidate)) continue;
+        return true;
+      }
+      if (segmentHasVisibleContent(candidate)) return true;
+    }
+    return false;
+  };
+
+  for (let idx = 0; idx < segments.length; idx++) {
+    const seg = segments[idx];
+    if (idx % 2 === 1) {
+      if (isStyleTagSegment(seg)) {
+        output += seg;
+      } else {
+        flushPendingSpace();
+        output += seg;
+      }
+      continue;
+    }
+
+    const cleaned = stripBilingualSegment(seg, idx > 0);
+    const trimmed = cleaned.trim();
+    if (!trimmed) {
+      // 停顿标点独立位于样式标签之间时，只要左右仍有可见正文，也需补一个空格。
+      if (
+        BILINGUAL_PAUSE_CHAR_RE.test(seg) &&
+        hasVisibleBefore(idx) &&
+        hasVisibleAfter(idx)
+      ) {
+        pendingExternalSpace = true;
+      }
+      continue;
+    }
+
+    const leadingWs = cleaned.match(/^\s+/)?.[0] ?? '';
+    const trailingWs = cleaned.match(/\s+$/)?.[0] ?? '';
+    const content = cleaned.slice(
+      leadingWs.length,
+      cleaned.length - trailingWs.length,
+    );
+
+    if (leadingWs.length > 0) pendingExternalSpace = true;
+    if (pendingExternalSpace) flushPendingSpace();
+    output += content;
+    if (trailingWs.length > 0) pendingExternalSpace = true;
+  }
+
+  return output.replace(/^\s+|\s+$/g, '');
+}
+
+/**
+ * 保守口语助词清理（纯函数，不修改入参）：
+ * - 仅中文目标语言生效；按内联标签分段保护标签与歌词行；
+ * - 整条仅为 1–2 字独立叹词/短应答时原样保留，绝不误清空；
+ * - 清理句首或分句前孤立且后接正文的 `额` / `呃`；
+ * - 清理单条内重复出现于分句前的孤立 `啊`，保留紧贴词尾的 `好啊` 等词内用法；
+ * - 若清理结果意外为空，回退原文，确保绝不返回空串。
+ */
+export function applyConservativeFillerCleanup(
+  text: string,
+  targetLanguage?: string,
+): string {
+  if (!text) return text;
+  if (!isChineseTargetLanguage(targetLanguage)) return text;
+  // 歌词行（带音乐符号）保持原样。
+  if (MUSIC_NOTE_RE.test(text)) return text;
+
+  const plainAll = text.replace(INLINE_TAG_ONLY_RE, '').trim();
+  if (!plainAll) return text;
+  // 整条仅为 1–2 字独立叹词/短应答（如「啊」「哦」「嗯」「呃」「啊？」）时不清空。
+  if (Array.from(plainAll).length <= 2) return text;
+  // 仅含叹词、空白与装饰标点的独立条目（如「呃 ！」）原样保留。
+  if (STANDALONE_FILLER_RE.test(plainAll)) return text;
+
+  const fillerTokenRe = new RegExp(
+    `${FILLER_ISOLATED_BOUNDARY}[额呃](?:[ \\t]*[，,、；;：:][ \\t]*|[ \\t]+)(?=[\\p{L}\\p{N}])`,
+    'gu',
+  );
+  const isolatedAhRe = new RegExp(
+    `${FILLER_ISOLATED_BOUNDARY}啊(?:[ \\t]*[，,、；;：:][ \\t]*|[ \\t]+)(?=[\\p{L}\\p{N}])`,
+    'gu',
+  );
+
+  const segments = text.split(INLINE_TAG_SPLIT_RE);
+  let isolatedAhCount = 0;
+  for (let idx = 0; idx < segments.length; idx += 2) {
+    const matches = segments[idx].match(isolatedAhRe);
+    isolatedAhCount += matches ? matches.length : 0;
+  }
+
+  const cleaned = segments
+    .map((seg, idx) => {
+      if (idx % 2 === 1) return seg;
+      let out = seg.replace(fillerTokenRe, '$1');
+      if (isolatedAhCount >= 2) out = out.replace(isolatedAhRe, '$1');
+      return out.replace(/ {2,}/g, ' ');
+    })
+    .join('');
+
+  const cleanedBody = cleaned.replace(INLINE_TAG_ONLY_RE, '');
+  return VISIBLE_CHAR_RE.test(cleanedBody) ? cleaned : text;
+}
+
+/**
+ * 统一译文后处理：依次完成移除字符、省略号规范化、中文标点规范化，
+ * 并按需执行保守口语清理与双语模式中文行标点清理。
  */
 export function finalizeTranslatedText(
   rawText: string,
   originalText: string,
   postRemoveChars?: string,
   targetLanguage?: string,
+  options?: FinalizeTranslatedTextOptions,
 ): string {
   const postProcessed = postRemoveChars
     ? applyPostRemoveChars(rawText, postRemoveChars)
     : rawText;
-  return normalizeTranslatedEllipsis(postProcessed, originalText, targetLanguage);
+  // 用户显式删除字符清空整行（含仅剩样式标签/空白）时直接返回空串，交由上层回退原文。
+  if (
+    postRemoveChars &&
+    stripInlineStyleTags(postProcessed).trim().length === 0
+  ) {
+    return '';
+  }
+  let result = normalizeTranslatedEllipsis(postProcessed, originalText, targetLanguage);
+  result = normalizeChinesePunctuation(result, originalText, targetLanguage);
+
+  if (options?.stripFillerWords) {
+    const cleaned = applyConservativeFillerCleanup(result, targetLanguage);
+    if (cleaned.trim() || !result.trim()) result = cleaned;
+  }
+
+  if (options?.outputMode === 'bilingual') {
+    const stripped = stripChinesePunctuationForBilingual(result, targetLanguage);
+    if (stripped.trim() || !result.trim()) result = stripped;
+  }
+
+  const collapsed = collapseToSingleLine(result);
+  if (collapsed.length === 0 && postProcessed.length > 0) {
+    // 极端兜底：自动清理意外清空时回退到显式删除字符后的结果，绝不撤销用户的显式删除。
+    const fallback = collapseToSingleLine(postProcessed);
+    if (fallback.length > 0) return fallback;
+  }
+  return collapsed;
 }
 
 export interface FormatTranslatedSrtOptions {
@@ -328,6 +763,8 @@ export interface FormatTranslatedSrtOptions {
   postRemoveChars?: string;
   /** 目标语言；用于省略号规范化（中文 `……` / 英文保留 `...`）。 */
   targetLanguage?: string;
+  /** 开启后，在中文译文中保守清理孤立口语助词。 */
+  stripFillerWords?: boolean;
 }
 
 /**
@@ -361,6 +798,7 @@ export function formatTranslatedSrt(
             cue.originalText,
             postRemoveChars,
             options.targetLanguage,
+            { outputMode, stripFillerWords: options.stripFillerWords },
           )
         : cue.translatedText;
     const singleTrans = collapseToSingleLine(rawForDisplay);

@@ -384,6 +384,7 @@ export async function runTranslationBatches(
       originalText,
       options.promptSettings.postRemoveChars,
       options.promptSettings.targetLanguage,
+      { stripFillerWords: options.promptSettings.stripFillerWords },
     );
 
   const translationCache = options.translationCache;
@@ -465,6 +466,8 @@ export async function runTranslationBatches(
     let protocolAttempt = 0;
     let timeoutAttempt = 0;
     let transientAttempt = 0;
+    // HTTP 413 单条兜底：本次请求携带下文参考导致超限时，允许去掉下文重试最多 1 次。
+    let allowFollowingContext = true;
 
     while (true) {
       if (signal.aborted) {
@@ -478,7 +481,20 @@ export async function runTranslationBatches(
       const contextCues =
         ctxCount > 0 ? working.slice(Math.max(0, firstIdx - ctxCount), firstIdx) : [];
       const batchCues = indices.map((i) => working[i]);
-      const prepared = prepareTranslationBatch(batchCues, contextCues, options.promptSettings);
+      const lastIdx = indices[indices.length - 1];
+      const afterCount = Number.isFinite(options.promptSettings.contextAfterLines)
+        ? Math.max(0, Math.floor(options.promptSettings.contextAfterLines ?? 0))
+        : 0;
+      const followingContextCues =
+        allowFollowingContext && afterCount > 0
+          ? working.slice(lastIdx + 1, lastIdx + 1 + afterCount)
+          : [];
+      const prepared = prepareTranslationBatch(
+        batchCues,
+        contextCues,
+        options.promptSettings,
+        followingContextCues,
+      );
 
       // 并发槽严格只包住「单次 callLlm 网络调用」：无论成功/失败都在 finally 立即归还，
       // 绝不在退避 sleep 或递归折半 processIndices 期间持有槽位，避免 concurrency=1 死锁。
@@ -547,6 +563,15 @@ export async function runTranslationBatches(
             await processIndices(indices.slice(0, mid));
             await processIndices(indices.slice(mid));
             return;
+          }
+
+          if (allowFollowingContext && followingContextCues.length > 0) {
+            allowFollowingContext = false;
+            log(
+              'warn',
+              `条目 ${rangeLabel} 单条携带下文参考仍触发 HTTP 413，不消耗重试预算，移除下文参考后重试 1 次`,
+            );
+            continue;
           }
 
           const singleMsg =

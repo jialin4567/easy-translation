@@ -1,5 +1,21 @@
 # DEVLOG
 
+## 2026-12-29 工作日志（轨道 A 播放器流畅度 P0 + 媒体流服务加固 P1 完成）
+
+- **归档**：`06fcf13` 收录 `2026-12-27` 的 OCR MCP 与播放器调研日志（`DEVLOG.md`、`docs/reference-ocr-mcp-and-player.md`）。
+- **轨道 A 完成（Commit `34c9738`）**：
+  - **前端播放器 P0**（`src/modules/video-preview/seekControl.ts`、`useVideoPlayback.ts`、`VideoPlayerBar.tsx`、`PgsVideoPreviewCard.tsx`、`AssWorkspace.tsx`）：
+    - 进度条拖动与提交解耦：单调 gesture token 绑定 `videoActivationId`（切源 / 显式 seek / pause 自动失效），Direct 零延迟同步、非 Direct 150ms 防抖；
+    - 作用域内时间轴快捷键（`←/→` ±1s、`Shift+←/→` ±10s、`Home`/`End`、`Space` 播放/暂停且不干扰音量/倍速/按钮）与 `-10s/-1s/+1s/+10s` 紧凑步进按钮；
+    - 严格保留 ASS/PGS 红线（`toRealTimeMs`、`<video>` 常驻、`captureFreezeFrame`、PGS 缓存与 HTTP 410）。
+  - **后端媒体流服务 P1**（`src-tauri/crates/subtitle-core/src/media/server.rs`、`src-tauri/src/media_ipc.rs`）：
+    - 严格校验 `start_ms`（非法或 `>= duration_ms` 在 spawn FFmpeg 前返回 `400` + `Cache-Control: no-store`）及 3 段式 HTTP 请求行；
+    - Direct 响应与错误响应统一补齐 `Cache-Control: no-store`；
+    - 64 槽位分级 LRU 淘汰并取消被淘汰活跃流；
+    - 同步 `Drop` + `shutting_down` 原子门禁，关闭后延迟连接返回 `503` 且不 spawn FFmpeg。
+- **全量验证**：Vitest `35 files / 674 tests`、`npx tsc --noEmit`、`npm run lint`、`npm run build`、`cargo test --workspace`（`185 tests`）全部通过。
+- **后续接续**：推进轨道 B（按 `docs/reference-ocr-mcp-and-player.md` 升级 MCP 底座）。
+
 ## 2026-12-27 工作日志（收录 paseo/ocr 播放器与 MCP 可复用架构参考）
 
 - **调研归档**：已完成对兄弟项目 `/home/wxkk/paseo/ocr` 的只读调研，并与 `字幕大师 v1.1.1` 逐项对比；完整迁移参考、文件坐标与实施路线已归档至 `docs/reference-ocr-mcp-and-player.md`。

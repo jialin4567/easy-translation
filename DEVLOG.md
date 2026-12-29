@@ -1,5 +1,17 @@
 # DEVLOG
 
+## 2026-12-27 工作日志（收录 paseo/ocr 播放器与 MCP 可复用架构参考）
+
+- **调研归档**：已完成对兄弟项目 `/home/wxkk/paseo/ocr` 的只读调研，并与 `字幕大师 v1.1.1` 逐项对比；完整迁移参考、文件坐标与实施路线已归档至 `docs/reference-ocr-mcp-and-player.md`。
+- **MCP 结论**：`paseo/ocr` 的 `axum 0.8` 无状态 Streamable HTTP MCP 底座（`auth` / `network` / `token_store` / `server` / `protocol` / `manager` + `McpSection`）已有 **106 个 Rust 单测 + 18 个前端单测** 及 Windows 实机握手验证，可高复用套用至 `subtitle-core`；同时必须保留本项目 11 个字幕工具、12 MiB body 上限、JSON-RPC batch 及 `CancelSource`/`CommitGate`/`DispatchControl` 导出原子提交闸门，并处理默认端口 `8901` 与旧 `authToken`/`autoStart` 平滑迁移。
+- **播放器核查结论**：确认 `paseo/ocr` **未使用 `mpv`/`libmpv`**，与本项目同为 HTML5 `<video>` + 本地回环 HTTP + FFmpeg fMP4 架构；体感更流畅的核心原因是本项目进度条 `step={1}` 且每次 `onChange` 立即重启 FFmpeg，导致非 Direct（`Remux`/`Transcode`）拖动出现 seek 风暴。优先落地“前端拖动预览与提交重启流解耦 + 方向键/步进导航 + 后端 `start_ms` 严格校验 / `no-store` / LRU 溢出加固”，并保留本项目更优的 canvas 冻结帧、无 `ffprobe` 降级探测与默认音轨选择。
+- **今日状态**：仅完成只读调研与方案归档，**今日暂不开工改动源码**；工作区仅含纯文档记录，待下次开工时按需选择下述事项推进。
+- **后续待办汇总（按推荐优先级）**：
+  1. **播放器流畅度优化（轨道 A，小步快赢）**：P0 前端 seek 防抖解耦与键盘/步进导航 → P1 后端 `start_ms` 严格校验 / `no-store` / LRU 溢出加固（若完成后对大码率 HEVC/MKV 拖动仍有延迟诉求，再另立项评估 `libmpv` 嵌入）。
+  2. **MCP 底座升级（轨道 B，套用 `paseo/ocr` 成熟代码）**：`subtitle-core` 引入 `axum`/`sha2`/`if-addrs` 与 `ocr` 成熟模块，融合协议层 `2025-06-18` 权限分级、独立 `mcp_token` + 撤权守护与 5 个新 IPC / `McpSettingsModal` UI 升级。
+  3. **翻译质量第二批（跨模块）**：文化梗 / 专有名词顶部注释 `{\an8}` 联动（`<note id="N">` 协议、缓存与 SRT→ASS 顶部注释样式及视频预览叠加）。
+  4. **低优先级与实机回归**：LLM 可选 `stream: true` SSE 流式保活开关、PGS 渲染引擎兼容性/测试样本补充，以及 Windows / macOS 实机验证（视频预览三种转码模式 + `.sup` 位图叠加、代理与 MCP 客户端接入）。
+
 ## 2026-12-22 工作日志（翻译核心质量升级第一批已完成）
 
 > 基于 `v1.1.0` 实战翻译（欧美电影 `Proxies.2026`、韩剧 `Mary.Kills.People`）排查定案；其中「画面纯硬字幕缺失（原 SRT 无文本）」已确认超出纯文本翻译软件边界，明确忽略。

@@ -1,11 +1,11 @@
 //! MCP JSON-RPC 2.0 协议与字幕大师 11 个核心工具。
 //!
-//! 服务明确实现为 MCP Streamable HTTP `2025-03-26`（见 `PROTOCOL_VERSION`）。
+//! 服务实现 MCP Streamable HTTP `2025-06-18`，并兼容协商 `2025-03-26`。
 //! 仅依赖既有 `serde_json` / 业务模块，不引入额外 crate。
 
-use std::fs::{File, Metadata};
 #[cfg(not(unix))]
 use std::fs::OpenOptions;
+use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -26,11 +26,32 @@ use crate::pgs::types::{PgsEngineId, PgsFps, PgsJobInput, PgsResolution};
 use crate::pgs::{PgsCancelResult, SupReadResult};
 use crate::subtitle::{clean_srt, srt_to_ass, CleanSrtOptions, SrtToAssOptions};
 
+use super::types::{McpAccessMode, McpAuthSnapshot, McpToolCatalogItem};
 use super::McpContext;
 
-/// 固定实现并返回的 MCP Streamable HTTP 协议版本。
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
+/// 服务默认实现并优先协商的 MCP Streamable HTTP 协议版本。
+pub const PROTOCOL_VERSION: &str = "2025-06-18";
+/// 向后兼容的 MCP Streamable HTTP 协议版本。
+pub const LEGACY_PROTOCOL_VERSION: &str = "2025-03-26";
 pub const SERVER_NAME: &str = "subtitle-master";
+
+/// 单次请求使用的 MCP 协议版本（由 `MCP-Protocol-Version` 请求头决定）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum McpProtocolVersion {
+    #[default]
+    V2025_03_26,
+    V2025_06_18,
+}
+
+impl McpProtocolVersion {
+    /// 仅显式声明 `2025-06-18` 时启用新协议行为；缺省头与旧版本均走兼容模式。
+    pub(crate) fn from_header(header: Option<&str>) -> Self {
+        match header {
+            Some(PROTOCOL_VERSION) => Self::V2025_06_18,
+            _ => Self::V2025_03_26,
+        }
+    }
+}
 
 const EXPORTS_DIR_NAME: &str = "exports";
 const MAX_EXPORT_FILE_NAME_BYTES: usize = 200;
@@ -54,6 +75,30 @@ const STYLE_COLOR_FIELDS: [&str; 4] = [
 ];
 const STYLE_COLOR_FALLBACK_INDICES: [usize; 4] = [3, 4, 5, 6];
 
+/// MCP 工具注解，供客户端区分只读/破坏性操作。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct McpToolAnnotations {
+    #[serde(rename = "readOnlyHint")]
+    pub read_only_hint: bool,
+    #[serde(rename = "destructiveHint")]
+    pub destructive_hint: bool,
+}
+
+impl McpToolAnnotations {
+    const READ_ONLY: Self = Self {
+        read_only_hint: true,
+        destructive_hint: false,
+    };
+    const NON_DESTRUCTIVE_WRITE: Self = Self {
+        read_only_hint: false,
+        destructive_hint: false,
+    };
+    const DESTRUCTIVE_WRITE: Self = Self {
+        read_only_hint: false,
+        destructive_hint: true,
+    };
+}
+
 /// 对外的工具描述（`inputSchema` 使用 camelCase 字段名）。
 #[derive(Debug, Clone, Serialize)]
 pub struct McpToolInfo {
@@ -61,6 +106,7 @@ pub struct McpToolInfo {
     pub description: &'static str,
     #[serde(rename = "inputSchema")]
     pub input_schema: Value,
+    pub annotations: McpToolAnnotations,
 }
 
 /// 一次 JSON-RPC 处理结果：HTTP 状态 + 可选 JSON 响应体。
@@ -81,6 +127,7 @@ pub struct RpcSerializedResponse {
 pub(crate) enum AbortReason {
     Timeout,
     Cancelled,
+    Unauthorized,
 }
 
 impl AbortReason {
@@ -88,6 +135,7 @@ impl AbortReason {
         match self {
             Self::Timeout => "工具执行超时（60 秒）",
             Self::Cancelled => "服务正在停机，请求已取消",
+            Self::Unauthorized => "Request no longer authorized",
         }
     }
 }
@@ -203,10 +251,7 @@ impl CancelSource {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|weak| weak.strong_count() > 0);
-            guard
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
+            guard.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
         };
         for gate in commits {
             gate.try_cancel();
@@ -218,10 +263,7 @@ impl CancelSource {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             guard.retain(|weak| weak.strong_count() > 0);
-            guard
-                .iter()
-                .filter_map(Weak::upgrade)
-                .collect::<Vec<_>>()
+            guard.iter().filter_map(Weak::upgrade).collect::<Vec<_>>()
         };
         for child in children {
             Self { inner: child }.cancel();
@@ -229,7 +271,213 @@ impl CancelSource {
     }
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AdmissionReject {
+    Stopped,
+    GenerationMismatch,
+    AccessModeMismatch,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AuthGateStatus {
+    Authorized,
+    Revoked,
+    ShuttingDown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SideEffectReject {
+    Unauthorized,
+    Cancelled,
+    Timeout,
+    Commit(String),
+}
+
+struct AuthGateState {
+    accepting: bool,
+    generation: u64,
+    access_mode: McpAccessMode,
+    snapshot: Option<Arc<McpAuthSnapshot>>,
+    generation_cancel: CancelSource,
+}
+
+/// 鉴权代次/权限模式与写操作准入的原子闸门。
+///
+/// 所有状态判定都在同一个极短的标准库互斥锁内完成：撤销代次会切换
+/// `generation_cancel` 并取消旧代次；写操作准入则在持锁期间完成授权复核与
+/// `CommitGate` 提交批准，保证与撤销严格串行化。
+pub(crate) struct AuthAdmissionGate {
+    root_cancel: CancelSource,
+    state: Mutex<AuthGateState>,
+}
+
+impl AuthAdmissionGate {
+    #[allow(dead_code)]
+    pub(crate) fn new(
+        root_cancel: CancelSource,
+        generation: u64,
+        access_mode: McpAccessMode,
+    ) -> Self {
+        let generation_cancel = root_cancel.new_child();
+        Self {
+            root_cancel,
+            state: Mutex::new(AuthGateState {
+                accepting: true,
+                generation,
+                access_mode,
+                snapshot: None,
+                generation_cancel,
+            }),
+        }
+    }
+
+    pub(crate) fn new_with_snapshot(
+        root_cancel: CancelSource,
+        snapshot: Arc<McpAuthSnapshot>,
+    ) -> Self {
+        let generation_cancel = root_cancel.new_child();
+        Self {
+            root_cancel,
+            state: Mutex::new(AuthGateState {
+                accepting: true,
+                generation: snapshot.generation,
+                access_mode: snapshot.access_mode,
+                snapshot: Some(snapshot),
+                generation_cancel,
+            }),
+        }
+    }
+
+    fn lock_state(&self) -> std::sync::MutexGuard<'_, AuthGateState> {
+        self.state
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    pub(crate) fn current_snapshot(&self) -> Option<Arc<McpAuthSnapshot>> {
+        self.lock_state().snapshot.clone()
+    }
+
+    pub(crate) fn replace_auth_snapshot(
+        &self,
+        mut next: McpAuthSnapshot,
+    ) -> Result<Arc<McpAuthSnapshot>, String> {
+        let (published, old_cancel) = {
+            let mut guard = self.lock_state();
+            let next_generation = guard
+                .generation
+                .checked_add(1)
+                .ok_or_else(|| "MCP auth generation exhausted".to_string())?;
+            next.generation = next_generation;
+            let published = Arc::new(next);
+            guard.generation = published.generation;
+            guard.access_mode = published.access_mode;
+            guard.snapshot = Some(Arc::clone(&published));
+            let fresh = self.root_cancel.new_child();
+            let old_cancel = std::mem::replace(&mut guard.generation_cancel, fresh);
+            (published, old_cancel)
+        };
+        old_cancel.cancel();
+        Ok(published)
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn admit_request(
+        &self,
+        fixed_generation: u64,
+        fixed_access_mode: McpAccessMode,
+    ) -> Result<CancelSource, AdmissionReject> {
+        self.admit_request_with_snapshot(fixed_generation, fixed_access_mode)
+            .map_err(|(reject, _)| reject)
+    }
+
+    pub(crate) fn admit_request_with_snapshot(
+        &self,
+        fixed_generation: u64,
+        fixed_access_mode: McpAccessMode,
+    ) -> Result<CancelSource, (AdmissionReject, Option<Arc<McpAuthSnapshot>>)> {
+        let guard = self.lock_state();
+        if !guard.accepting {
+            return Err((AdmissionReject::Stopped, guard.snapshot.clone()));
+        }
+        if guard.generation != fixed_generation {
+            return Err((AdmissionReject::GenerationMismatch, guard.snapshot.clone()));
+        }
+        if guard.access_mode != fixed_access_mode {
+            return Err((AdmissionReject::AccessModeMismatch, guard.snapshot.clone()));
+        }
+        Ok(guard.generation_cancel.new_child())
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn advance_auth(&self, new_generation: u64, new_access_mode: McpAccessMode) {
+        let old_cancel = {
+            let mut guard = self.lock_state();
+            guard.generation = new_generation;
+            guard.access_mode = new_access_mode;
+            let fresh = self.root_cancel.new_child();
+            std::mem::replace(&mut guard.generation_cancel, fresh)
+        };
+        old_cancel.cancel();
+    }
+
+    pub(crate) fn stop_accepting(&self) {
+        let mut guard = self.lock_state();
+        guard.accepting = false;
+    }
+
+    fn status_for(
+        &self,
+        fixed_generation: u64,
+        fixed_access_mode: McpAccessMode,
+    ) -> AuthGateStatus {
+        let guard = self.lock_state();
+        if guard.generation != fixed_generation || guard.access_mode != fixed_access_mode {
+            AuthGateStatus::Revoked
+        } else if !guard.accepting {
+            AuthGateStatus::ShuttingDown
+        } else {
+            AuthGateStatus::Authorized
+        }
+    }
+
+    pub(crate) fn try_admit_side_effect<'a>(
+        &self,
+        fixed_generation: u64,
+        required_access: McpAccessMode,
+        req_cancel: &CancelSource,
+        deadline: TokioInstant,
+        commit_gate: Option<&'a CommitGate>,
+    ) -> Result<Option<CommitGuard<'a>>, SideEffectReject> {
+        let guard = self.lock_state();
+        if !guard.accepting || guard.generation != fixed_generation {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if required_access == McpAccessMode::ReadWrite
+            && guard.access_mode != McpAccessMode::ReadWrite
+        {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if req_cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
+        }
+        if TokioInstant::now() >= deadline {
+            return Err(SideEffectReject::Timeout);
+        }
+        match commit_gate {
+            Some(gate) => match gate.try_begin_commit_tokio(deadline) {
+                Ok(commit_guard) => Ok(Some(commit_guard)),
+                Err(ExportStepError::Cancelled) => Err(SideEffectReject::Cancelled),
+                Err(ExportStepError::Timeout) => Err(SideEffectReject::Timeout),
+                Err(ExportStepError::Unauthorized) => Err(SideEffectReject::Unauthorized),
+                Err(ExportStepError::Message(message)) => Err(SideEffectReject::Commit(message)),
+            },
+            None => Ok(None),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 enum ExportCommitOutcome {
     Ok(Value),
     Err(String),
@@ -247,7 +495,7 @@ pub(crate) struct CommitGate {
     done_notify: Notify,
 }
 
-struct CommitGuard<'a> {
+pub(crate) struct CommitGuard<'a> {
     gate: &'a CommitGate,
     finished: bool,
 }
@@ -286,9 +534,16 @@ impl CommitGate {
 
     /// 在极短互斥临界区内只做纯内存状态与截止时间判定，绝不执行阻塞 I/O，
     /// 确保超时/停服调用 `try_cancel` 永不被慢 I/O 阻塞，且跨过截止时间后绝不获准提交。
-    fn try_begin_commit(
+    fn try_begin_commit_tokio(
         &self,
-        deadline: Option<StdInstant>,
+        deadline: TokioInstant,
+    ) -> Result<CommitGuard<'_>, ExportStepError> {
+        self.try_begin_commit_with(|| TokioInstant::now() >= deadline)
+    }
+
+    fn try_begin_commit_with(
+        &self,
+        expired: impl FnOnce() -> bool,
     ) -> Result<CommitGuard<'_>, ExportStepError> {
         let mut guard = self
             .state
@@ -301,7 +556,7 @@ impl CommitGate {
             }
             CommitState::Pending => {}
         }
-        if deadline.is_some_and(|d| StdInstant::now() >= d) {
+        if expired() {
             *guard = CommitState::Cancelled;
             drop(guard);
             self.done_notify.notify_waiters();
@@ -352,6 +607,8 @@ impl CommitGate {
 enum ExportStepError {
     Message(String),
     Cancelled,
+    Timeout,
+    Unauthorized,
 }
 
 #[derive(Clone)]
@@ -359,6 +616,12 @@ pub(crate) struct DispatchControl {
     pub(crate) blocking_permits: Arc<Semaphore>,
     pub(crate) cancel: CancelSource,
     pub(crate) deadline: TokioInstant,
+    pub(crate) auth_gate: Option<Arc<AuthAdmissionGate>>,
+    pub(crate) fixed_generation: u64,
+    pub(crate) fixed_access_mode: McpAccessMode,
+    pub(crate) protocol_version: McpProtocolVersion,
+    #[cfg(test)]
+    pub(crate) blocking_permits_wait_hook: Option<Arc<Notify>>,
 }
 
 impl DispatchControl {
@@ -371,14 +634,47 @@ impl DispatchControl {
             blocking_permits,
             cancel,
             deadline: TokioInstant::now() + timeout,
+            auth_gate: None,
+            fixed_generation: 1,
+            fixed_access_mode: McpAccessMode::ReadWrite,
+            protocol_version: McpProtocolVersion::V2025_03_26,
+            #[cfg(test)]
+            blocking_permits_wait_hook: None,
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_auth(
+        blocking_permits: Arc<Semaphore>,
+        cancel: CancelSource,
+        timeout: Duration,
+        auth_gate: Arc<AuthAdmissionGate>,
+        fixed_generation: u64,
+        fixed_access_mode: McpAccessMode,
+        protocol_version: McpProtocolVersion,
+    ) -> Self {
+        Self {
+            blocking_permits,
+            cancel,
+            deadline: TokioInstant::now() + timeout,
+            auth_gate: Some(auth_gate),
+            fixed_generation,
+            fixed_access_mode,
+            protocol_version,
+            #[cfg(test)]
+            blocking_permits_wait_hook: None,
+        }
+    }
+
+    pub(crate) fn with_protocol_version(mut self, protocol_version: McpProtocolVersion) -> Self {
+        self.protocol_version = protocol_version;
+        self
     }
 
     fn for_direct_call() -> Self {
         static DIRECT_PERMITS: OnceLock<Arc<Semaphore>> = OnceLock::new();
-        let permits = Arc::clone(
-            DIRECT_PERMITS.get_or_init(|| Arc::new(Semaphore::new(MAX_BLOCKING_TASKS))),
-        );
+        let permits =
+            Arc::clone(DIRECT_PERMITS.get_or_init(|| Arc::new(Semaphore::new(MAX_BLOCKING_TASKS))));
         Self::new(permits, CancelSource::new(), Duration::from_secs(60))
     }
 
@@ -387,15 +683,105 @@ impl DispatchControl {
         StdInstant::now() + remaining
     }
 
+    fn auth_gate_status(&self) -> Option<AuthGateStatus> {
+        self.auth_gate
+            .as_ref()
+            .map(|gate| gate.status_for(self.fixed_generation, self.fixed_access_mode))
+    }
+
+    /// 将取消/中止统一归类：撤销代次或权限失效优先判定为未授权；
+    /// 同代次真正停服保留 Cancelled；截止时间已过且未撤销时保留 Timeout。
+    fn classify_cancel(&self) -> AbortReason {
+        match self.auth_gate_status() {
+            Some(AuthGateStatus::Revoked) => AbortReason::Unauthorized,
+            Some(AuthGateStatus::ShuttingDown) => AbortReason::Cancelled,
+            Some(AuthGateStatus::Authorized) | None => {
+                if TokioInstant::now() >= self.deadline {
+                    AbortReason::Timeout
+                } else {
+                    AbortReason::Cancelled
+                }
+            }
+        }
+    }
+
     fn check_active(&self) -> Result<(), AbortReason> {
+        match self.auth_gate_status() {
+            Some(AuthGateStatus::Revoked) => return Err(AbortReason::Unauthorized),
+            Some(AuthGateStatus::ShuttingDown) => return Err(AbortReason::Cancelled),
+            Some(AuthGateStatus::Authorized) | None => {}
+        }
         if self.cancel.is_cancelled() {
-            return Err(AbortReason::Cancelled);
+            return Err(self.classify_cancel());
         }
         if TokioInstant::now() >= self.deadline {
             self.cancel.cancel();
             return Err(AbortReason::Timeout);
         }
         Ok(())
+    }
+
+    fn classify_abort(&self, reason: AbortReason) -> AbortReason {
+        match self.auth_gate_status() {
+            Some(AuthGateStatus::Revoked) => AbortReason::Unauthorized,
+            Some(AuthGateStatus::ShuttingDown) => match reason {
+                AbortReason::Timeout => AbortReason::Timeout,
+                _ => AbortReason::Cancelled,
+            },
+            Some(AuthGateStatus::Authorized) | None => match reason {
+                AbortReason::Cancelled if TokioInstant::now() >= self.deadline => {
+                    AbortReason::Timeout
+                }
+                other => other,
+            },
+        }
+    }
+
+    fn try_admit_side_effect<'a>(
+        &self,
+        required_access: McpAccessMode,
+        commit_gate: Option<&'a CommitGate>,
+    ) -> Result<Option<CommitGuard<'a>>, SideEffectReject> {
+        if let Some(gate) = &self.auth_gate {
+            return gate.try_admit_side_effect(
+                self.fixed_generation,
+                required_access,
+                &self.cancel,
+                self.deadline,
+                commit_gate,
+            );
+        }
+        if required_access == McpAccessMode::ReadWrite
+            && self.fixed_access_mode != McpAccessMode::ReadWrite
+        {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
+        }
+        if TokioInstant::now() >= self.deadline {
+            self.cancel.cancel();
+            return Err(SideEffectReject::Timeout);
+        }
+        match commit_gate {
+            Some(gate) => match gate.try_begin_commit_tokio(self.deadline) {
+                Ok(guard) => Ok(Some(guard)),
+                Err(ExportStepError::Cancelled) => Err(SideEffectReject::Cancelled),
+                Err(ExportStepError::Timeout) => Err(SideEffectReject::Timeout),
+                Err(ExportStepError::Unauthorized) => Err(SideEffectReject::Unauthorized),
+                Err(ExportStepError::Message(message)) => Err(SideEffectReject::Commit(message)),
+            },
+            None => Ok(None),
+        }
+    }
+}
+
+fn side_effect_reject_to_abort(reject: SideEffectReject) -> AbortReason {
+    match reject {
+        SideEffectReject::Unauthorized => AbortReason::Unauthorized,
+        SideEffectReject::Cancelled => AbortReason::Cancelled,
+        SideEffectReject::Timeout => AbortReason::Timeout,
+        SideEffectReject::Commit(_) => AbortReason::Unauthorized,
     }
 }
 
@@ -439,6 +825,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_list_fonts",
@@ -448,6 +835,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_clean_srt",
@@ -467,6 +855,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["srt"]
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_srt_to_ass",
@@ -486,6 +875,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["srt"]
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_pgs_capabilities",
@@ -495,6 +885,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 "properties": {},
                 "additionalProperties": false
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_pgs_normalize_ass",
@@ -509,6 +900,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["assContent"]
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_pgs_check_fonts",
@@ -523,6 +915,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["assContent"]
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_pgs_create_job",
@@ -564,6 +957,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["assContent", "resolution", "fps"]
             }),
+            annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
         },
         McpToolInfo {
             name: "subtitle_pgs_get_job",
@@ -578,6 +972,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["id"]
             }),
+            annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_pgs_cancel_job",
@@ -592,6 +987,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 },
                 "required": ["id"]
             }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
         },
         McpToolInfo {
             name: "subtitle_pgs_save_job_sup",
@@ -615,8 +1011,39 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                 "required": ["id"],
                 "additionalProperties": false
             }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
         },
     ]
+}
+
+/// 返回工具所需的访问权限级别；未知工具返回 `None`。
+pub fn tool_required_access(name: &str) -> Option<McpAccessMode> {
+    match name {
+        "subtitle_app_info"
+        | "subtitle_list_fonts"
+        | "subtitle_clean_srt"
+        | "subtitle_srt_to_ass"
+        | "subtitle_pgs_capabilities"
+        | "subtitle_pgs_normalize_ass"
+        | "subtitle_pgs_check_fonts"
+        | "subtitle_pgs_get_job" => Some(McpAccessMode::ReadOnly),
+        "subtitle_pgs_create_job" | "subtitle_pgs_cancel_job" | "subtitle_pgs_save_job_sup" => {
+            Some(McpAccessMode::ReadWrite)
+        }
+        _ => None,
+    }
+}
+
+/// 供状态 DTO/设置页展示的工具目录（含访问级别）。
+pub fn tool_catalog_items() -> Vec<McpToolCatalogItem> {
+    tool_infos()
+        .into_iter()
+        .map(|tool| McpToolCatalogItem {
+            name: tool.name.to_string(),
+            description: tool.description.to_string(),
+            access: tool_required_access(tool.name).unwrap_or(McpAccessMode::ReadOnly),
+        })
+        .collect()
 }
 
 /// 入口：解析请求体并执行 JSON-RPC 2.0 分发（支持单请求与 batch 数组），
@@ -703,6 +1130,10 @@ impl BoundedJsonWriter {
 
     fn into_inner(self) -> Vec<u8> {
         self.buf
+    }
+
+    fn len(&self) -> usize {
+        self.buf.len()
     }
 
     fn observe(&mut self) {
@@ -797,14 +1228,18 @@ enum DispatchOutcome {
 
 #[derive(Debug)]
 enum RpcItem {
-    Result { id: Value, outcome: DispatchOutcome },
-    Error { id: Value, code: i64, message: String },
+    Result {
+        id: Value,
+        outcome: DispatchOutcome,
+    },
+    Error {
+        id: Value,
+        code: i64,
+        message: String,
+    },
 }
 
-fn serialize_rpc_item_into(
-    writer: &mut BoundedJsonWriter,
-    item: &RpcItem,
-) -> std::io::Result<()> {
+fn serialize_rpc_item_into(writer: &mut BoundedJsonWriter, item: &RpcItem) -> std::io::Result<()> {
     match item {
         RpcItem::Result { id, outcome } => {
             writer.write_all(br#"{"jsonrpc":"2.0","id":"#)?;
@@ -850,19 +1285,325 @@ fn serde_error_to_io(error: serde_json::Error) -> std::io::Error {
     }
 }
 
-fn serialize_single_item_with_limit(item: &RpcItem, limit: usize) -> RpcSerializedResponse {
+fn serialize_rpc_item_to_vec(item: &RpcItem, limit: usize) -> Result<Vec<u8>, ()> {
     let mut writer = BoundedJsonWriter::new(limit);
-    match serialize_rpc_item_into(&mut writer, item) {
-        Ok(()) => RpcSerializedResponse {
+    serialize_rpc_item_into(&mut writer, item).map_err(|_| ())?;
+    Ok(writer.into_inner())
+}
+
+fn serialize_single_item_with_limit(item: &RpcItem, limit: usize) -> RpcSerializedResponse {
+    match serialize_rpc_item_to_vec(item, limit) {
+        Ok(bytes) => RpcSerializedResponse {
             status: 200,
-            body: Some(writer.into_inner()),
+            body: Some(bytes),
         },
-        Err(_) => budget_exceeded_serialized_response(),
+        Err(()) => budget_exceeded_serialized_response(),
     }
 }
 
+const RESPONSE_BUDGET_ERROR_MESSAGE: &str = "响应体超出 16 MiB 上限";
+/// 工具结果会被序列化进 MCP `text` 字符串，再作为外层 JSON 字符串转义一次；
+/// 12 倍足以覆盖所有单字节输入在双层转义下的最坏膨胀（含控制字符 `\u00XX`）。
+const JSON_IN_JSON_ESCAPE_MULTIPLIER: usize = 12;
+/// 覆盖快照固定字段、数值、失败详情（引擎日志尾部上限约 3.2 KiB）与固定错误消息。
+const WRITE_TOOL_STRUCTURAL_RESERVE: usize = 16 * 1024;
+/// 覆盖工具结果包装、JSON-RPC 信封、错误响应等非转义结构开销。
+const WRITE_TOOL_ENVELOPE_RESERVE: usize = 512;
+const PGS_JOB_ID_BOUND: usize = 64;
+const FILL_ERROR_MESSAGES: [&str; 4] = [
+    "Request no longer authorized",
+    "工具执行超时（60 秒）",
+    "服务正在停机，请求已取消",
+    RESPONSE_BUDGET_ERROR_MESSAGE,
+];
+
 fn budget_exceeded_serialized_response() -> RpcSerializedResponse {
-    internal_error_serialized_response("响应体超出 16 MiB 上限")
+    internal_error_serialized_response(RESPONSE_BUDGET_ERROR_MESSAGE)
+}
+
+struct ValidatedEnvelope<'a> {
+    method: &'a str,
+    has_id: bool,
+    id: Value,
+    params: Option<&'a Value>,
+}
+
+struct EnvelopeError {
+    id: Value,
+    message: &'static str,
+}
+
+/// 统一的 JSON-RPC 信封结构校验：单请求与旧版 batch 分类/预算估算共用，
+/// 仅当结构完全合法时才允许归类为静默通知。
+fn validate_envelope(value: &Value) -> Result<ValidatedEnvelope<'_>, EnvelopeError> {
+    let Some(obj) = value.as_object() else {
+        return Err(EnvelopeError {
+            id: Value::Null,
+            message: "无效的 JSON-RPC 请求",
+        });
+    };
+    let raw_id = obj.get("id");
+    let id = match raw_id {
+        Some(id) if id.is_string() || id.is_number() => id.clone(),
+        Some(_) => {
+            return Err(EnvelopeError {
+                id: Value::Null,
+                message: "无效的请求 id",
+            });
+        }
+        None => Value::Null,
+    };
+    let has_id = raw_id.is_some();
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
+        return Err(EnvelopeError {
+            id,
+            message: "无效的 JSON-RPC 请求",
+        });
+    }
+    let Some(method) = obj
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|method| !method.is_empty())
+    else {
+        return Err(EnvelopeError {
+            id,
+            message: "无效的 JSON-RPC 请求",
+        });
+    };
+    let params = obj.get("params");
+    if let Some(params) = params {
+        if !matches!(params, Value::Object(_) | Value::Array(_)) {
+            return Err(EnvelopeError {
+                id,
+                message: "无效的 JSON-RPC 请求",
+            });
+        }
+    }
+    Ok(ValidatedEnvelope {
+        method,
+        has_id,
+        id,
+        params,
+    })
+}
+
+fn is_legacy_batch_notification(value: &Value) -> bool {
+    match validate_envelope(value) {
+        Ok(envelope) => !envelope.has_id,
+        Err(_) => false,
+    }
+}
+
+fn raw_response_id(value: &Value) -> Value {
+    value
+        .as_object()
+        .and_then(|obj| obj.get("id"))
+        .filter(|id| id.is_string() || id.is_number())
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+fn snapshot_echo_source_bytes(snapshot: &crate::pgs::types::PgsJobSnapshot) -> usize {
+    let optional_len = |value: &Option<String>| value.as_deref().map_or(0, str::len);
+    snapshot
+        .id
+        .len()
+        .saturating_add(snapshot.file_name.len())
+        .saturating_add(snapshot.output_file_name.len())
+        .saturating_add(optional_len(&snapshot.fallback_font))
+        .saturating_add(optional_len(&snapshot.error))
+        .saturating_add(optional_len(&snapshot.error_code))
+        .saturating_add(optional_len(&snapshot.error_detail))
+}
+
+fn request_arg_string_len(args: Option<&Value>, key: &str) -> usize {
+    args.and_then(|args| args.get(key))
+        .and_then(Value::as_str)
+        .map_or(0, str::len)
+}
+
+fn is_write_tool_call(value: &Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("method").and_then(Value::as_str) != Some("tools/call")
+        || !obj
+            .get("id")
+            .is_some_and(|id| id.is_string() || id.is_number())
+    {
+        return false;
+    }
+    let Some(name) = obj
+        .get("params")
+        .and_then(Value::as_object)
+        .and_then(|params| params.get("name"))
+        .and_then(Value::as_str)
+    else {
+        return false;
+    };
+    tool_required_access(name) == Some(McpAccessMode::ReadWrite)
+}
+
+/// 若该请求是写工具调用，则返回其序列化 JSON-RPC 响应的保守最坏情况上界。
+///
+/// 必须在任何准入/副作用之前计算：把可能回显的用户字符串与固定结构预留统一乘以
+/// 双层 JSON 转义上界倍数，再加精确的原始 RPC `id` 序列化字节与信封开销。
+fn write_tool_response_bound(ctx: &McpContext, value: &Value) -> Option<usize> {
+    let obj = value.as_object()?;
+    if obj.get("jsonrpc").and_then(Value::as_str) != Some("2.0")
+        || obj.get("method").and_then(Value::as_str) != Some("tools/call")
+        || !obj
+            .get("id")
+            .is_some_and(|id| id.is_string() || id.is_number())
+    {
+        return None;
+    }
+    let params = obj.get("params")?.as_object()?;
+    let name = params.get("name").and_then(Value::as_str)?;
+    let args = params.get("arguments");
+
+    let source_bytes = match name {
+        "subtitle_pgs_create_job" => {
+            let fallback_len = request_arg_string_len(args, "fallbackFont");
+            let file_name_len = request_arg_string_len(args, "fileName")
+                .max(request_arg_string_len(args, "baseName"));
+            // 快照同时回显 `fileName = base_name + ".ass"` 与
+            // `outputFileName = base_name + ".sup"`。
+            let base_name_echo = file_name_len.saturating_add(4).saturating_mul(2);
+            fallback_len
+                .saturating_add(base_name_echo)
+                .saturating_add(PGS_JOB_ID_BOUND)
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_pgs_cancel_job" => {
+            let job_id = args.and_then(|args| args.get("id")).and_then(Value::as_str);
+            let snapshot_bytes = job_id
+                .and_then(|id| ctx.pgs.peek_job_readonly(id))
+                .map(|snapshot| snapshot_echo_source_bytes(&snapshot))
+                .unwrap_or(0);
+            job_id
+                .map_or(0, str::len)
+                .saturating_add(snapshot_bytes)
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_pgs_save_job_sup" => {
+            let job_id = args.and_then(|args| args.get("id")).and_then(Value::as_str);
+            let snapshot_bytes = job_id
+                .and_then(|id| ctx.pgs.peek_job_readonly(id))
+                .map(|snapshot| snapshot_echo_source_bytes(&snapshot))
+                .unwrap_or(0);
+            let data_dir_source = ctx
+                .paths
+                .data_dir
+                .to_string_lossy()
+                .len()
+                .saturating_mul(4)
+                .saturating_add(4096)
+                .saturating_add("/exports/".len())
+                .saturating_add(MAX_EXPORT_FILE_NAME_BYTES + 4);
+            job_id
+                .map_or(0, str::len)
+                .saturating_add(request_arg_string_len(args, "fileName"))
+                .saturating_add(snapshot_bytes)
+                .saturating_add(data_dir_source)
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        _ => return None,
+    };
+    if tool_required_access(name) != Some(McpAccessMode::ReadWrite) {
+        return None;
+    }
+
+    let id_bytes = serde_json::to_vec(&raw_response_id(value))
+        .map(|bytes| bytes.len())
+        .unwrap_or(usize::MAX);
+    Some(
+        source_bytes
+            .saturating_mul(JSON_IN_JSON_ESCAPE_MULTIPLIER)
+            .saturating_add(id_bytes)
+            .saturating_add(WRITE_TOOL_ENVELOPE_RESERVE),
+    )
+}
+
+fn batch_item_worst_error_len(value: &Value) -> usize {
+    if is_legacy_batch_notification(value) {
+        return 0;
+    }
+    let id = raw_response_id(value);
+    FILL_ERROR_MESSAGES
+        .iter()
+        .map(|message| {
+            let item = RpcItem::Error {
+                id: id.clone(),
+                code: -32603,
+                message: (*message).to_string(),
+            };
+            serialize_rpc_item_to_vec(&item, MAX_RESPONSE_BYTES)
+                .map(|bytes| bytes.len())
+                .unwrap_or(MAX_RESPONSE_BYTES)
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+fn append_batch_bytes(
+    writer: &mut BoundedJsonWriter,
+    wrote_any: &mut bool,
+    bytes: &[u8],
+    response_limit: usize,
+) -> bool {
+    if writer
+        .len()
+        .saturating_add(1)
+        .saturating_add(bytes.len())
+        .saturating_add(1)
+        > response_limit
+    {
+        return false;
+    }
+    let prefix = if *wrote_any { b"," } else { b"[" };
+    if writer.write_all(prefix).is_err() || writer.write_all(bytes).is_err() {
+        return false;
+    }
+    *wrote_any = true;
+    true
+}
+
+fn append_abort_errors(
+    writer: &mut BoundedJsonWriter,
+    wrote_any: &mut bool,
+    raw_items: &[Value],
+    message: &str,
+    response_limit: usize,
+) {
+    for raw in raw_items {
+        if is_legacy_batch_notification(raw) {
+            continue;
+        }
+        let id = raw_response_id(raw);
+        let item = RpcItem::Error {
+            id,
+            code: -32603,
+            message: message.to_string(),
+        };
+        if let Ok(bytes) = serialize_rpc_item_to_vec(&item, response_limit) {
+            if append_batch_bytes(writer, wrote_any, &bytes, response_limit) {
+                continue;
+            }
+        }
+        let fallback = RpcItem::Error {
+            id: Value::Null,
+            code: -32603,
+            message: message.to_string(),
+        };
+        let Ok(bytes) = serialize_rpc_item_to_vec(&fallback, response_limit) else {
+            break;
+        };
+        if !append_batch_bytes(writer, wrote_any, &bytes, response_limit) {
+            break;
+        }
+    }
 }
 
 /// 协议层内部错误响应（已序列化字节，供超时等基础设施错误复用）。
@@ -903,15 +1644,21 @@ where
 {
     control.check_active()?;
     let mut cancel_token = control.cancel.token();
+    #[cfg(test)]
+    if control.blocking_permits.available_permits() == 0 {
+        if let Some(hook) = &control.blocking_permits_wait_hook {
+            hook.notify_one();
+        }
+    }
     let permit = tokio::select! {
         biased;
-        _ = cancel_token.cancelled() => return Err(AbortReason::Cancelled),
+        _ = cancel_token.cancelled() => return Err(control.classify_cancel()),
         _ = tokio::time::sleep_until(control.deadline) => {
             control.cancel.cancel();
             return Err(AbortReason::Timeout);
         }
         res = control.blocking_permits.clone().acquire_owned() => {
-            res.map_err(|_| AbortReason::Cancelled)?
+            res.map_err(|_| control.classify_cancel())?
         }
     };
     let worker_token = control.cancel.token();
@@ -923,10 +1670,10 @@ where
     });
     tokio::select! {
         biased;
-        res = &mut handle => res.map_err(|_| AbortReason::Cancelled),
+        res = &mut handle => res.map_err(|_| control.classify_abort(AbortReason::Cancelled)),
         _ = cancel_token.cancelled() => {
             control.cancel.cancel();
-            Err(AbortReason::Cancelled)
+            Err(control.classify_cancel())
         }
         _ = tokio::time::sleep_until(control.deadline) => {
             control.cancel.cancel();
@@ -935,10 +1682,7 @@ where
     }
 }
 
-async fn await_with_control<T, Fut>(
-    control: &DispatchControl,
-    fut: Fut,
-) -> Result<T, AbortReason>
+async fn await_with_control<T, Fut>(control: &DispatchControl, fut: Fut) -> Result<T, AbortReason>
 where
     Fut: std::future::Future<Output = T>,
 {
@@ -947,7 +1691,7 @@ where
     tokio::select! {
         biased;
         output = fut => Ok(output),
-        _ = cancel_token.cancelled() => Err(AbortReason::Cancelled),
+        _ = cancel_token.cancelled() => Err(control.classify_cancel()),
         _ = tokio::time::sleep_until(control.deadline) => {
             control.cancel.cancel();
             Err(AbortReason::Timeout)
@@ -991,14 +1735,48 @@ async fn handle_json_rpc_inner(
 
     match value {
         Value::Array(items) => handle_batch(ctx, items, control, response_limit).await,
-        Value::Object(_) => match process_item(ctx, value, control).await {
-            Ok(Some(item)) => serialize_single_item_with_limit(&item, response_limit),
-            Ok(None) => RpcSerializedResponse {
-                status: 202,
-                body: None,
-            },
-            Err(reason) => internal_error_serialized_response(reason.message()),
-        },
+        Value::Object(_) => {
+            let response_id = raw_response_id(&value);
+            if control.fixed_access_mode == McpAccessMode::ReadWrite && is_write_tool_call(&value) {
+                if let Err(reason) = control.check_active() {
+                    return serialize_single_item_with_limit(
+                        &RpcItem::Error {
+                            id: response_id,
+                            code: -32603,
+                            message: control.classify_abort(reason).message().to_string(),
+                        },
+                        response_limit,
+                    );
+                }
+                if let Some(write_bound) = write_tool_response_bound(ctx, &value) {
+                    if write_bound > response_limit {
+                        return serialize_single_item_with_limit(
+                            &RpcItem::Error {
+                                id: response_id,
+                                code: -32603,
+                                message: RESPONSE_BUDGET_ERROR_MESSAGE.to_string(),
+                            },
+                            response_limit,
+                        );
+                    }
+                }
+            }
+            match process_item(ctx, &value, control, false).await {
+                Ok(Some(item)) => serialize_single_item_with_limit(&item, response_limit),
+                Ok(None) => RpcSerializedResponse {
+                    status: 202,
+                    body: None,
+                },
+                Err(reason) => serialize_single_item_with_limit(
+                    &RpcItem::Error {
+                        id: response_id,
+                        code: -32603,
+                        message: control.classify_abort(reason).message().to_string(),
+                    },
+                    response_limit,
+                ),
+            }
+        }
         _ => serialize_single_item_with_limit(
             &RpcItem::Error {
                 id: Value::Null,
@@ -1016,6 +1794,16 @@ async fn handle_batch(
     control: &DispatchControl,
     response_limit: usize,
 ) -> RpcSerializedResponse {
+    if control.protocol_version == McpProtocolVersion::V2025_06_18 {
+        return serialize_single_item_with_limit(
+            &RpcItem::Error {
+                id: Value::Null,
+                code: -32600,
+                message: "Invalid Request".to_string(),
+            },
+            response_limit,
+        );
+    }
     if items.is_empty() {
         return serialize_single_item_with_limit(
             &RpcItem::Error {
@@ -1037,88 +1825,184 @@ async fn handle_batch(
         );
     }
 
+    // 为当前条目之后的所有未处理条目预留最坏情况下的紧凑 -32603 错误信封与分隔符，
+    // 确保任何中途撤销/超限都不会丢弃已完成响应或产生半截 JSON。
+    let total = items.len();
+    let mut suffix_reserve = vec![0usize; total + 1];
+    for idx in (0..total).rev() {
+        let entry_reserve = if is_legacy_batch_notification(&items[idx]) {
+            0
+        } else {
+            1usize.saturating_add(batch_item_worst_error_len(&items[idx]))
+        };
+        suffix_reserve[idx] = suffix_reserve[idx + 1].saturating_add(entry_reserve);
+    }
+
     let mut writer = BoundedJsonWriter::new(response_limit);
     let mut wrote_any = false;
-    for item in items {
-        if let Err(reason) = control.check_active() {
-            return internal_error_serialized_response(reason.message());
+    let mut aborted = false;
+
+    for idx in 0..total {
+        let raw = &items[idx];
+        if is_legacy_batch_notification(raw) {
+            continue;
         }
-        let processed = match process_item(ctx, item, control).await {
+        let remaining_reserve = suffix_reserve[idx + 1];
+        if let Err(reason) = control.check_active() {
+            append_abort_errors(
+                &mut writer,
+                &mut wrote_any,
+                &items[idx..],
+                control.classify_abort(reason).message(),
+                response_limit,
+            );
+            aborted = true;
+            break;
+        }
+        if control.fixed_access_mode == McpAccessMode::ReadWrite {
+            if let Some(write_bound) = write_tool_response_bound(ctx, raw) {
+                let available = response_limit.saturating_sub(
+                    writer
+                        .len()
+                        .saturating_add(1)
+                        .saturating_add(1)
+                        .saturating_add(remaining_reserve),
+                );
+                if available < write_bound {
+                    append_abort_errors(
+                        &mut writer,
+                        &mut wrote_any,
+                        &items[idx..],
+                        RESPONSE_BUDGET_ERROR_MESSAGE,
+                        response_limit,
+                    );
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+
+        let processed = match process_item(ctx, raw, control, true).await {
             Ok(item) => item,
-            Err(reason) => return internal_error_serialized_response(reason.message()),
+            Err(reason) => {
+                append_abort_errors(
+                    &mut writer,
+                    &mut wrote_any,
+                    &items[idx..],
+                    control.classify_abort(reason).message(),
+                    response_limit,
+                );
+                aborted = true;
+                break;
+            }
         };
-        if let Some(response_item) = processed {
-            let prefix = if !wrote_any { b"[" } else { b"," };
-            wrote_any = true;
-            if writer.write_all(prefix).is_err()
-                || serialize_rpc_item_into(&mut writer, &response_item).is_err()
-            {
-                return budget_exceeded_serialized_response();
+        let Some(response_item) = processed else {
+            continue;
+        };
+        let available = response_limit.saturating_sub(
+            writer
+                .len()
+                .saturating_add(1)
+                .saturating_add(1)
+                .saturating_add(remaining_reserve),
+        );
+        match serialize_rpc_item_to_vec(&response_item, available) {
+            Ok(bytes)
+                if append_batch_bytes(&mut writer, &mut wrote_any, &bytes, response_limit) => {}
+            _ => {
+                append_abort_errors(
+                    &mut writer,
+                    &mut wrote_any,
+                    &items[idx..],
+                    RESPONSE_BUDGET_ERROR_MESSAGE,
+                    response_limit,
+                );
+                aborted = true;
+                break;
             }
         }
     }
+
     // 全通知 batch：202 空体；只要包含任意请求/错误项就写入闭合 `]` 并返回 200。
     if !wrote_any {
-        RpcSerializedResponse {
+        if aborted {
+            return serialize_single_item_with_limit(
+                &RpcItem::Error {
+                    id: Value::Null,
+                    code: -32603,
+                    message: RESPONSE_BUDGET_ERROR_MESSAGE.to_string(),
+                },
+                response_limit,
+            );
+        }
+        return RpcSerializedResponse {
             status: 202,
             body: None,
-        }
-    } else if writer.write_all(b"]").is_err() {
-        budget_exceeded_serialized_response()
-    } else {
-        RpcSerializedResponse {
-            status: 200,
-            body: Some(writer.into_inner()),
-        }
+        };
+    }
+    if writer.write_all(b"]").is_err() {
+        return budget_exceeded_serialized_response();
+    }
+    RpcSerializedResponse {
+        status: 200,
+        body: Some(writer.into_inner()),
     }
 }
 
 async fn process_item(
     ctx: &McpContext,
-    value: Value,
+    value: &Value,
     control: &DispatchControl,
+    legacy_batch: bool,
 ) -> Result<Option<RpcItem>, AbortReason> {
-    let Some(obj) = value.as_object() else {
-        return Ok(Some(RpcItem::Error {
-            id: Value::Null,
-            code: -32600,
-            message: "无效的 JSON-RPC 请求".to_string(),
-        }));
+    let envelope = match validate_envelope(value) {
+        Ok(envelope) => envelope,
+        Err(error) => {
+            return Ok(Some(RpcItem::Error {
+                id: error.id,
+                code: -32600,
+                message: error.message.to_string(),
+            }));
+        }
     };
+    let ValidatedEnvelope {
+        method,
+        has_id,
+        id,
+        params,
+    } = envelope;
 
-    let has_id = obj.contains_key("id");
-    let id = obj.get("id").cloned().unwrap_or(Value::Null);
-    if has_id && !(id.is_null() || id.is_string() || id.is_number()) {
-        return Ok(Some(RpcItem::Error {
-            id: Value::Null,
-            code: -32600,
-            message: "无效的请求 id".to_string(),
-        }));
-    }
-
-    let jsonrpc_ok = obj.get("jsonrpc").and_then(Value::as_str) == Some("2.0");
-    let method = obj.get("method").and_then(Value::as_str);
-    let (true, Some(method)) = (jsonrpc_ok, method) else {
-        return Ok(Some(RpcItem::Error {
-            id: if has_id { id } else { Value::Null },
-            code: -32600,
-            message: "无效的 JSON-RPC 请求".to_string(),
-        }));
-    };
-    if method.is_empty() {
-        return Ok(Some(RpcItem::Error {
-            id: if has_id { id } else { Value::Null },
-            code: -32600,
-            message: "无效的 JSON-RPC 请求".to_string(),
-        }));
-    }
-
-    // 任意不带 id 的通知（含 notifications/initialized）均不产生响应体。
-    if !has_id {
+    if matches!(
+        method,
+        "notifications/initialized" | "notifications/cancelled"
+    ) {
+        if has_id {
+            return Ok(Some(RpcItem::Error {
+                id,
+                code: -32600,
+                message: "通知不允许携带 id".to_string(),
+            }));
+        }
         return Ok(None);
     }
 
-    let params = obj.get("params").cloned().unwrap_or(Value::Null);
+    if !has_id {
+        if legacy_batch {
+            // 兼容旧版 2025-03-26 batch 历史行为：结构合法的无 id 条目按通知跳过。
+            return Ok(None);
+        }
+        if matches!(method, "initialize" | "ping" | "tools/list" | "tools/call") {
+            return Ok(Some(RpcItem::Error {
+                id: Value::Null,
+                code: -32600,
+                message: "请求缺少 id".to_string(),
+            }));
+        }
+        return Ok(None);
+    }
+
+    control.check_active()?;
+    let params = params.cloned().unwrap_or(Value::Null);
     match dispatch(ctx, method, params, control).await? {
         Ok(outcome) => Ok(Some(RpcItem::Result { id, outcome })),
         Err(error) => Ok(Some(RpcItem::Error {
@@ -1161,44 +2045,68 @@ async fn dispatch(
         "tools/call" => call_tool(ctx, params, control)
             .await
             .map(|res| res.map(DispatchOutcome::Tool)),
-        _ => Ok(Err(RpcError::method_not_found(format!("未知方法：{method}")))),
+        _ => Ok(Err(RpcError::method_not_found(format!(
+            "未知方法：{method}"
+        )))),
     }
 }
 
-/// 本服务固定实现为 Streamable HTTP `2025-03-26`，初始化成功后始终返回该版本。
+/// 协商 MCP 协议版本：请求 `2025-03-26` 时保持旧版本，其余有效请求升级到 `2025-06-18`。
 fn initialize(ctx: &McpContext, params: Value) -> Result<Value, RpcError> {
     let Some(obj) = params.as_object() else {
         return Err(RpcError::invalid_params("initialize 参数必须是对象"));
     };
-    if !matches!(obj.get("protocolVersion"), Some(Value::String(_))) {
+    let requested = obj
+        .get("protocolVersion")
+        .and_then(Value::as_str)
+        .filter(|version| !version.trim().is_empty())
+        .ok_or_else(|| RpcError::invalid_params("initialize 缺少非空字符串 protocolVersion"))?;
+    let Some(capabilities) = obj.get("capabilities") else {
         return Err(RpcError::invalid_params(
-            "initialize 缺少字符串 protocolVersion",
+            "initialize 缺少必填对象 capabilities",
+        ));
+    };
+    if !capabilities.is_object() {
+        return Err(RpcError::invalid_params(
+            "initialize.capabilities 必须是对象",
         ));
     }
-    if let Some(capabilities) = obj.get("capabilities") {
-        if !capabilities.is_object() {
-            return Err(RpcError::invalid_params(
-                "initialize.capabilities 必须是对象",
-            ));
-        }
+    let Some(client_info) = obj.get("clientInfo") else {
+        return Err(RpcError::invalid_params(
+            "initialize 缺少必填对象 clientInfo",
+        ));
+    };
+    let Some(client_obj) = client_info.as_object() else {
+        return Err(RpcError::invalid_params("initialize.clientInfo 必须是对象"));
+    };
+    let Some(name) = client_obj.get("name") else {
+        return Err(RpcError::invalid_params(
+            "initialize.clientInfo 缺少必填非空字符串 name",
+        ));
+    };
+    if !name.as_str().is_some_and(|text| !text.trim().is_empty()) {
+        return Err(RpcError::invalid_params(
+            "initialize.clientInfo.name 必须是非空字符串",
+        ));
     }
-    if let Some(client_info) = obj.get("clientInfo") {
-        let Some(client_obj) = client_info.as_object() else {
-            return Err(RpcError::invalid_params("initialize.clientInfo 必须是对象"));
-        };
-        for key in ["name", "version"] {
-            if let Some(value) = client_obj.get(key) {
-                if !value.is_string() {
-                    return Err(RpcError::invalid_params(format!(
-                        "initialize.clientInfo.{key} 必须是字符串"
-                    )));
-                }
-            }
-        }
+    let Some(version) = client_obj.get("version") else {
+        return Err(RpcError::invalid_params(
+            "initialize.clientInfo 缺少必填字符串 version",
+        ));
+    };
+    if !version.is_string() {
+        return Err(RpcError::invalid_params(
+            "initialize.clientInfo.version 必须是字符串",
+        ));
     }
 
+    let negotiated = if requested == LEGACY_PROTOCOL_VERSION {
+        LEGACY_PROTOCOL_VERSION
+    } else {
+        PROTOCOL_VERSION
+    };
     Ok(json!({
-        "protocolVersion": PROTOCOL_VERSION,
+        "protocolVersion": negotiated,
         "capabilities": {
             "tools": {
                 "listChanged": false
@@ -1229,6 +2137,17 @@ async fn call_tool(
         Some(_) => return Ok(Err(RpcError::invalid_params("arguments 必须是对象"))),
     };
 
+    let Some(required_access) = tool_required_access(name) else {
+        return Ok(Err(RpcError::invalid_params(format!("未知工具：{name}"))));
+    };
+    if required_access == McpAccessMode::ReadWrite
+        && control.fixed_access_mode == McpAccessMode::ReadOnly
+    {
+        return Ok(Ok(ToolOutcome::Error(format!(
+            "只读模式（read-only）禁止调用写入/控制类工具：{name}"
+        ))));
+    }
+
     match name {
         "subtitle_app_info" => {
             if let Err(err) = ensure_no_arguments(name, &arguments) {
@@ -1254,7 +2173,7 @@ async fn call_tool(
         "subtitle_pgs_check_fonts" => tool_pgs_check_fonts(ctx, &arguments, control).await,
         "subtitle_pgs_create_job" => tool_pgs_create_job(ctx, &arguments, control).await,
         "subtitle_pgs_get_job" => Ok(tool_pgs_get_job(ctx, &arguments)),
-        "subtitle_pgs_cancel_job" => Ok(tool_pgs_cancel_job(ctx, &arguments)),
+        "subtitle_pgs_cancel_job" => tool_pgs_cancel_job(ctx, &arguments, control),
         "subtitle_pgs_save_job_sup" => tool_pgs_save_job_sup(ctx, &arguments, control).await,
         _ => Ok(Err(RpcError::invalid_params(format!("未知工具：{name}")))),
     }
@@ -1307,7 +2226,9 @@ fn optional_bool_arg(args: &Value, name: &str) -> Result<bool, RpcError> {
     match obj.get(name) {
         None | Some(Value::Null) => Ok(false),
         Some(Value::Bool(value)) => Ok(*value),
-        Some(_) => Err(RpcError::invalid_params(format!("参数 {name} 必须是布尔值"))),
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "参数 {name} 必须是布尔值"
+        ))),
     }
 }
 
@@ -1335,10 +2256,8 @@ async fn tool_list_fonts(
     control: &DispatchControl,
 ) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
     let paths = ctx.paths.clone();
-    let catalog = run_blocking_with_control(control, move |_token, _deadline| {
-        list_app_fonts(&paths)
-    })
-    .await?;
+    let catalog =
+        run_blocking_with_control(control, move |_token, _deadline| list_app_fonts(&paths)).await?;
     Ok(to_json(catalog).map(ToolOutcome::SuccessJson))
 }
 
@@ -1361,10 +2280,9 @@ async fn tool_clean_srt(
             }
         },
     };
-    let result = run_blocking_with_control(control, move |_token, _deadline| {
-        clean_srt(&srt, &options)
-    })
-    .await?;
+    let result =
+        run_blocking_with_control(control, move |_token, _deadline| clean_srt(&srt, &options))
+            .await?;
     Ok(to_json(result).map(ToolOutcome::SuccessJson))
 }
 
@@ -1387,10 +2305,9 @@ async fn tool_srt_to_ass(
             }
         },
     };
-    let result = run_blocking_with_control(control, move |_token, _deadline| {
-        srt_to_ass(&srt, &options)
-    })
-    .await?;
+    let result =
+        run_blocking_with_control(control, move |_token, _deadline| srt_to_ass(&srt, &options))
+            .await?;
     Ok(to_json(result).map(ToolOutcome::SuccessJson))
 }
 
@@ -1486,7 +2403,11 @@ async fn tool_pgs_create_job(
             .default_engine
         {
             Some(engine) => engine,
-            None => return Ok(Ok(ToolOutcome::Error("没有可用的 PGS 渲染引擎".to_string()))),
+            None => {
+                return Ok(Ok(ToolOutcome::Error(
+                    "没有可用的 PGS 渲染引擎".to_string(),
+                )))
+            }
         },
     };
 
@@ -1505,6 +2426,9 @@ async fn tool_pgs_create_job(
         fps,
         fallback_font,
     };
+    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
     match ctx.pgs.create_job(input) {
         Ok(snapshot) => Ok(to_json(snapshot).map(ToolOutcome::SuccessJson)),
         Err(error) => Ok(Ok(ToolOutcome::Error(format_pgs_error(&error)))),
@@ -1519,13 +2443,24 @@ fn tool_pgs_get_job(ctx: &McpContext, args: &Value) -> Result<ToolOutcome, RpcEr
     }
 }
 
-fn tool_pgs_cancel_job(ctx: &McpContext, args: &Value) -> Result<ToolOutcome, RpcError> {
-    let id = required_string_arg(args, &["id"])?;
-    match ctx.pgs.cancel_job(&id) {
-        PgsCancelResult::Ok(snapshot) => Ok(ToolOutcome::SuccessJson(to_json(snapshot)?)),
+fn tool_pgs_cancel_job(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let id = match required_string_arg(args, &["id"]) {
+        Ok(id) => id,
+        Err(err) => return Ok(Err(err)),
+    };
+    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
+    let outcome = match ctx.pgs.cancel_job(&id) {
+        PgsCancelResult::Ok(snapshot) => to_json(snapshot).map(ToolOutcome::SuccessJson),
         PgsCancelResult::Terminal(_) => Ok(ToolOutcome::Error("任务已结束，无法取消".to_string())),
         PgsCancelResult::NotFound => Ok(ToolOutcome::Error("任务不存在或已过期".to_string())),
-    }
+    };
+    Ok(outcome)
 }
 
 async fn tool_pgs_save_job_sup(
@@ -1554,10 +2489,15 @@ async fn tool_pgs_save_job_sup(
         Err(err) => return Ok(Err(err)),
     };
 
+    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
+
     let gate = CommitGate::new();
     control.cancel.register_commit(&gate);
     let gate_worker = Arc::clone(&gate);
     let ctx_clone = ctx.clone();
+    let control_worker = control.clone();
 
     match run_blocking_with_control(control, move |token, deadline| {
         export_job_sup_controlled(
@@ -1568,22 +2508,28 @@ async fn tool_pgs_save_job_sup(
             &token,
             deadline,
             &gate_worker,
+            &control_worker,
         )
     })
     .await
     {
         Ok(Ok(payload)) => Ok(Ok(ToolOutcome::SuccessJson(payload))),
         Ok(Err(ExportStepError::Message(message))) => Ok(Ok(ToolOutcome::Error(message))),
+        Ok(Err(ExportStepError::Unauthorized)) => Err(AbortReason::Unauthorized),
+        Ok(Err(ExportStepError::Timeout)) => {
+            let _ = gate.cancel_or_wait_result().await;
+            Err(control.classify_abort(AbortReason::Timeout))
+        }
         Ok(Err(ExportStepError::Cancelled)) => match gate.cancel_or_wait_result().await {
             Some(ExportCommitOutcome::Ok(payload)) => Ok(Ok(ToolOutcome::SuccessJson(payload))),
             Some(ExportCommitOutcome::Err(message)) => Ok(Ok(ToolOutcome::Error(message))),
-            None => Err(AbortReason::Cancelled),
+            None => Err(control.classify_abort(AbortReason::Cancelled)),
         },
         Err(abort_reason) => match gate.cancel_or_wait_result().await {
             // 若提交在取消/超时发生前已获准，必须跟踪并返回其真实结果，不得误报已取消。
             Some(ExportCommitOutcome::Ok(payload)) => Ok(Ok(ToolOutcome::SuccessJson(payload))),
             Some(ExportCommitOutcome::Err(message)) => Ok(Ok(ToolOutcome::Error(message))),
-            None => Err(abort_reason),
+            None => Err(control.classify_abort(abort_reason)),
         },
     }
 }
@@ -1746,7 +2692,10 @@ async fn tool_pgs_normalize_ass(
                 })
             })
             .collect();
-        let section_names: Vec<&str> = sections.iter().map(|section| section.name.as_str()).collect();
+        let section_names: Vec<&str> = sections
+            .iter()
+            .map(|section| section.name.as_str())
+            .collect();
         if token.is_cancelled() || StdInstant::now() >= deadline {
             return Err(AbortReason::Cancelled);
         }
@@ -1832,7 +2781,12 @@ fn validate_export_file_name(raw: &str) -> Result<String, String> {
     if raw.len() > MAX_EXPORT_FILE_NAME_BYTES {
         return Err("文件名非法：文件名过长".to_string());
     }
-    let reserved_stem = raw.split('.').next().unwrap_or("").trim().to_ascii_uppercase();
+    let reserved_stem = raw
+        .split('.')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
     if is_windows_reserved_name(&reserved_stem) {
         return Err("文件名非法：不允许使用 Windows 保留文件名".to_string());
     }
@@ -1905,7 +2859,7 @@ fn is_symlink_or_reparse(metadata: &Metadata) -> bool {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 struct FileIdentity {
     dev: u64,
     ino: u64,
@@ -1920,8 +2874,7 @@ mod unix_exports {
     use std::os::unix::io::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 
     fn path_to_cstring(path: &Path, label: &str) -> Result<CString, String> {
-        CString::new(path.as_os_str().as_bytes())
-            .map_err(|_| format!("{label} 包含非法 NUL 字节"))
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| format!("{label} 包含非法 NUL 字节"))
     }
 
     fn name_to_cstring(name: &str, label: &str) -> Result<CString, String> {
@@ -2074,6 +3027,38 @@ mod unix_exports {
             &self.root
         }
 
+        pub(super) fn open_existing(
+            exports_dir: &Path,
+            data_dir: &Path,
+        ) -> Result<Option<Self>, String> {
+            match std::fs::symlink_metadata(exports_dir) {
+                Ok(_) => Self::open(exports_dir, data_dir).map(Some),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("检查 exports 目录失败：{error}")),
+            }
+        }
+
+        pub(super) fn open_staging_dir(data_dir: &Path) -> Result<Self, String> {
+            let data_root = std::fs::canonicalize(data_dir)
+                .map_err(|error| format!("解析数据目录失败：{error}"))?;
+            Self::open(&data_root, &data_root)
+        }
+
+        pub(super) fn ensure_and_open(exports_dir: &Path, data_dir: &Path) -> Result<Self, String> {
+            match std::fs::create_dir(exports_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("创建 exports 目录失败：{error}")),
+            }
+            Self::open(exports_dir, data_dir)
+        }
+
+        fn sync_dir(&self) {
+            unsafe {
+                libc::fsync(self.dir_fd.as_raw_fd());
+            }
+        }
+
         pub(super) fn verify_still_same_dir(&self) -> Result<(), String> {
             let (_cur_fd, cur_id) = open_dir_nofollow(&self.exports_dir)?;
             if cur_id != self.dir_id {
@@ -2102,9 +3087,7 @@ mod unix_exports {
                         return Err("目标路径不是普通文件，拒绝写入".to_string());
                     }
                     if !allow_existing {
-                        return Err(
-                            "目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string()
-                        );
+                        return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
                     }
                     Ok(())
                 }
@@ -2124,7 +3107,11 @@ mod unix_exports {
                 libc::openat(
                     self.dir_fd.as_raw_fd(),
                     c_name.as_ptr(),
-                    libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                    libc::O_WRONLY
+                        | libc::O_CREAT
+                        | libc::O_EXCL
+                        | libc::O_NOFOLLOW
+                        | libc::O_CLOEXEC,
                     0o600,
                 )
             };
@@ -2153,10 +3140,7 @@ mod unix_exports {
             Ok((file, guard))
         }
 
-        pub(super) fn verify_temp_entry(
-            &self,
-            guard: &TempExportGuard<'_>,
-        ) -> Result<(), String> {
+        pub(super) fn verify_temp_entry(&self, guard: &TempExportGuard<'_>) -> Result<(), String> {
             match fstatat_no_follow(self.dir_fd.as_raw_fd(), &guard.c_name) {
                 Ok(Some(st)) => {
                     if is_symlink_stat(&st) || !is_regular_stat(&st) {
@@ -2172,8 +3156,9 @@ mod unix_exports {
             }
         }
 
-        pub(super) fn publish_overwrite(
+        pub(super) fn publish_overwrite_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             mut guard: TempExportGuard<'_>,
             target_name: &str,
@@ -2183,7 +3168,7 @@ mod unix_exports {
                 libc::renameat(
                     self.dir_fd.as_raw_fd(),
                     guard.c_name.as_ptr(),
-                    self.dir_fd.as_raw_fd(),
+                    target_dir.dir_fd.as_raw_fd(),
                     c_target.as_ptr(),
                 )
             };
@@ -2194,7 +3179,8 @@ mod unix_exports {
             }
             guard.armed = false;
             drop(file);
-            match fstatat_no_follow(self.dir_fd.as_raw_fd(), &c_target) {
+            target_dir.sync_dir();
+            match fstatat_no_follow(target_dir.dir_fd.as_raw_fd(), &c_target) {
                 Ok(Some(st)) if is_regular_stat(&st) && stat_identity(&st) == guard.file_id => {
                     Ok(())
                 }
@@ -2204,8 +3190,9 @@ mod unix_exports {
             }
         }
 
-        pub(super) fn publish_create_new(
+        pub(super) fn publish_create_new_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             guard: TempExportGuard<'_>,
             target_name: &str,
@@ -2216,17 +3203,16 @@ mod unix_exports {
                 libc::linkat(
                     self.dir_fd.as_raw_fd(),
                     guard.c_name.as_ptr(),
-                    self.dir_fd.as_raw_fd(),
+                    target_dir.dir_fd.as_raw_fd(),
                     c_target.as_ptr(),
                     0,
                 )
             };
             if rc == 0 {
                 drop(file);
-                return match fstatat_no_follow(self.dir_fd.as_raw_fd(), &c_target) {
-                    Ok(Some(st))
-                        if is_regular_stat(&st) && stat_identity(&st) == guard.file_id =>
-                    {
+                target_dir.sync_dir();
+                return match fstatat_no_follow(target_dir.dir_fd.as_raw_fd(), &c_target) {
+                    Ok(Some(st)) if is_regular_stat(&st) && stat_identity(&st) == guard.file_id => {
                         // guard 析构时负责核对 inode 后清理临时名
                         Ok(())
                     }
@@ -2240,7 +3226,7 @@ mod unix_exports {
                 drop(file);
                 return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
             }
-            // 对不支持硬链接的文件系统回退到在已验证 dir_fd 上原子 O_CREAT | O_EXCL 写入。
+            // 对不支持硬链接的文件系统回退到在已验证 target_dir.dir_fd 上原子 O_CREAT | O_EXCL 写入。
             let raw_err = err.raw_os_error();
             if raw_err == Some(libc::EPERM)
                 || raw_err == Some(libc::ENOTSUP)
@@ -2250,7 +3236,7 @@ mod unix_exports {
                 drop(file);
                 let fd = unsafe {
                     libc::openat(
-                        self.dir_fd.as_raw_fd(),
+                        target_dir.dir_fd.as_raw_fd(),
                         c_target.as_ptr(),
                         libc::O_WRONLY
                             | libc::O_CREAT
@@ -2263,9 +3249,7 @@ mod unix_exports {
                 if fd < 0 {
                     let open_err = std::io::Error::last_os_error();
                     if open_err.kind() == std::io::ErrorKind::AlreadyExists {
-                        return Err(
-                            "目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string()
-                        );
+                        return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
                     }
                     return Err(format!("创建导出文件失败：{open_err}"));
                 }
@@ -2273,7 +3257,7 @@ mod unix_exports {
                 let st = fstat_fd(target_file.as_raw_fd(), "导出文件")?;
                 let target_id = stat_identity(&st);
                 let target_guard = TempExportGuard {
-                    dir: self,
+                    dir: target_dir,
                     c_name: c_target,
                     file_id: target_id,
                     armed: true,
@@ -2287,6 +3271,7 @@ mod unix_exports {
                 target_file
                     .sync_all()
                     .map_err(|error| format!("同步 .sup 文件失败：{error}"))?;
+                target_dir.sync_dir();
                 // 目标写入成功，解除 target_guard 清理，保留 temp guard 清理临时文件。
                 let mut target_guard = target_guard;
                 target_guard.armed = false;
@@ -2309,12 +3294,12 @@ mod windows_exports {
         GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_COLLISION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-        DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-        FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO,
-        FILE_RENAME_INFO_0, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
-        FileDispositionInfo, FileRenameInfo, SYNCHRONIZE,
+        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
+        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
+        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
     };
 
     const FILE_CREATE: u32 = 2;
@@ -2369,14 +3354,17 @@ mod windows_exports {
         fn RtlNtStatusToDosError(status: i32) -> u32;
     }
 
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    struct WinFileIdentity {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(super) struct WinFileIdentity {
         volume_serial: u32,
         index_high: u32,
         index_low: u32,
     }
 
-    fn query_handle_info(handle: HANDLE, label: &str) -> Result<BY_HANDLE_FILE_INFORMATION, String> {
+    fn query_handle_info(
+        handle: HANDLE,
+        label: &str,
+    ) -> Result<BY_HANDLE_FILE_INFORMATION, String> {
         let mut info = BY_HANDLE_FILE_INFORMATION::default();
         let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
         if ok == 0 {
@@ -2505,6 +3493,32 @@ mod windows_exports {
             &self.root
         }
 
+        pub(super) fn open_existing(
+            exports_dir: &Path,
+            data_dir: &Path,
+        ) -> Result<Option<Self>, String> {
+            match std::fs::symlink_metadata(exports_dir) {
+                Ok(_) => Self::open(exports_dir, data_dir).map(Some),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("检查 exports 目录失败：{error}")),
+            }
+        }
+
+        pub(super) fn open_staging_dir(data_dir: &Path) -> Result<Self, String> {
+            let data_root = std::fs::canonicalize(data_dir)
+                .map_err(|error| format!("解析数据目录失败：{error}"))?;
+            Self::open(&data_root, &data_root)
+        }
+
+        pub(super) fn ensure_and_open(exports_dir: &Path, data_dir: &Path) -> Result<Self, String> {
+            match std::fs::create_dir(exports_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("创建 exports 目录失败：{error}")),
+            }
+            Self::open(exports_dir, data_dir)
+        }
+
         pub(super) fn verify_still_same_dir(&self) -> Result<(), String> {
             let (_cur_handle, cur_id) = open_dir_no_reparse(&self.exports_dir)?;
             if cur_id != self.dir_id {
@@ -2533,9 +3547,7 @@ mod windows_exports {
                         return Err("目标路径不是普通文件，拒绝写入".to_string());
                     }
                     if !allow_existing {
-                        return Err(
-                            "目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string()
-                        );
+                        return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
                     }
                     Ok(())
                 }
@@ -2614,7 +3626,8 @@ mod windows_exports {
                 return Err("创建导出临时文件失败：返回空句柄".to_string());
             }
             let file = unsafe { File::from_raw_handle(raw_handle as RawHandle) };
-            let info = match query_handle_info(file.as_raw_handle() as HANDLE, "导出临时文件") {
+            let info = match query_handle_info(file.as_raw_handle() as HANDLE, "导出临时文件")
+            {
                 Ok(info) => info,
                 Err(err) => {
                     let _ = mark_handle_for_deletion(file.as_raw_handle() as HANDLE);
@@ -2646,8 +3659,7 @@ mod windows_exports {
             let Some(cleanup_file) = guard.cleanup_handle.as_ref() else {
                 return Err("导出临时文件句柄不可用".to_string());
             };
-            let info =
-                query_handle_info(cleanup_file.as_raw_handle() as HANDLE, "导出临时文件")?;
+            let info = query_handle_info(cleanup_file.as_raw_handle() as HANDLE, "导出临时文件")?;
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                 || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
             {
@@ -2701,14 +3713,16 @@ mod windows_exports {
             }
         }
 
-        pub(super) fn publish_overwrite(
+        pub(super) fn publish_overwrite_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             mut guard: TempExportGuard,
             target_name: &str,
         ) -> Result<(), String> {
             self.verify_temp_entry(&guard)?;
-            self.rename_handle_to_target(&file, target_name, true)
+            target_dir
+                .rename_handle_to_target(&file, target_name, true)
                 .map_err(|error| format!("替换导出文件失败：{error}"))?;
             let info = query_handle_info(file.as_raw_handle() as HANDLE, "最终导出文件")?;
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -2723,18 +3737,18 @@ mod windows_exports {
             Ok(())
         }
 
-        pub(super) fn publish_create_new(
+        pub(super) fn publish_create_new_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             mut guard: TempExportGuard,
             target_name: &str,
             _bytes: &[u8],
         ) -> Result<(), String> {
             self.verify_temp_entry(&guard)?;
-            match self.rename_handle_to_target(&file, target_name, false) {
+            match target_dir.rename_handle_to_target(&file, target_name, false) {
                 Ok(()) => {
-                    let info =
-                        query_handle_info(file.as_raw_handle() as HANDLE, "最终导出文件")?;
+                    let info = query_handle_info(file.as_raw_handle() as HANDLE, "最终导出文件")?;
                     if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
                         || info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0
                         || identity_from_info(&info) != guard.file_id
@@ -2825,6 +3839,32 @@ mod fallback_exports {
             &self.root
         }
 
+        pub(super) fn open_existing(
+            exports_dir: &Path,
+            data_dir: &Path,
+        ) -> Result<Option<Self>, String> {
+            match std::fs::symlink_metadata(exports_dir) {
+                Ok(_) => Self::open(exports_dir, data_dir).map(Some),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(format!("检查 exports 目录失败：{error}")),
+            }
+        }
+
+        pub(super) fn open_staging_dir(data_dir: &Path) -> Result<Self, String> {
+            let data_root = std::fs::canonicalize(data_dir)
+                .map_err(|error| format!("解析数据目录失败：{error}"))?;
+            Self::open(&data_root, &data_root)
+        }
+
+        pub(super) fn ensure_and_open(exports_dir: &Path, data_dir: &Path) -> Result<Self, String> {
+            match std::fs::create_dir(exports_dir) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(format!("创建 exports 目录失败：{error}")),
+            }
+            Self::open(exports_dir, data_dir)
+        }
+
         pub(super) fn verify_still_same_dir(&self) -> Result<(), String> {
             let _handle = open_dir_no_reparse(&self.exports_dir)?;
             let canonical = std::fs::canonicalize(&self.exports_dir)
@@ -2850,9 +3890,7 @@ mod fallback_exports {
                         return Err("目标路径不是普通文件，拒绝写入".to_string());
                     }
                     if !allow_existing {
-                        return Err(
-                            "目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string()
-                        );
+                        return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
                     }
                     Ok(())
                 }
@@ -2890,30 +3928,32 @@ mod fallback_exports {
             Ok(())
         }
 
-        pub(super) fn publish_overwrite(
+        pub(super) fn publish_overwrite_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             mut guard: TempExportGuard,
             target_name: &str,
         ) -> Result<(), String> {
             drop(file);
             self.verify_temp_entry(&guard)?;
-            let target = self.root.join(target_name);
+            let target = target_dir.root().join(target_name);
             std::fs::rename(&guard.path, &target)
                 .map_err(|error| format!("替换导出文件失败：{error}"))?;
             guard.armed = false;
             Ok(())
         }
 
-        pub(super) fn publish_create_new(
+        pub(super) fn publish_create_new_into(
             &self,
+            target_dir: &VerifiedExportsDir,
             file: File,
             guard: TempExportGuard,
             target_name: &str,
             bytes: &[u8],
         ) -> Result<(), String> {
             drop(file);
-            let target = self.root.join(target_name);
+            let target = target_dir.root().join(target_name);
             match std::fs::hard_link(&guard.path, &target) {
                 Ok(()) => Ok(()),
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
@@ -2952,15 +3992,17 @@ mod fallback_exports {
     }
 }
 
+#[cfg(not(any(unix, windows)))]
+use fallback_exports::VerifiedExportsDir;
 #[cfg(unix)]
 use unix_exports::VerifiedExportsDir;
 #[cfg(windows)]
 use windows_exports::VerifiedExportsDir;
-#[cfg(not(any(unix, windows)))]
-use fallback_exports::VerifiedExportsDir;
 
-/// 将已完成任务的 `.sup` 安全导出到 `<data_dir>/exports/`，
-/// 把创建、提交与清理全部锚定在经校验的目录句柄上，并与取消/超时门控同步互斥。
+/// 将已完成任务的 `.sup` 安全导出到 `<data_dir>/exports/`：
+/// - 若 `exports/` 已存在，在已校验目录句柄内独占暂存并在提交前复核目录身份；
+/// - 若 `exports/` 尚不存在，先在同文件系统的 `data_dir` 内独占暂存，直到通过 `CommitGate`
+///   准入（`Pending -> Committing`）后才创建 `exports/` 并原子发布，彻底消除未提交撤销的删目录 TOCTOU。
 fn export_job_sup_controlled(
     ctx: &McpContext,
     id: &str,
@@ -2969,6 +4011,7 @@ fn export_job_sup_controlled(
     token: &CancelToken,
     deadline: StdInstant,
     commit_gate: &CommitGate,
+    control: &DispatchControl,
 ) -> Result<Value, ExportStepError> {
     if token.is_cancelled() || StdInstant::now() >= deadline {
         return Err(ExportStepError::Cancelled);
@@ -2976,12 +4019,18 @@ fn export_job_sup_controlled(
 
     let (default_file_name, bytes) = match ctx.pgs.read_job_sup(id) {
         SupReadResult::Ok { file_name, bytes } => (file_name, bytes),
-        SupReadResult::NotFound => return Err(ExportStepError::Message("任务不存在或已过期".to_string())),
+        SupReadResult::NotFound => {
+            return Err(ExportStepError::Message("任务不存在或已过期".to_string()))
+        }
         SupReadResult::NotReady(_) => {
-            return Err(ExportStepError::Message("任务尚未完成，无法导出 .sup".to_string()));
+            return Err(ExportStepError::Message(
+                "任务尚未完成，无法导出 .sup".to_string(),
+            ));
         }
         SupReadResult::Expired(_) => {
-            return Err(ExportStepError::Message("产物文件已过期或被清理，请重新渲染".to_string()));
+            return Err(ExportStepError::Message(
+                "产物文件已过期或被清理，请重新渲染".to_string(),
+            ));
         }
     };
 
@@ -2989,13 +4038,28 @@ fn export_job_sup_controlled(
     let file_name = validate_export_file_name(raw_name).map_err(ExportStepError::Message)?;
 
     let exports_dir = ctx.paths.data_dir.join(EXPORTS_DIR_NAME);
-    std::fs::create_dir_all(&exports_dir)
-        .map_err(|error| ExportStepError::Message(format!("创建 exports 目录失败：{error}")))?;
+    std::fs::create_dir_all(&ctx.paths.data_dir)
+        .map_err(|error| ExportStepError::Message(format!("创建数据目录失败：{error}")))?;
 
-    let dir = VerifiedExportsDir::open(&exports_dir, &ctx.paths.data_dir)
-        .map_err(ExportStepError::Message)?;
-    dir.verify_target_slot(&file_name, overwrite)
-        .map_err(ExportStepError::Message)?;
+    let (existing_exports_dir, staging_dir) =
+        match VerifiedExportsDir::open_existing(&exports_dir, &ctx.paths.data_dir)
+            .map_err(ExportStepError::Message)?
+        {
+            Some(dir) => {
+                dir.verify_target_slot(&file_name, overwrite)
+                    .map_err(ExportStepError::Message)?;
+                (Some(dir), None)
+            }
+            None => {
+                let staging = VerifiedExportsDir::open_staging_dir(&ctx.paths.data_dir)
+                    .map_err(ExportStepError::Message)?;
+                (None, Some(staging))
+            }
+        };
+    let stage_root = existing_exports_dir
+        .as_ref()
+        .or(staging_dir.as_ref())
+        .expect("stage root is initialized");
 
     #[cfg(test)]
     let test_hooks = get_export_test_hooks(id);
@@ -3008,7 +4072,7 @@ fn export_job_sup_controlled(
     #[cfg(not(test))]
     let temp_name = format!(".export-{}.tmp", uuid::Uuid::new_v4());
 
-    let (mut file, temp_guard) = dir
+    let (mut file, temp_guard) = stage_root
         .create_temp_file(&temp_name)
         .map_err(ExportStepError::Message)?;
 
@@ -3029,20 +4093,41 @@ fn export_job_sup_controlled(
     }
 
     // 提交前文件系统一致性校验放在 `CommitGate` 互斥锁之外，避免慢 I/O 阻塞超时/停服取消。
-    dir.verify_still_same_dir()
-        .map_err(ExportStepError::Message)?;
+    if let Some(dir) = existing_exports_dir.as_ref() {
+        dir.verify_still_same_dir()
+            .map_err(ExportStepError::Message)?;
+    } else if let Some(external_dir) =
+        VerifiedExportsDir::open_existing(&exports_dir, &ctx.paths.data_dir)
+            .map_err(ExportStepError::Message)?
+    {
+        external_dir
+            .verify_target_slot(&file_name, overwrite)
+            .map_err(ExportStepError::Message)?;
+    }
     #[cfg(test)]
     if let Some(hooks) = test_hooks.as_ref() {
         if let Some(during_precheck) = hooks.during_precheck.as_ref() {
             during_precheck(&exports_dir);
         }
     }
-    dir.verify_temp_entry(&temp_guard)
+    stage_root
+        .verify_temp_entry(&temp_guard)
         .map_err(ExportStepError::Message)?;
-    dir.verify_target_slot(&file_name, overwrite)
-        .map_err(ExportStepError::Message)?;
+    if let Some(dir) = existing_exports_dir.as_ref() {
+        dir.verify_target_slot(&file_name, overwrite)
+            .map_err(ExportStepError::Message)?;
+    }
 
-    let mut commit_guard = commit_gate.try_begin_commit(Some(deadline))?;
+    let mut commit_guard = match control
+        .try_admit_side_effect(McpAccessMode::ReadWrite, Some(commit_gate))
+    {
+        Ok(Some(guard)) => guard,
+        Ok(None) => return Err(ExportStepError::Message("导出提交状态异常".to_string())),
+        Err(SideEffectReject::Unauthorized) => return Err(ExportStepError::Unauthorized),
+        Err(SideEffectReject::Cancelled) => return Err(ExportStepError::Cancelled),
+        Err(SideEffectReject::Timeout) => return Err(ExportStepError::Timeout),
+        Err(SideEffectReject::Commit(message)) => return Err(ExportStepError::Message(message)),
+    };
 
     #[cfg(test)]
     if let Some(hooks) = test_hooks.as_ref() {
@@ -3051,15 +4136,34 @@ fn export_job_sup_controlled(
         }
     }
 
-    let publish_result = if overwrite {
-        dir.publish_overwrite(file, temp_guard, &file_name)
-    } else {
-        dir.publish_create_new(file, temp_guard, &file_name, &bytes)
+    let post_commit_target_dir;
+    let target_result = match existing_exports_dir.as_ref() {
+        Some(dir) => Ok(dir),
+        None => match VerifiedExportsDir::ensure_and_open(&exports_dir, &ctx.paths.data_dir) {
+            Ok(dir) => {
+                post_commit_target_dir = dir;
+                post_commit_target_dir
+                    .verify_target_slot(&file_name, overwrite)
+                    .map(|()| &post_commit_target_dir)
+            }
+            Err(message) => Err(message),
+        },
+    };
+
+    let publish_result = match target_result {
+        Ok(target_dir) => {
+            let res = if overwrite {
+                stage_root.publish_overwrite_into(target_dir, file, temp_guard, &file_name)
+            } else {
+                stage_root.publish_create_new_into(target_dir, file, temp_guard, &file_name, &bytes)
+            };
+            res.map(|()| target_dir.root().join(&file_name))
+        }
+        Err(message) => Err(message),
     };
 
     match publish_result {
-        Ok(()) => {
-            let saved = dir.root().join(&file_name);
+        Ok(saved) => {
             let payload = json!({
                 "savedPath": saved.to_string_lossy(),
                 "sizeBytes": bytes.len() as u64,
@@ -3089,12 +4193,11 @@ mod tests {
                 "payload": ""
             }))),
         };
-        let empty_bytes = match serialize_single_item_with_limit(&sample_item, MAX_RESPONSE_BYTES)
-            .body
-        {
-            Some(bytes) => bytes.len(),
-            None => panic!("expected response body"),
-        };
+        let empty_bytes =
+            match serialize_single_item_with_limit(&sample_item, MAX_RESPONSE_BYTES).body {
+                Some(bytes) => bytes.len(),
+                None => panic!("expected response body"),
+            };
         assert!(empty_bytes < MAX_RESPONSE_BYTES);
         let remaining = MAX_RESPONSE_BYTES - empty_bytes;
         // 每个 `\"` 经双层 JSON 编码后占用 `\\"` -> `\\\\\"` 等，先以纯 'a' + 尾部可转义字符精确凑齐 16 MiB。
@@ -3190,6 +4293,15 @@ mod tests {
                 "id": 2,
                 "method": "tools/call",
                 "params": {"name": "subtitle_clean_srt", "arguments": {"srt": item_srt}}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "ping"
+            },
+            {
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
             }
         ]))
         .unwrap();
@@ -3215,10 +4327,16 @@ mod tests {
         let (peak_len, peak_cap) = writer_probe_peaks();
         assert!(peak_len <= 1024 * 1024);
         assert!(peak_cap <= 1024 * 1024);
-        let batch_bytes = batch_res.body.expect("batch error body");
-        let batch_json: Value =
-            serde_json::from_slice(&batch_bytes).expect("不得发送半截 JSON");
-        assert_eq!(batch_json["error"]["code"].as_i64(), Some(-32603));
+        let batch_bytes = batch_res.body.expect("batch response body");
+        let batch_json: Value = serde_json::from_slice(&batch_bytes).expect("不得发送半截 JSON");
+        let batch_items = batch_json.as_array().expect("batch 响应必须是完整数组");
+        assert_eq!(batch_items.len(), 3);
+        assert_eq!(batch_items[0]["id"], 1);
+        assert!(batch_items[0].get("result").is_some(), "已完成结果必须保留");
+        assert_eq!(batch_items[1]["id"], 2);
+        assert_eq!(batch_items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(batch_items[2]["id"], 3);
+        assert_eq!(batch_items[2]["error"]["code"].as_i64(), Some(-32603));
 
         // 同时用默认 16 MiB 限额对真实大 batch（两项各 ~9.5 MiB）做全量验证
         let big_batch = serde_json::to_vec(&json!([
@@ -3247,12 +4365,10 @@ mod tests {
         let full_single_res = handle_json_rpc(&ctx, &full_single).await;
         let full_single_bytes = full_single_res.body.unwrap();
         assert!(full_single_bytes.len() <= MAX_RESPONSE_BYTES);
-        assert!(
-            serde_json::from_slice::<Value>(&full_single_bytes)
-                .unwrap()
-                .get("result")
-                .is_some()
-        );
+        assert!(serde_json::from_slice::<Value>(&full_single_bytes)
+            .unwrap()
+            .get("result")
+            .is_some());
         // 测试用两条各 9.5 MiB 的批处理（直接构造请求，即便超过 12MB HTTP 上限也能直接验证 protocol 层 16 MiB 预算）
         reset_writer_probe();
         let full_batch_res = handle_json_rpc(&ctx, &big_batch).await;
@@ -3262,6 +4378,1455 @@ mod tests {
         let full_batch_bytes = full_batch_res.body.unwrap();
         let full_batch_json: Value =
             serde_json::from_slice(&full_batch_bytes).expect("batch 超限后不得输出半截 JSON");
-        assert_eq!(full_batch_json["error"]["code"].as_i64(), Some(-32603));
+        let full_batch_items = full_batch_json
+            .as_array()
+            .expect("batch 超限后仍须是完整数组");
+        assert_eq!(full_batch_items.len(), 2);
+        assert_eq!(full_batch_items[0]["id"], 1);
+        assert!(full_batch_items[0].get("result").is_some());
+        assert_eq!(full_batch_items[1]["id"], 2);
+        assert_eq!(full_batch_items[1]["error"]["code"].as_i64(), Some(-32603));
+    }
+
+    fn protocol_sample_ass() -> String {
+        "[Script Info]\nTitle: sample\n\n[V4+ Styles]\nFormat: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\nStyle: Default,Microsoft YaHei,64,&H00FFFFFF&,&H00FFFFFF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1\n\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,Hello\n".to_string()
+    }
+
+    fn protocol_mock_renderer(content: &'static [u8]) -> crate::pgs::PgsRenderer {
+        Arc::new(move |context: crate::pgs::PgsRenderContext| {
+            Box::pin(async move {
+                let output_path = context.work_dir.join("render.sup");
+                tokio::fs::write(&output_path, content).await.unwrap();
+                Ok::<crate::pgs::EngineRenderResult, crate::pgs::PgsEngineError>(
+                    crate::pgs::EngineRenderResult {
+                        output_path,
+                        size_bytes: content.len() as u64,
+                    },
+                )
+            })
+        })
+    }
+
+    fn protocol_test_context_with_renderer(
+        renderer: Option<crate::pgs::PgsRenderer>,
+    ) -> (tempfile::TempDir, McpContext) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let paths = crate::paths::AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let engine_config = crate::pgs::PgsEngineConfig::from_map(
+            &std::collections::HashMap::new(),
+            &paths.pgs_tmp_dir,
+            "x86_64-unknown-linux-gnu",
+        );
+        let pgs = Arc::new(crate::pgs::PgsJobManager::new(
+            paths.clone(),
+            paths.pgs_tmp_dir.clone(),
+            crate::pgs::PgsLimits::default(),
+            engine_config,
+            renderer,
+        ));
+        let ctx = McpContext {
+            app_version: "1.0.0-test".to_string(),
+            paths,
+            pgs,
+        };
+        (dir, ctx)
+    }
+
+    async fn create_completed_pgs_job(ctx: &McpContext, base_name: &str) -> String {
+        let job = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: base_name.to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create job");
+        let job_id = job.id;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if ctx
+                .pgs
+                .get_job(&job_id)
+                .is_some_and(|snapshot| snapshot.status == crate::pgs::PgsJobStatus::Done)
+            {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "等待任务完成超时");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        job_id
+    }
+
+    async fn run_rpc(
+        ctx: &McpContext,
+        control: &DispatchControl,
+        payload: Value,
+    ) -> (u16, Option<Value>) {
+        let bytes = serde_json::to_vec(&payload).expect("serialize payload");
+        let response = handle_json_rpc_inner(ctx, &bytes, control, MAX_RESPONSE_BYTES).await;
+        let body = response
+            .body
+            .map(|bytes| serde_json::from_slice::<Value>(&bytes).expect("valid JSON response"));
+        (response.status, body)
+    }
+
+    fn gated_control(
+        root_cancel: CancelSource,
+        generation: u64,
+        access_mode: McpAccessMode,
+    ) -> (Arc<AuthAdmissionGate>, DispatchControl) {
+        let gate = Arc::new(AuthAdmissionGate::new(root_cancel, generation, access_mode));
+        let request_cancel = gate
+            .admit_request(generation, access_mode)
+            .expect("admit request");
+        let control = DispatchControl::new_with_auth(
+            Arc::new(Semaphore::new(MAX_BLOCKING_TASKS)),
+            request_cancel,
+            Duration::from_secs(60),
+            Arc::clone(&gate),
+            generation,
+            access_mode,
+            McpProtocolVersion::V2025_03_26,
+        );
+        (gate, control)
+    }
+
+    #[tokio::test]
+    async fn protocol_negotiation_strict_envelope_and_versioned_batch() {
+        assert_eq!(PROTOCOL_VERSION, "2025-06-18");
+        assert_eq!(LEGACY_PROTOCOL_VERSION, "2025-03-26");
+        assert_eq!(
+            McpProtocolVersion::from_header(None),
+            McpProtocolVersion::V2025_03_26
+        );
+        assert_eq!(
+            McpProtocolVersion::from_header(Some("2025-03-26")),
+            McpProtocolVersion::V2025_03_26
+        );
+        assert_eq!(
+            McpProtocolVersion::from_header(Some("2025-06-18")),
+            McpProtocolVersion::V2025_06_18
+        );
+
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let modern = DispatchControl::for_direct_call()
+            .with_protocol_version(McpProtocolVersion::V2025_06_18);
+        let legacy = DispatchControl::for_direct_call()
+            .with_protocol_version(McpProtocolVersion::V2025_03_26);
+
+        for (requested, expected) in [
+            ("2025-03-26", "2025-03-26"),
+            ("2025-06-18", "2025-06-18"),
+            ("2024-11-05", "2025-06-18"),
+        ] {
+            let (status, body) = run_rpc(
+                &ctx,
+                &modern,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "protocolVersion": requested,
+                        "capabilities": {},
+                        "clientInfo": {"name": "test", "version": "1"}
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(body.unwrap()["result"]["protocolVersion"], expected);
+        }
+
+        for bad_params in [
+            json!([]),
+            json!({"protocolVersion": ""}),
+            json!({"protocolVersion": "   "}),
+            json!({"protocolVersion": 123}),
+            json!({"protocolVersion": "2025-06-18"}),
+            json!({"protocolVersion": "2025-06-18", "capabilities": {}}),
+            json!({
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": "test"}
+            }),
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test"}
+            }),
+            json!({
+                "protocolVersion": "2025-06-18",
+                "capabilities": {},
+                "clientInfo": {"name": "test", "version": 123}
+            }),
+            json!({"protocolVersion": "2025-06-18", "capabilities": []}),
+            json!({"protocolVersion": "2025-06-18", "clientInfo": []}),
+            json!({
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": ""}
+            }),
+            json!({
+                "protocolVersion": "2025-06-18",
+                "clientInfo": {"name": 1}
+            }),
+        ] {
+            let (_, body) = run_rpc(
+                &ctx,
+                &modern,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "initialize",
+                    "params": bad_params
+                }),
+            )
+            .await;
+            assert_eq!(
+                body.unwrap()["error"]["code"].as_i64(),
+                Some(-32602),
+                "invalid initialize params must be rejected"
+            );
+        }
+
+        // 严格 id 类型校验：null / bool / array / object 均为 -32600。
+        for bad_id in [Value::Null, json!(true), json!([]), json!({})] {
+            let (_, body) = run_rpc(
+                &ctx,
+                &modern,
+                json!({"jsonrpc": "2.0", "id": bad_id, "method": "ping"}),
+            )
+            .await;
+            let body = body.unwrap();
+            assert_eq!(body["error"]["code"].as_i64(), Some(-32600));
+            assert_eq!(body["id"], Value::Null);
+        }
+
+        for method in ["initialize", "ping", "tools/list", "tools/call"] {
+            let (_, body) = run_rpc(
+                &ctx,
+                &modern,
+                json!({"jsonrpc": "2.0", "method": method, "params": {}}),
+            )
+            .await;
+            assert_eq!(
+                body.unwrap()["error"]["code"].as_i64(),
+                Some(-32600),
+                "request method {method} without id must fail"
+            );
+        }
+
+        for method in ["notifications/initialized", "notifications/cancelled"] {
+            let (_, body) = run_rpc(
+                &ctx,
+                &modern,
+                json!({"jsonrpc": "2.0", "id": 9, "method": method}),
+            )
+            .await;
+            let body = body.unwrap();
+            assert_eq!(body["error"]["code"].as_i64(), Some(-32600));
+            assert_eq!(body["id"], 9);
+        }
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &modern,
+            json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        )
+        .await;
+        assert_eq!(status, 202);
+        assert!(body.is_none());
+
+        // 标量或显式 null params 的通知非法：单请求返回 -32600 且 id 为 null，不得被静默吞掉。
+        for bad_params in [json!(true), Value::Null] {
+            let invalid_notification = json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": bad_params
+            });
+            let (status, body) = run_rpc(&ctx, &modern, invalid_notification.clone()).await;
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(body["id"], Value::Null);
+            assert_eq!(body["error"]["code"].as_i64(), Some(-32600));
+
+            // 旧版 batch 中同样必须产出错误项，而不是当作通知跳过。
+            let (status, body) = run_rpc(
+                &ctx,
+                &legacy,
+                json!([
+                    invalid_notification,
+                    {"jsonrpc": "2.0", "id": 7, "method": "ping"}
+                ]),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let batch = body.unwrap();
+            let batch = batch.as_array().expect("legacy batch array");
+            assert_eq!(batch.len(), 2);
+            assert_eq!(batch[0]["id"], Value::Null);
+            assert_eq!(batch[0]["error"]["code"].as_i64(), Some(-32600));
+            assert_eq!(batch[1]["id"], 7);
+            assert_eq!(batch[1]["result"], json!({}));
+        }
+
+        // 2025-06-18 拒绝任何 JSON-RPC 数组 batch。
+        let (status, body) = run_rpc(
+            &ctx,
+            &modern,
+            json!([{"jsonrpc": "2.0", "id": 1, "method": "ping"}]),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32600));
+        assert_eq!(body["error"]["message"], "Invalid Request");
+        assert!(body.get("result").is_none());
+
+        // 2025-03-26 保留 batch，并兼容旧测试中无 id 的 ping 通知。
+        let (status, body) = run_rpc(
+            &ctx,
+            &legacy,
+            json!([
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}
+            ]),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let batch = body.unwrap();
+        let batch = batch.as_array().expect("legacy batch array");
+        assert_eq!(batch.len(), 2);
+        assert_eq!(batch[0]["id"], 1);
+        assert_eq!(batch[0]["result"], json!({}));
+        assert_eq!(batch[1]["id"], 2);
+        assert_eq!(
+            batch[1]["result"]["tools"].as_array().map(Vec::len),
+            Some(11)
+        );
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &legacy,
+            json!([
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "method": "ping"}
+            ]),
+        )
+        .await;
+        assert_eq!(status, 202);
+        assert!(body.is_none());
+
+        let (_, body) = run_rpc(&ctx, &legacy, json!([])).await;
+        assert_eq!(body.unwrap()["error"]["code"].as_i64(), Some(-32600));
+
+        let too_many: Vec<Value> = (0..=MAX_JSONRPC_BATCH_ITEMS)
+            .map(|id| json!({"jsonrpc": "2.0", "id": id, "method": "ping"}))
+            .collect();
+        let (_, body) = run_rpc(&ctx, &legacy, Value::Array(too_many)).await;
+        assert_eq!(body.unwrap()["error"]["code"].as_i64(), Some(-32600));
+    }
+
+    #[test]
+    fn tool_annotations_permission_and_catalog_matrix() {
+        use McpAccessMode::{ReadOnly, ReadWrite};
+
+        let expected: [(&str, McpAccessMode, bool, bool); 11] = [
+            ("subtitle_app_info", ReadOnly, true, false),
+            ("subtitle_list_fonts", ReadOnly, true, false),
+            ("subtitle_clean_srt", ReadOnly, true, false),
+            ("subtitle_srt_to_ass", ReadOnly, true, false),
+            ("subtitle_pgs_capabilities", ReadOnly, true, false),
+            ("subtitle_pgs_normalize_ass", ReadOnly, true, false),
+            ("subtitle_pgs_check_fonts", ReadOnly, true, false),
+            ("subtitle_pgs_get_job", ReadOnly, true, false),
+            ("subtitle_pgs_create_job", ReadWrite, false, false),
+            ("subtitle_pgs_cancel_job", ReadWrite, false, true),
+            ("subtitle_pgs_save_job_sup", ReadWrite, false, true),
+        ];
+        let tools = tool_infos();
+        assert_eq!(tools.len(), 11);
+        for (name, access, read_only_hint, destructive_hint) in expected {
+            let tool = tools
+                .iter()
+                .find(|tool| tool.name == name)
+                .unwrap_or_else(|| panic!("missing tool {name}"));
+            assert_eq!(tool.annotations.read_only_hint, read_only_hint);
+            assert_eq!(tool.annotations.destructive_hint, destructive_hint);
+            assert_eq!(tool_required_access(name), Some(access));
+            let json = serde_json::to_value(tool).unwrap();
+            assert_eq!(json["annotations"]["readOnlyHint"], read_only_hint);
+            assert_eq!(json["annotations"]["destructiveHint"], destructive_hint);
+        }
+        assert_eq!(tool_required_access("subtitle_missing"), None);
+
+        let catalog = tool_catalog_items();
+        assert_eq!(catalog.len(), 11);
+        for (name, access, _, _) in expected {
+            let item = catalog.iter().find(|item| item.name == name).unwrap();
+            assert_eq!(item.access, access);
+            assert!(!item.description.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn readonly_mode_blocks_write_tools_without_side_effects() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadOnly);
+        let _keep_gate_alive = gate;
+
+        let create_request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "subtitle_pgs_create_job",
+                "arguments": {
+                    "assContent": protocol_sample_ass(),
+                    "resolution": "1920x1080",
+                    "fps": "23.976",
+                    "engine": "mkvtool"
+                }
+            }
+        });
+        let (status, body) = run_rpc(&ctx, &control, create_request).await;
+        assert_eq!(status, 200);
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("subtitle_pgs_create_job"), "{text}");
+        assert!(
+            text.contains("只读") || text.contains("read-only"),
+            "{text}"
+        );
+        assert_eq!(ctx.pgs.job_count(), 0, "只读模式不得创建任务");
+
+        let completed_job = create_completed_pgs_job(&ctx, "READONLY").await;
+        for (tool_name, arguments) in [
+            ("subtitle_pgs_cancel_job", json!({"id": completed_job})),
+            (
+                "subtitle_pgs_save_job_sup",
+                json!({"id": completed_job, "fileName": "READONLY.sup"}),
+            ),
+        ] {
+            let (_, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {"name": tool_name, "arguments": arguments}
+                }),
+            )
+            .await;
+            let result = &body.unwrap()["result"];
+            assert_eq!(result["isError"], true, "{tool_name}");
+            let text = result["content"][0]["text"].as_str().unwrap();
+            assert!(text.contains(tool_name), "{text}");
+        }
+        assert!(
+            !ctx.paths.data_dir.join("exports/READONLY.sup").exists(),
+            "只读模式不得写入 exports"
+        );
+    }
+
+    #[tokio::test]
+    async fn auth_admission_gate_revokes_generations_and_serializes_side_effects() {
+        let root = CancelSource::new();
+        let gate = AuthAdmissionGate::new(root.clone(), 1, McpAccessMode::ReadWrite);
+        assert!(matches!(
+            gate.admit_request(2, McpAccessMode::ReadWrite),
+            Err(AdmissionReject::GenerationMismatch)
+        ));
+        assert!(matches!(
+            gate.admit_request(1, McpAccessMode::ReadOnly),
+            Err(AdmissionReject::AccessModeMismatch)
+        ));
+        let request_cancel = gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit old generation");
+        assert!(!request_cancel.is_cancelled());
+
+        gate.advance_auth(2, McpAccessMode::ReadOnly);
+        assert!(request_cancel.is_cancelled(), "旧代次请求必须被撤销取消");
+        assert!(!root.is_cancelled(), "只撤销旧代次，不取消根取消源");
+        assert!(matches!(
+            gate.admit_request(1, McpAccessMode::ReadWrite),
+            Err(AdmissionReject::GenerationMismatch)
+        ));
+        let next_cancel = gate
+            .admit_request(2, McpAccessMode::ReadOnly)
+            .expect("admit new generation");
+        assert!(!next_cancel.is_cancelled());
+        gate.stop_accepting();
+        assert!(matches!(
+            gate.admit_request(2, McpAccessMode::ReadOnly),
+            Err(AdmissionReject::Stopped)
+        ));
+
+        // 写操作准入必须在同一闸门锁内完成授权检查与 CommitGate 提交批准。
+        let gate = AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let request_cancel = gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit request");
+        let commit_gate = CommitGate::new();
+        let deadline = TokioInstant::now() + Duration::from_secs(30);
+        let mut commit_guard = gate
+            .try_admit_side_effect(
+                1,
+                McpAccessMode::ReadWrite,
+                &request_cancel,
+                deadline,
+                Some(&commit_gate),
+            )
+            .expect("admit side effect")
+            .expect("commit guard");
+        gate.advance_auth(2, McpAccessMode::ReadOnly);
+        assert!(request_cancel.is_cancelled());
+        // 已获准提交后，撤销不得把提交翻回未提交。
+        assert!(commit_gate.try_cancel() == false);
+        commit_gate.finish_commit(ExportCommitOutcome::Ok(json!({"ok": true})));
+        commit_guard.finished = true;
+        drop(commit_guard);
+        match commit_gate.cancel_or_wait_result().await {
+            Some(ExportCommitOutcome::Ok(value)) => assert_eq!(value["ok"], true),
+            other => panic!("committed outcome must be preserved: {other:?}"),
+        }
+
+        // 已撤销代次在提交闸门之前被拒绝，CommitGate 保持未提交。
+        let revoked_gate = AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let revoked_cancel = revoked_gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit request");
+        let untouched_commit = CommitGate::new();
+        revoked_gate.advance_auth(2, McpAccessMode::ReadOnly);
+        match revoked_gate.try_admit_side_effect(
+            1,
+            McpAccessMode::ReadWrite,
+            &revoked_cancel,
+            deadline,
+            Some(&untouched_commit),
+        ) {
+            Err(SideEffectReject::Unauthorized) => {}
+            Ok(_) => panic!("revoked generation must be rejected"),
+            Err(other) => panic!("unexpected reject: {other:?}"),
+        }
+        assert!(untouched_commit.cancel_or_wait_result().await.is_none());
+
+        let read_only_gate =
+            AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadOnly);
+        let read_only_cancel = read_only_gate
+            .admit_request(1, McpAccessMode::ReadOnly)
+            .expect("admit readonly");
+        match read_only_gate.try_admit_side_effect(
+            1,
+            McpAccessMode::ReadWrite,
+            &read_only_cancel,
+            deadline,
+            None,
+        ) {
+            Err(SideEffectReject::Unauthorized) => {}
+            _ => panic!("readonly mode must reject write side effect"),
+        }
+
+        let cancelled_gate =
+            AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let cancelled = cancelled_gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit request");
+        cancelled.cancel();
+        match cancelled_gate.try_admit_side_effect(
+            1,
+            McpAccessMode::ReadWrite,
+            &cancelled,
+            deadline,
+            None,
+        ) {
+            Err(SideEffectReject::Cancelled) => {}
+            _ => panic!("cancelled request must reject side effect"),
+        }
+
+        let timeout_gate = AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let timeout_cancel = timeout_gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit request");
+        match timeout_gate.try_admit_side_effect(
+            1,
+            McpAccessMode::ReadWrite,
+            &timeout_cancel,
+            TokioInstant::now(),
+            None,
+        ) {
+            Err(SideEffectReject::Timeout) => {}
+            _ => panic!("expired deadline must reject side effect"),
+        }
+
+        let stopped_gate = AuthAdmissionGate::new(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let stopped_cancel = stopped_gate
+            .admit_request(1, McpAccessMode::ReadWrite)
+            .expect("admit request");
+        stopped_gate.stop_accepting();
+        match stopped_gate.try_admit_side_effect(
+            1,
+            McpAccessMode::ReadWrite,
+            &stopped_cancel,
+            deadline,
+            None,
+        ) {
+            Err(SideEffectReject::Unauthorized) => {}
+            _ => panic!("stopped gate must reject side effect"),
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_request_returns_unauthorized_and_batch_keeps_original_ids() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let (gate, control) = gated_control(CancelSource::new(), 5, McpAccessMode::ReadWrite);
+        gate.advance_auth(6, McpAccessMode::ReadWrite);
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["id"], 7);
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(body["error"]["message"], "Request no longer authorized");
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!([
+                {"jsonrpc": "2.0", "id": "first", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "second", "method": "ping"}
+            ]),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        let items = body.as_array().expect("batch array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], "first");
+        assert_eq!(items[0]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[0]["error"]["message"], "Request no longer authorized");
+        assert_eq!(items[1]["id"], "second");
+        assert_eq!(items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[1]["error"]["message"], "Request no longer authorized");
+    }
+
+    #[tokio::test]
+    async fn revoked_before_commit_blocks_export_and_after_commit_preserves_real_outcome() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+
+        // 撤销发生在提交批准之前：不得发布目标文件，并返回 -32603 未授权。
+        {
+            let job_id = create_completed_pgs_job(&ctx, "REVOKE-BEFORE").await;
+            let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+            assert!(
+                !ctx.paths.data_dir.join("exports").exists(),
+                "初始不得存在 exports 目录"
+            );
+            let gate_hook = Arc::clone(&gate);
+            set_export_test_hooks(
+                &job_id,
+                ExportTestHooks {
+                    during_precheck: Some(Arc::new(move |_| {
+                        gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+                    })),
+                    ..Default::default()
+                },
+            );
+            let (status, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_id, "fileName": "REVOKE-BEFORE.sup"}
+                    }
+                }),
+            )
+            .await;
+            clear_export_test_hooks(&job_id);
+            let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+                assert!(
+                    tokio::time::Instant::now() < cleanup_deadline,
+                    "等待导出阻塞工作清理超时"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+            assert_eq!(body["error"]["message"], "Request no longer authorized");
+            assert!(
+                !ctx.paths
+                    .data_dir
+                    .join("exports/REVOKE-BEFORE.sup")
+                    .exists(),
+                "提交前撤销不得发布导出文件"
+            );
+            assert!(
+                !ctx.paths.data_dir.join("exports").exists(),
+                "提交前撤销时绝不得提前创建 exports 目录"
+            );
+            assert_eq!(
+                std::fs::read_dir(&ctx.paths.data_dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".export-"))
+                    .count(),
+                0,
+                "提交前撤销后不得残留 data_dir 暂存文件"
+            );
+        }
+
+        // 撤销发生在提交批准之后：必须等待并返回真实提交成功结果。
+        {
+            let job_id = create_completed_pgs_job(&ctx, "REVOKE-AFTER").await;
+            let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+            let gate_hook = Arc::clone(&gate);
+            set_export_test_hooks(
+                &job_id,
+                ExportTestHooks {
+                    after_commit_approved: Some(Arc::new(move |_| {
+                        gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+                    })),
+                    ..Default::default()
+                },
+            );
+            let (status, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_id, "fileName": "REVOKE-AFTER.sup"}
+                    }
+                }),
+            )
+            .await;
+            clear_export_test_hooks(&job_id);
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(body["result"]["isError"], false, "{body}");
+            assert!(
+                ctx.paths.data_dir.join("exports/REVOKE-AFTER.sup").exists(),
+                "已获准提交必须完成发布"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn revoked_generation_blocks_create_and_cancel_side_effects() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        gate.advance_auth(2, McpAccessMode::ReadOnly);
+
+        let create_args = json!({
+            "assContent": protocol_sample_ass(),
+            "resolution": "1920x1080",
+            "fps": "23.976",
+            "engine": "mkvtool"
+        });
+        assert_eq!(
+            tool_pgs_create_job(&ctx, &create_args, &control)
+                .await
+                .unwrap_err(),
+            AbortReason::Unauthorized
+        );
+        assert_eq!(ctx.pgs.job_count(), 0);
+
+        let job = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "CANCEL-REVOKED".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create job directly");
+        assert_eq!(
+            tool_pgs_cancel_job(&ctx, &json!({"id": job.id}), &control).unwrap_err(),
+            AbortReason::Unauthorized
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_preserves_completed_results_and_fills_remaining_on_revocation() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "BATCH-REVOKE").await;
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let gate_hook = Arc::clone(&gate);
+        set_export_test_hooks(
+            &job_id,
+            ExportTestHooks {
+                after_commit_approved: Some(Arc::new(move |_| {
+                    gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+                })),
+                ..Default::default()
+            },
+        );
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!([
+                {
+                    "jsonrpc": "2.0",
+                    "id": "save-1",
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_id, "fileName": "BATCH-REVOKE.sup"}
+                    }
+                },
+                {"jsonrpc": "2.0", "id": "ping-2", "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+                {"jsonrpc": "2.0", "id": "ping-3", "method": "ping"}
+            ]),
+        )
+        .await;
+        clear_export_test_hooks(&job_id);
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        let items = body.as_array().expect("batch array");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["id"], "save-1");
+        assert_eq!(items[0]["result"]["isError"], false, "{body}");
+        assert_eq!(items[1]["id"], "ping-2");
+        assert_eq!(items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[1]["error"]["message"], "Request no longer authorized");
+        assert_eq!(items[2]["id"], "ping-3");
+        assert_eq!(items[2]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[2]["error"]["message"], "Request no longer authorized");
+        assert!(ctx.paths.data_dir.join("exports/BATCH-REVOKE.sup").exists());
+    }
+
+    #[tokio::test]
+    async fn batch_preserves_completed_results_and_classifies_permit_wait_revocation_as_unauthorized(
+    ) {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let (gate, mut control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let wait_hook = Arc::new(Notify::new());
+        control.blocking_permits_wait_hook = Some(Arc::clone(&wait_hook));
+
+        // 预先耗尽全部阻塞并发额度，确保 create_job 的 ASS 校验停在等待许可处。
+        let held_permits = control
+            .blocking_permits
+            .clone()
+            .acquire_many_owned(MAX_BLOCKING_TASKS as u32)
+            .await
+            .expect("预占全部阻塞额度");
+        assert_eq!(control.blocking_permits.available_permits(), 0);
+
+        let big_ass = protocol_sample_ass().replace("Hello", &"x".repeat(70 * 1024));
+        assert!(big_ass.len() > LARGE_PAYLOAD_BLOCKING_THRESHOLD);
+        let items = vec![
+            json!({"jsonrpc": "2.0", "id": "ping-1", "method": "ping"}),
+            json!({
+                "jsonrpc": "2.0",
+                "id": "create-2",
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_create_job",
+                    "arguments": {
+                        "assContent": big_ass,
+                        "resolution": "1920x1080",
+                        "fps": "23.976",
+                        "engine": "mkvtool"
+                    }
+                }
+            }),
+            json!({"jsonrpc": "2.0", "id": "ping-3", "method": "ping"}),
+        ];
+        let ctx_task = ctx.clone();
+        let control_task = control.clone();
+        let task = tokio::spawn(async move {
+            handle_batch(&ctx_task, items, &control_task, MAX_RESPONSE_BYTES).await
+        });
+        tokio::time::timeout(Duration::from_secs(5), wait_hook.notified())
+            .await
+            .expect("create_job 未进入阻塞许可等待");
+
+        gate.advance_auth(2, McpAccessMode::ReadOnly);
+        let response = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .expect("撤销后批处理未及时结束")
+            .expect("batch task");
+        drop(held_permits);
+
+        assert_eq!(response.status, 200);
+        let body: Value =
+            serde_json::from_slice(&response.body.expect("batch body")).expect("valid batch JSON");
+        let items = body.as_array().expect("batch array");
+        assert_eq!(items.len(), 3);
+        assert_eq!(items[0]["id"], "ping-1");
+        assert_eq!(items[0]["result"], json!({}));
+        assert_eq!(items[1]["id"], "create-2");
+        assert_eq!(items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[1]["error"]["message"], "Request no longer authorized");
+        assert_eq!(items[2]["id"], "ping-3");
+        assert_eq!(items[2]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(items[2]["error"]["message"], "Request no longer authorized");
+        assert_eq!(ctx.pgs.job_count(), 0, "撤销后不得创建渲染任务");
+    }
+
+    #[tokio::test]
+    async fn batch_budget_rejects_oversized_write_tool_echo_before_creation() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let control = DispatchControl::for_direct_call();
+
+        // 5 MiB 引号作为 fallbackFont：请求经 JSON 转义后 < 12 MiB，
+        // 但快照双层转义会超过 16 MiB，必须在创建任务前按保守上界拒绝。
+        let oversized_fallback = "\"".repeat(5 * 1024 * 1024);
+        let request = json!({
+            "jsonrpc": "2.0",
+            "id": "budget-create-id",
+            "method": "tools/call",
+            "params": {
+                "name": "subtitle_pgs_create_job",
+                "arguments": {
+                    "assContent": protocol_sample_ass(),
+                    "resolution": "1920x1080",
+                    "fps": "23.976",
+                    "engine": "mkvtool",
+                    "fallbackFont": oversized_fallback
+                }
+            }
+        });
+        let payload = serde_json::to_vec(&json!([request])).expect("serialize batch request");
+        assert!(payload.len() < 12 * 1024 * 1024);
+        assert!(payload.len() > 10 * 1024 * 1024);
+
+        let response = handle_json_rpc_inner(&ctx, &payload, &control, MAX_RESPONSE_BYTES).await;
+        assert_eq!(response.status, 200);
+        let body_bytes = response.body.expect("batch response body");
+        assert!(body_bytes.len() <= MAX_RESPONSE_BYTES);
+        let body: Value = serde_json::from_slice(&body_bytes).expect("valid JSON response");
+        let items = body.as_array().expect("batch array");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["id"], "budget-create-id");
+        assert_eq!(items[0]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(ctx.pgs.job_count(), 0, "超界请求不得创建任务");
+    }
+
+    #[tokio::test]
+    async fn batch_budget_skips_write_tool_before_execution() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let control = DispatchControl::for_direct_call();
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{}\n", "x".repeat(800));
+        let clean_request = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "subtitle_clean_srt", "arguments": {"srt": srt}}
+        });
+        let single_bytes = serde_json::to_vec(&clean_request).unwrap();
+        let single = handle_json_rpc_inner(&ctx, &single_bytes, &control, 100_000).await;
+        let single_body = single.body.expect("single clean body");
+        let single_json: Value = serde_json::from_slice(&single_body).unwrap();
+        assert!(single_json.get("result").is_some());
+        let clean_len = single_body.len();
+        assert!(clean_len > 400, "测试样本结果过小：{clean_len}");
+        let limit = clean_len + 300;
+
+        let batch_payload = serde_json::to_vec(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "subtitle_clean_srt", "arguments": {"srt": srt}}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_create_job",
+                    "arguments": {
+                        "assContent": protocol_sample_ass(),
+                        "resolution": "1920x1080",
+                        "fps": "23.976",
+                        "engine": "mkvtool"
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+        reset_writer_probe();
+        let response = handle_json_rpc_inner(&ctx, &batch_payload, &control, limit).await;
+        let (peak_len, peak_cap) = writer_probe_peaks();
+        assert!(peak_len <= limit);
+        assert!(peak_cap <= limit);
+        assert_eq!(response.status, 200);
+        let body: Value =
+            serde_json::from_slice(&response.body.expect("batch body")).expect("valid JSON");
+        let items = body.as_array().expect("batch array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], 1);
+        assert!(items[0].get("result").is_some(), "{body}");
+        assert_eq!(items[1]["id"], 2);
+        assert_eq!(items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(ctx.pgs.job_count(), 0, "预算不足时不得执行写工具");
+    }
+
+    #[tokio::test]
+    async fn batch_budget_precheck_does_not_evict_expired_metadata_on_revoked_cancel() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "EXPIRED-META").await;
+        ctx.pgs.expire_job_timestamps_for_test(&job_id, false, true);
+        assert!(ctx.pgs.peek_job_readonly(&job_id).is_some());
+
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        gate.advance_auth(2, McpAccessMode::ReadWrite);
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": "revoked-cancel-1",
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_cancel_job",
+                    "arguments": {"id": job_id}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["id"], "revoked-cancel-1");
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(body["error"]["message"], "Request no longer authorized");
+        assert!(
+            ctx.pgs.peek_job_readonly(&job_id).is_some(),
+            "未授权单请求的预算预检不得触发过期任务元数据淘汰"
+        );
+    }
+
+    #[tokio::test]
+    async fn batch_budget_precheck_does_not_delete_expired_artifact_on_budget_reject() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "EXPIRED-ART").await;
+        let artifact_path = ctx.paths.pgs_tmp_dir.join(&job_id).join("render.sup");
+        assert!(artifact_path.exists());
+
+        ctx.pgs.expire_job_timestamps_for_test(&job_id, true, false);
+        let control = DispatchControl::for_direct_call();
+
+        // 单请求预算不足：必须返回 -32603，且不得清理磁盘产物或改写过期标记。
+        let single_payload = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": "single-budget-save",
+            "method": "tools/call",
+            "params": {
+                "name": "subtitle_pgs_save_job_sup",
+                "arguments": {"id": job_id, "fileName": "EXPIRED-ART.sup"}
+            }
+        }))
+        .unwrap();
+        let single_res = handle_json_rpc_inner(&ctx, &single_payload, &control, 512).await;
+        assert_eq!(single_res.status, 200);
+        let single_json: Value =
+            serde_json::from_slice(&single_res.body.expect("single error body")).unwrap();
+        assert_eq!(single_json["id"], "single-budget-save");
+        assert_eq!(single_json["error"]["code"].as_i64(), Some(-32603));
+        assert!(
+            artifact_path.exists(),
+            "单请求预算拒绝不得清理磁盘上的过期产物文件"
+        );
+        assert!(
+            !ctx.pgs
+                .peek_job_readonly(&job_id)
+                .expect("job record still present")
+                .artifact_expired,
+            "单请求预算拒绝不得改写 artifact_expired 状态"
+        );
+
+        // batch 剩余预算不足：同样必须返回 -32603 并保留已完成前缀、磁盘产物与过期标记。
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n{}\n", "x".repeat(800));
+        let clean_bytes = serde_json::to_vec(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "subtitle_clean_srt", "arguments": {"srt": srt}}
+        }))
+        .unwrap();
+        let clean_len = handle_json_rpc_inner(&ctx, &clean_bytes, &control, 100_000)
+            .await
+            .body
+            .unwrap()
+            .len();
+        let limit = clean_len + 300;
+        let batch_payload = serde_json::to_vec(&json!([
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "subtitle_clean_srt", "arguments": {"srt": srt}}
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": "batch-budget-save",
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_save_job_sup",
+                    "arguments": {"id": job_id, "fileName": "EXPIRED-ART.sup"}
+                }
+            }
+        ]))
+        .unwrap();
+        let batch_res = handle_json_rpc_inner(&ctx, &batch_payload, &control, limit).await;
+        assert_eq!(batch_res.status, 200);
+        let batch_json: Value =
+            serde_json::from_slice(&batch_res.body.expect("batch body")).unwrap();
+        let items = batch_json.as_array().expect("batch array");
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["id"], 1);
+        assert!(items[0].get("result").is_some());
+        assert_eq!(items[1]["id"], "batch-budget-save");
+        assert_eq!(items[1]["error"]["code"].as_i64(), Some(-32603));
+        assert!(
+            artifact_path.exists(),
+            "batch 预算拒绝不得清理磁盘上的过期产物文件"
+        );
+        assert!(
+            !ctx.pgs
+                .peek_job_readonly(&job_id)
+                .expect("job record still present")
+                .artifact_expired,
+            "batch 预算拒绝不得改写 artifact_expired 状态"
+        );
+    }
+
+    #[tokio::test]
+    async fn revoked_before_commit_does_not_delete_replaced_empty_exports_dir() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "REPLACE-EMPTY").await;
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(!exports_dir.exists());
+
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let gate_hook = Arc::clone(&gate);
+        set_export_test_hooks(
+            &job_id,
+            ExportTestHooks {
+                before_commit: Some(Arc::new(move |exports_path| {
+                    // 外部进程在提交前于 exports 路径创建了空目录，随后请求被撤销。
+                    std::fs::create_dir(exports_path).unwrap();
+                    gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+                })),
+                ..Default::default()
+            },
+        );
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_save_job_sup",
+                    "arguments": {"id": job_id, "fileName": "REPLACE-EMPTY.sup"}
+                }
+            }),
+        )
+        .await;
+        clear_export_test_hooks(&job_id);
+        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(tokio::time::Instant::now() < cleanup_deadline);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(body["error"]["message"], "Request no longer authorized");
+        assert!(!exports_dir.join("REPLACE-EMPTY.sup").exists());
+        assert_eq!(
+            std::fs::read_dir(&ctx.paths.data_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".export-"))
+                .count(),
+            0,
+            "data_dir 中的暂存临时文件必须被清理"
+        );
+        assert!(
+            exports_dir.is_dir(),
+            "外部在提交前创建的空 exports 目录绝对不能被误删"
+        );
+        assert_eq!(std::fs::read_dir(&exports_dir).unwrap().count(), 0);
+    }
+
+    #[tokio::test]
+    async fn revoked_before_commit_concurrent_exports_clean_up_empty_exports_dir() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(!exports_dir.exists());
+
+        let job_1 = create_completed_pgs_job(&ctx, "CONC-1").await;
+        let job_2 = create_completed_pgs_job(&ctx, "CONC-2").await;
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+
+        let (entered_1_tx, entered_1_rx) = std::sync::mpsc::channel::<()>();
+        let (release_1_tx, release_1_rx) = std::sync::mpsc::channel::<()>();
+        let (done_1_tx, done_1_rx) = std::sync::mpsc::channel::<()>();
+        let entered_1_tx = Arc::new(Mutex::new(Some(entered_1_tx)));
+        let release_1_rx = Arc::new(Mutex::new(Some(release_1_rx)));
+        let done_1_tx = Arc::new(Mutex::new(Some(done_1_tx)));
+
+        let (entered_2_tx, entered_2_rx) = std::sync::mpsc::channel::<()>();
+        let (release_2_tx, release_2_rx) = std::sync::mpsc::channel::<()>();
+        let (done_2_tx, done_2_rx) = std::sync::mpsc::channel::<()>();
+        let entered_2_tx = Arc::new(Mutex::new(Some(entered_2_tx)));
+        let release_2_rx = Arc::new(Mutex::new(Some(release_2_rx)));
+        let done_2_tx = Arc::new(Mutex::new(Some(done_2_tx)));
+
+        struct SignalOnDrop(Arc<Mutex<Option<std::sync::mpsc::Sender<()>>>>);
+        impl Drop for SignalOnDrop {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        set_export_test_hooks(
+            &job_1,
+            ExportTestHooks {
+                before_commit: Some(Arc::new(move |_| {
+                    let _done = SignalOnDrop(Arc::clone(&done_1_tx));
+                    if let Some(tx) = entered_1_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_1_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+        set_export_test_hooks(
+            &job_2,
+            ExportTestHooks {
+                before_commit: Some(Arc::new(move |_| {
+                    let _done = SignalOnDrop(Arc::clone(&done_2_tx));
+                    if let Some(tx) = entered_2_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_2_rx.lock().unwrap().take() {
+                        let _ = rx.recv();
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+
+        let ctx_1 = ctx.clone();
+        let control_1 = control.clone();
+        let job_1_id = job_1.clone();
+        let task_1 = tokio::spawn(async move {
+            run_rpc(
+                &ctx_1,
+                &control_1,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_1_id, "fileName": "CONC-1.sup"}
+                    }
+                }),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered_1_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("first export entered before_commit");
+
+        let ctx_2 = ctx.clone();
+        let control_2 = control.clone();
+        let job_2_id = job_2.clone();
+        let task_2 = tokio::spawn(async move {
+            run_rpc(
+                &ctx_2,
+                &control_2,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_2_id, "fileName": "CONC-2.sup"}
+                    }
+                }),
+            )
+            .await
+        });
+        tokio::task::spawn_blocking(move || entered_2_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("second export entered before_commit");
+
+        // 提交前两路均已暂存，但 exports 目录仍未创建。
+        assert!(!exports_dir.exists());
+
+        // 撤销两个未提交导出；先放行第一个，再放行第二个。
+        gate.advance_auth(2, McpAccessMode::ReadOnly);
+
+        drop(release_1_tx);
+        tokio::task::spawn_blocking(move || done_1_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("first export exited");
+        let (status_1, body_1) = task_1.await.unwrap();
+        assert_eq!(status_1, 200);
+        assert_eq!(body_1.unwrap()["error"]["code"].as_i64(), Some(-32603));
+        assert!(!exports_dir.exists());
+
+        drop(release_2_tx);
+        tokio::task::spawn_blocking(move || done_2_rx.recv_timeout(Duration::from_secs(3)))
+            .await
+            .unwrap()
+            .expect("second export exited");
+        let (status_2, body_2) = task_2.await.unwrap();
+        assert_eq!(status_2, 200);
+        assert_eq!(body_2.unwrap()["error"]["code"].as_i64(), Some(-32603));
+
+        let deadline_2 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(tokio::time::Instant::now() < deadline_2);
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        clear_export_test_hooks(&job_1);
+        clear_export_test_hooks(&job_2);
+        assert!(
+            !exports_dir.exists(),
+            "两个并发未提交导出全部撤销清理后，exports 目录必须仍不存在"
+        );
+        assert_eq!(
+            std::fs::read_dir(&ctx.paths.data_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".export-"))
+                .count(),
+            0,
+            "两个并发导出撤销后不得残留任何暂存文件"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn save_job_sup_first_export_rejects_post_commit_symlink_target() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "SYMLINK-POST-COMMIT").await;
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(!exports_dir.exists());
+
+        let outside_target = ctx.paths.data_dir.join("outside-sentinel.sup");
+        std::fs::write(&outside_target, b"KEEP-OUTSIDE").unwrap();
+        let outside_target_hook = outside_target.clone();
+
+        let (_gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        set_export_test_hooks(
+            &job_id,
+            ExportTestHooks {
+                after_commit_approved: Some(Arc::new(move |exports_path| {
+                    std::fs::create_dir_all(exports_path).unwrap();
+                    std::os::unix::fs::symlink(
+                        &outside_target_hook,
+                        exports_path.join("SYMLINK-POST-COMMIT.sup"),
+                    )
+                    .unwrap();
+                })),
+                ..Default::default()
+            },
+        );
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_save_job_sup",
+                    "arguments": {
+                        "id": job_id,
+                        "fileName": "SYMLINK-POST-COMMIT.sup",
+                        "overwrite": true
+                    }
+                }
+            }),
+        )
+        .await;
+        clear_export_test_hooks(&job_id);
+
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["result"]["isError"], json!(true), "{body}");
+
+        let target_link = exports_dir.join("SYMLINK-POST-COMMIT.sup");
+        let meta = std::fs::symlink_metadata(&target_link).expect("symlink must still exist");
+        assert!(meta.file_type().is_symlink(), "目标仍须保持符号链接");
+        assert_eq!(
+            std::fs::read_link(&target_link).unwrap(),
+            outside_target,
+            "符号链接目标路径不得被改动"
+        );
+        assert_eq!(
+            std::fs::read(&outside_target).unwrap(),
+            b"KEEP-OUTSIDE",
+            "外部目标文件内容不得被覆盖"
+        );
+        assert_eq!(
+            std::fs::read_dir(&ctx.paths.data_dir)
+                .unwrap()
+                .flatten()
+                .filter(|e| e.file_name().to_string_lossy().starts_with(".export-"))
+                .count(),
+            0,
+            "拒绝符号链接后暂存临时文件必须被清理"
+        );
     }
 }

@@ -12,7 +12,8 @@ use serde::Serialize;
 use subtitle_core::fonts::{list_app_fonts, read_font_bytes, FontSource, ServerFontCatalog};
 use subtitle_core::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
 use subtitle_core::mcp::{
-    McpContext, McpServerManager, McpSettingsUpdate, McpStatusSnapshot,
+    McpConfig, McpContext, McpManager, McpStatusCallback, McpStatusDto, McpTokenDto,
+    NetworkInterfaceDto,
 };
 use subtitle_core::media::{MediaCapabilities, MediaServer};
 use subtitle_core::paths::{AppPaths, AppPathsInput};
@@ -20,7 +21,7 @@ use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
     PgsJobManager, PgsJobSnapshot, SupReadResult,
 };
-use tauri::{AppHandle, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
 use tokio::sync::oneshot;
 
@@ -61,7 +62,9 @@ impl LlmCancelRegistry {
 
     fn record_early_cancel(&mut self, request_id: String, now: Instant) {
         self.cleanup_expired(now);
-        if !self.early_cancels.contains_key(&request_id) && self.early_cancels.len() >= EARLY_CANCEL_MAX {
+        if !self.early_cancels.contains_key(&request_id)
+            && self.early_cancels.len() >= EARLY_CANCEL_MAX
+        {
             if let Some(oldest) = self
                 .early_cancels
                 .iter()
@@ -143,7 +146,7 @@ pub struct AppState {
     pub pgs: Arc<PgsJobManager>,
     pub llm: LlmClient,
     pub llm_cancels: LlmCancelMap,
-    pub mcp: Arc<McpServerManager>,
+    pub mcp: Arc<McpManager>,
     pub media_server: Arc<tokio::sync::OnceCell<MediaServer>>,
     pub playback_session: Arc<Mutex<media_ipc::PlaybackSessionState>>,
     shutdown_once: OnceLock<()>,
@@ -178,11 +181,7 @@ impl Drop for LlmCancelGuard {
     }
 }
 
-fn register_cancel(
-    cancels: &LlmCancelMap,
-    request_id: String,
-    now: Instant,
-) -> RegisterOutcome {
+fn register_cancel(cancels: &LlmCancelMap, request_id: String, now: Instant) -> RegisterOutcome {
     let mut registry = cancels
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -315,9 +314,7 @@ fn llm_cancel(state: State<'_, AppState>, request_id: String) -> bool {
 }
 
 #[tauri::command]
-fn llm_get_proxy_settings(
-    state: State<'_, AppState>,
-) -> subtitle_core::llm::LlmProxySettingsView {
+fn llm_get_proxy_settings(state: State<'_, AppState>) -> subtitle_core::llm::LlmProxySettingsView {
     state.llm.proxy_settings_view()
 }
 
@@ -401,17 +398,33 @@ fn pgs_save_job_sup(
 }
 
 #[tauri::command]
-fn mcp_get_status(state: State<'_, AppState>) -> McpStatusSnapshot {
-    state.mcp.status()
+fn get_mcp_status(state: State<'_, AppState>) -> McpStatusDto {
+    state.mcp.get_status()
 }
 
 #[tauri::command]
-async fn mcp_update_settings(
+async fn apply_mcp_config(
     state: State<'_, AppState>,
-    patch: McpSettingsUpdate,
-) -> Result<McpStatusSnapshot, String> {
+    config: McpConfig,
+) -> Result<McpStatusDto, String> {
     let mcp = Arc::clone(&state.mcp);
-    mcp.apply_settings_update(patch).await
+    mcp.apply_config(config).await
+}
+
+#[tauri::command]
+fn get_mcp_token(state: State<'_, AppState>) -> Result<McpTokenDto, String> {
+    state.mcp.get_token()
+}
+
+#[tauri::command]
+async fn rotate_mcp_token(state: State<'_, AppState>) -> Result<McpTokenDto, String> {
+    let mcp = Arc::clone(&state.mcp);
+    mcp.rotate_token().await
+}
+
+#[tauri::command]
+fn list_network_interfaces() -> Result<Vec<NetworkInterfaceDto>, String> {
+    subtitle_core::mcp::list_network_interfaces()
 }
 
 #[tauri::command]
@@ -497,11 +510,18 @@ pub fn run() {
             let llm_timeout = subtitle_core::llm::timeout_from_env();
             let llm = LlmClient::with_paths(paths.clone(), llm_timeout);
             let app_version = app.package_info().version.to_string();
-            let mcp = Arc::new(McpServerManager::new(McpContext {
-                app_version,
-                paths: paths.clone(),
-                pgs: Arc::clone(&pgs),
-            }));
+            let app_handle = app.handle().clone();
+            let on_mcp_status: McpStatusCallback = Arc::new(move |status| {
+                let _ = app_handle.emit("mcp://status", status);
+            });
+            let mcp = Arc::new(McpManager::new(
+                McpContext {
+                    app_version,
+                    paths: paths.clone(),
+                    pgs: Arc::clone(&pgs),
+                },
+                on_mcp_status,
+            ));
             app.manage(AppState {
                 paths,
                 pgs,
@@ -514,7 +534,7 @@ pub fn run() {
             });
             // 不阻塞主窗口创建：异步按持久化配置决定是否自动启动本机 MCP 服务。
             tauri::async_runtime::spawn(async move {
-                mcp.auto_start_if_configured().await;
+                mcp.start_initial_if_enabled().await;
             });
 
             let state = app.state::<AppState>();
@@ -555,8 +575,11 @@ pub fn run() {
             pgs_cancel_job,
             pgs_read_job_sup,
             pgs_save_job_sup,
-            mcp_get_status,
-            mcp_update_settings,
+            get_mcp_status,
+            apply_mcp_config,
+            get_mcp_token,
+            rotate_mcp_token,
+            list_network_interfaces,
             prepare_video_playback,
             stop_video_playback,
             media_probe_capabilities
@@ -603,11 +626,14 @@ mod tests {
         let outcome = register_cancel(&cancels, "req-early".to_string(), now);
         match outcome {
             RegisterOutcome::Registered(guard, _rx) => drop(guard),
-            other => panic!("expected Registered, got {}", match other {
-                RegisterOutcome::AlreadyCancelled => "AlreadyCancelled",
-                RegisterOutcome::Duplicate => "Duplicate",
-                RegisterOutcome::Registered(..) => unreachable!(),
-            }),
+            other => panic!(
+                "expected Registered, got {}",
+                match other {
+                    RegisterOutcome::AlreadyCancelled => "AlreadyCancelled",
+                    RegisterOutcome::Duplicate => "Duplicate",
+                    RegisterOutcome::Registered(..) => unreachable!(),
+                }
+            ),
         }
         assert_eq!(cancels.lock().unwrap().active_len(), 0);
     }
@@ -616,8 +642,7 @@ mod tests {
     fn duplicate_in_flight_request_is_rejected_and_old_guard_keeps_new_entry() {
         let cancels = new_cancels();
         let now = Instant::now();
-        let (old_guard, mut old_rx) = match register_cancel(&cancels, "req-dup".to_string(), now)
-        {
+        let (old_guard, mut old_rx) = match register_cancel(&cancels, "req-dup".to_string(), now) {
             RegisterOutcome::Registered(guard, rx) => (guard, rx),
             _ => panic!("expected first register to succeed"),
         };
@@ -642,11 +667,10 @@ mod tests {
         // guard 释放后才允许同 ID 重新登记。
         drop(old_guard);
         assert_eq!(cancels.lock().unwrap().active_len(), 0);
-        let (new_guard, mut new_rx) =
-            match register_cancel(&cancels, "req-dup".to_string(), now) {
-                RegisterOutcome::Registered(guard, rx) => (guard, rx),
-                _ => panic!("expected re-register to succeed"),
-            };
+        let (new_guard, mut new_rx) = match register_cancel(&cancels, "req-dup".to_string(), now) {
+            RegisterOutcome::Registered(guard, rx) => (guard, rx),
+            _ => panic!("expected re-register to succeed"),
+        };
         assert_eq!(cancels.lock().unwrap().active_len(), 1);
 
         assert!(cancels.lock().unwrap().cancel("req-dup", now));
@@ -678,7 +702,10 @@ mod tests {
         let mut registry = LlmCancelRegistry::new();
         let start = Instant::now();
         for index in 0..(EARLY_CANCEL_MAX + 10) {
-            registry.cancel(&format!("req-{index}"), start + Duration::from_millis(index as u64));
+            registry.cancel(
+                &format!("req-{index}"),
+                start + Duration::from_millis(index as u64),
+            );
         }
         assert_eq!(registry.early_cancel_len(), EARLY_CANCEL_MAX);
         // 最早的 10 个条目已被淘汰。
@@ -691,9 +718,8 @@ mod tests {
         assert_eq!(registry.early_cancel_len(), 1);
     }
 
-    use subtitle_core::mcp::{
-        load_settings, save_settings, McpAuthTokenAction, McpSettings,
-    };
+    use subtitle_core::mcp::token_store::token_file_path;
+    use subtitle_core::mcp::{McpAccessMode, McpBindMode, McpServerState, MCP_SETTINGS_FILE};
     use subtitle_core::pgs::{
         EngineRenderResult, PgsEngineConfig, PgsEngineError, PgsEngineId, PgsFps, PgsJobInput,
         PgsLimits, PgsRenderContext, PgsRenderer, PgsResolution, RenderFuture,
@@ -703,8 +729,7 @@ mod tests {
 
     impl TestDir {
         fn new() -> Self {
-            static COUNTER: std::sync::atomic::AtomicU64 =
-                std::sync::atomic::AtomicU64::new(0);
+            static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let seq = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let path = std::env::temp_dir().join(format!(
                 "subtitle-master-mcp-exit-{}-{seq}",
@@ -737,12 +762,11 @@ mod tests {
             &paths.pgs_tmp_dir,
             "x86_64-unknown-linux-gnu",
         );
-        let renderer: PgsRenderer =
-            Arc::new(|_context: PgsRenderContext| -> RenderFuture {
-                Box::pin(async {
-                    std::future::pending::<Result<EngineRenderResult, PgsEngineError>>().await
-                })
-            });
+        let renderer: PgsRenderer = Arc::new(|_context: PgsRenderContext| -> RenderFuture {
+            Box::pin(async {
+                std::future::pending::<Result<EngineRenderResult, PgsEngineError>>().await
+            })
+        });
         Arc::new(PgsJobManager::new(
             paths.clone(),
             paths.pgs_tmp_dir.clone(),
@@ -752,11 +776,28 @@ mod tests {
         ))
     }
 
-    fn test_app_state(
-        paths: AppPaths,
-        pgs: Arc<PgsJobManager>,
-        mcp: Arc<McpServerManager>,
-    ) -> AppState {
+    fn test_mcp_manager(paths: &AppPaths, pgs: &Arc<PgsJobManager>) -> Arc<McpManager> {
+        let callback: McpStatusCallback = Arc::new(|_| {});
+        Arc::new(McpManager::new(
+            McpContext {
+                app_version: "1.0.0-test".to_string(),
+                paths: paths.clone(),
+                pgs: Arc::clone(pgs),
+            },
+            callback,
+        ))
+    }
+
+    fn test_mcp_config(port: u16) -> McpConfig {
+        McpConfig {
+            enabled: true,
+            bind_mode: McpBindMode::LocalOnly,
+            port,
+            access_mode: McpAccessMode::ReadWrite,
+        }
+    }
+
+    fn test_app_state(paths: AppPaths, pgs: Arc<PgsJobManager>, mcp: Arc<McpManager>) -> AppState {
         AppState {
             paths,
             pgs,
@@ -769,6 +810,43 @@ mod tests {
         }
     }
 
+    fn read_mcp_disk_snapshot(paths: &AppPaths) -> (Vec<u8>, Vec<u8>) {
+        let settings = std::fs::read(paths.data_dir.join(MCP_SETTINGS_FILE))
+            .expect("read persisted mcp settings");
+        let token = std::fs::read(token_file_path(&paths.data_dir)).expect("read mcp token file");
+        (settings, token)
+    }
+
+    fn raw_mcp_post(port: u16, token: Option<&str>, body: &str) -> (u16, String) {
+        use std::io::{Read, Write};
+
+        let mut stream =
+            std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect test mcp server");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(3)))
+            .expect("set read timeout");
+        let auth_header = token
+            .map(|token| format!("Authorization: Bearer {token}\r\n"))
+            .unwrap_or_default();
+        let request = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: application/json\r\nAccept: application/json\r\nMCP-Protocol-Version: 2025-06-18\r\n{auth_header}Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        stream
+            .write_all(request.as_bytes())
+            .expect("write raw mcp request");
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).expect("read raw mcp response");
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let status = text
+            .lines()
+            .next()
+            .and_then(|line| line.split_whitespace().nth(1))
+            .and_then(|code| code.parse::<u16>().ok())
+            .unwrap_or_else(|| panic!("invalid HTTP response: {text:?}"));
+        (status, text)
+    }
+
     #[test]
     fn mcp_exit_seals_late_auto_start_and_settings_updates() {
         let dir = TestDir::new();
@@ -776,62 +854,94 @@ mod tests {
         paths.ensure_runtime_dirs().expect("runtime dirs");
         let pgs = test_pgs_manager(&paths);
         let port = free_loopback_port();
-        let saved = McpSettings {
-            enabled: true,
-            auto_start: true,
+        let config = test_mcp_config(port);
+
+        let first = test_mcp_manager(&paths, &pgs);
+        let started = tauri::async_runtime::block_on(first.apply_config(config.clone()))
+            .expect("apply mcp config");
+        assert_eq!(started.state, McpServerState::Running);
+        assert_eq!(started.effective_config.as_ref(), Some(&config));
+        let token = first.get_token().expect("initial mcp token").token;
+        assert!(!token.is_empty());
+
+        // 未携带 Bearer Token 必须以 401 拒绝。
+        let (unauthorized_status, _) =
+            raw_mcp_post(port, None, r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#);
+        assert_eq!(unauthorized_status, 401);
+
+        // 授权请求可完成 ping。
+        let (ping_status, ping_body) = raw_mcp_post(
             port,
-            auth_token: Some("exit-token".to_string()),
-        };
-        save_settings(&paths, &saved).expect("save settings");
-        let mcp = Arc::new(McpServerManager::new(McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths: paths.clone(),
-            pgs: Arc::clone(&pgs),
-        }));
+            Some(&token),
+            r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#,
+        );
+        assert_eq!(ping_status, 200);
+        assert!(
+            ping_body.contains("\"result\""),
+            "授权 ping 应返回 result：{ping_body}"
+        );
+
+        // 写工具真正进入控制工具实现（而非被只读模式拦截），证明当前为 ReadWrite。
+        let (write_status, write_body) = raw_mcp_post(
+            port,
+            Some(&token),
+            r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"subtitle_pgs_cancel_job","arguments":{"id":"missing-job"}}}"#,
+        );
+        assert_eq!(write_status, 200);
+        assert!(
+            write_body.contains("任务不存在或已过期"),
+            "ReadWrite 模式应执行控制工具：{write_body}"
+        );
+        assert!(
+            !write_body.contains("只读模式"),
+            "ReadWrite 模式不得被只读拦截：{write_body}"
+        );
+
+        // 停掉首次实例后，用同一持久化目录重建管理器，验证 start_initial_if_enabled 自动拉起配置与 Token。
+        assert!(
+            tauri::async_runtime::block_on(first.shutdown_and_wait(Duration::from_secs(2))),
+            "首次实例应优雅停服"
+        );
+        let mcp = test_mcp_manager(&paths, &pgs);
+        let restarted = tauri::async_runtime::block_on(mcp.start_initial_if_enabled());
+        assert_eq!(restarted.state, McpServerState::Running);
+        assert_eq!(restarted.effective_config.as_ref(), Some(&config));
+        assert_eq!(mcp.get_token().expect("reloaded token").token, token);
+
         let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
-
-        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
-        assert!(started.running);
-        assert_eq!(started.port, port);
-
+        let disk_before_exit = read_mcp_disk_snapshot(&paths);
         shutdown_app_services(&state);
-        assert!(!mcp.status().running);
-        assert_eq!(load_settings(&paths), saved, "退出停服不得改写磁盘配置");
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
+        assert_eq!(
+            read_mcp_disk_snapshot(&paths),
+            disk_before_exit,
+            "退出停服不得改写磁盘配置或 Token 文件"
+        );
         assert!(!paths.pgs_tmp_dir.exists());
 
         // 退出后迟到的自动启动不得重新绑定。
-        let late_start = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
-        assert!(!late_start.running);
-        assert_eq!(load_settings(&paths), saved);
+        let late_start = tauri::async_runtime::block_on(mcp.start_initial_if_enabled());
+        assert_ne!(late_start.state, McpServerState::Running);
+        assert_eq!(read_mcp_disk_snapshot(&paths), disk_before_exit);
 
-        // 退出后迟到的字段级与全量更新均必须被拒绝，且不改写磁盘、不绑定端口。
-        let late_patch =
-            tauri::async_runtime::block_on(mcp.apply_settings_update(McpSettingsUpdate {
-                enabled: Some(true),
-                auto_start: Some(true),
-                port: Some(port),
-                auth_token_action: Some(McpAuthTokenAction::Set {
-                    token: "changed-token".to_string(),
-                }),
-            }));
-        assert!(late_patch.is_err());
-        let late_full = tauri::async_runtime::block_on(mcp.update_settings(McpSettings {
+        // 退出后迟到的配置更新必须被拒绝，且不改写磁盘、不绑定端口。
+        let late_update = tauri::async_runtime::block_on(mcp.apply_config(McpConfig {
             enabled: true,
-            auto_start: true,
+            bind_mode: McpBindMode::LocalOnly,
             port,
-            auth_token: Some("changed-token".to_string()),
+            access_mode: McpAccessMode::ReadOnly,
         }));
-        assert!(late_full.is_err());
-        assert!(!mcp.status().running);
-        assert_eq!(load_settings(&paths), saved);
-        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("退出后端口必须保持未监听");
+        assert!(late_update.is_err());
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
+        assert_eq!(read_mcp_disk_snapshot(&paths), disk_before_exit);
+        let probe =
+            std::net::TcpListener::bind(("127.0.0.1", port)).expect("退出后端口必须保持未监听");
         drop(probe);
 
         // 重复退出事件共享同一次清理且幂等。
         shutdown_app_services(&state);
-        assert!(!mcp.status().running);
-        assert_eq!(load_settings(&paths), saved);
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
+        assert_eq!(read_mcp_disk_snapshot(&paths), disk_before_exit);
         assert!(!paths.pgs_tmp_dir.exists());
     }
 
@@ -842,27 +952,19 @@ mod tests {
         paths.ensure_runtime_dirs().expect("runtime dirs");
         let pgs = test_pgs_manager(&paths);
         let port = free_loopback_port();
-        let saved = McpSettings {
-            enabled: true,
-            auto_start: true,
-            port,
-            auth_token: Some("exit-token".to_string()),
-        };
-        save_settings(&paths, &saved).expect("save settings");
-        let mcp = Arc::new(McpServerManager::new(McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths: paths.clone(),
-            pgs: Arc::clone(&pgs),
-        }));
+        let config = test_mcp_config(port);
+
+        let mcp = test_mcp_manager(&paths, &pgs);
+        let started = tauri::async_runtime::block_on(mcp.apply_config(config.clone()))
+            .expect("apply mcp config");
+        assert_eq!(started.state, McpServerState::Running);
         let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
-        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
-        assert!(started.running);
+        let disk_before_exit = read_mcp_disk_snapshot(&paths);
 
         let job = tauri::async_runtime::block_on(async {
             pgs.create_job(PgsJobInput {
-                ass_content:
-                    "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
-                        .to_string(),
+                ass_content: "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
+                    .to_string(),
                 base_name: "EP01".to_string(),
                 engine: PgsEngineId::Mkvtool,
                 resolution: PgsResolution::P1920x1080,
@@ -879,24 +981,20 @@ mod tests {
         }
 
         shutdown_app_services(&state);
-        assert!(!mcp.status().running);
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
         assert!(pgs.get_job(&job.id).is_none(), "退出后 PGS 任务表应为空");
         assert!(!paths.pgs_tmp_dir.exists(), "退出后 PGS 临时目录应被清理");
 
-        // 退出后迟到的 MCP 自动启动/设置更新不得重新绑定，也不得重建 PGS 临时目录。
-        let late_start = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
-        assert!(!late_start.running);
-        let late_update =
-            tauri::async_runtime::block_on(mcp.apply_settings_update(McpSettingsUpdate {
-                enabled: Some(true),
-                ..Default::default()
-            }));
+        // 退出后迟到的 MCP 自动启动/配置更新不得重新绑定，也不得重建 PGS 临时目录。
+        let late_start = tauri::async_runtime::block_on(mcp.start_initial_if_enabled());
+        assert_ne!(late_start.state, McpServerState::Running);
+        let late_update = tauri::async_runtime::block_on(mcp.apply_config(config));
         assert!(late_update.is_err());
-        assert!(!mcp.status().running);
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
         assert!(!paths.pgs_tmp_dir.exists());
-        assert_eq!(load_settings(&paths), saved);
-        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("退出后端口必须保持未监听");
+        assert_eq!(read_mcp_disk_snapshot(&paths), disk_before_exit);
+        let probe =
+            std::net::TcpListener::bind(("127.0.0.1", port)).expect("退出后端口必须保持未监听");
         drop(probe);
     }
 
@@ -910,21 +1008,14 @@ mod tests {
         paths.ensure_runtime_dirs().expect("runtime dirs");
         let pgs = test_pgs_manager(&paths);
         let port = free_loopback_port();
-        let saved = McpSettings {
-            enabled: true,
-            auto_start: true,
-            port,
-            auth_token: Some("exit-token".to_string()),
-        };
-        save_settings(&paths, &saved).expect("save settings");
-        let mcp = Arc::new(McpServerManager::new(McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths: paths.clone(),
-            pgs: Arc::clone(&pgs),
-        }));
+        let config = test_mcp_config(port);
+
+        let mcp = test_mcp_manager(&paths, &pgs);
+        let started = tauri::async_runtime::block_on(mcp.apply_config(config.clone()))
+            .expect("apply mcp config");
+        assert_eq!(started.state, McpServerState::Running);
         let state = test_app_state(paths.clone(), Arc::clone(&pgs), Arc::clone(&mcp));
-        let started = tauri::async_runtime::block_on(mcp.auto_start_if_configured());
-        assert!(started.running);
+        let disk_before_exit = read_mcp_disk_snapshot(&paths);
 
         let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
         let (finished_tx, finished_rx) = std::sync::mpsc::channel::<()>();
@@ -965,9 +1056,8 @@ mod tests {
 
         let job = tauri::async_runtime::block_on(async {
             pgs.create_job(PgsJobInput {
-                ass_content:
-                    "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
-                        .to_string(),
+                ass_content: "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,hi\n"
+                    .to_string(),
                 base_name: "EP01".to_string(),
                 engine: PgsEngineId::Mkvtool,
                 resolution: PgsResolution::P1920x1080,
@@ -987,7 +1077,7 @@ mod tests {
 
         // 触发应用退出并确认 MCP 已停、作业表已清空、pgs_tmp_dir 已删除。
         shutdown_app_services(&state);
-        assert!(!mcp.status().running);
+        assert_ne!(mcp.get_status().state, McpServerState::Running);
         assert_eq!(pgs.job_count(), 0, "退出后 PGS 作业表必须为空");
         assert!(pgs.get_job(&job.id).is_none());
         assert!(!paths.pgs_tmp_dir.exists(), "退出后 pgs_tmp_dir 必须不存在");
@@ -1014,8 +1104,8 @@ mod tests {
 
         // 退出后新的桌面/同步 PGS 提交也必须被拒绝。
         let late_create = pgs.create_job(PgsJobInput {
-            ass_content:
-                "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,late\n".to_string(),
+            ass_content: "[Events]\nDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,late\n"
+                .to_string(),
             base_name: "EP02".to_string(),
             engine: PgsEngineId::Mkvtool,
             resolution: PgsResolution::P1920x1080,
@@ -1026,9 +1116,13 @@ mod tests {
             late_create.unwrap_err().code.as_deref(),
             Some("SERVICE_SHUTTING_DOWN")
         );
-        assert_eq!(load_settings(&paths), saved);
-        let probe = std::net::TcpListener::bind(("127.0.0.1", port))
-            .expect("退出后端口必须保持未监听");
+        let late_start = tauri::async_runtime::block_on(mcp.start_initial_if_enabled());
+        assert_ne!(late_start.state, McpServerState::Running);
+        let late_update = tauri::async_runtime::block_on(mcp.apply_config(config));
+        assert!(late_update.is_err());
+        assert_eq!(read_mcp_disk_snapshot(&paths), disk_before_exit);
+        let probe =
+            std::net::TcpListener::bind(("127.0.0.1", port)).expect("退出后端口必须保持未监听");
         drop(probe);
 
         pgs.set_font_dir_hooks_for_test(None, None);

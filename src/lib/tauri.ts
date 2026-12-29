@@ -1,4 +1,5 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
+import { listen } from '@tauri-apps/api/event';
 
 /** 与 `src-tauri/src/lib.rs` 中 `AppInfo`（camelCase 序列化）保持一致。 */
 export interface AppInfo {
@@ -12,38 +13,60 @@ export interface AppInfo {
   webviewDataDir: string | null;
 }
 
-/** 与 `subtitle_core::mcp::McpSettings`（camelCase）保持一致。 */
-export interface McpSettings {
+/** 与 `subtitle_core::mcp::McpAccessMode`（snake_case）保持一致。 */
+export type McpAccessMode = 'read_only' | 'read_write';
+
+/** 与 `subtitle_core::mcp::McpBindMode`（serde tag = kind, snake_case）保持一致。 */
+export type McpBindMode =
+  | { kind: 'local_only' }
+  | { kind: 'interface_ip'; ip: string };
+
+/** 与 `subtitle_core::mcp::McpConfig`（camelCase）保持一致。 */
+export interface McpConfig {
   enabled: boolean;
-  autoStart: boolean;
+  bindMode: McpBindMode;
   port: number;
-  authToken: string | null;
+  accessMode: McpAccessMode;
 }
 
-/** 与 `subtitle_core::mcp::McpToolSummary`（camelCase）保持一致。 */
-export interface McpToolSummary {
+/** 与 `subtitle_core::mcp::McpServerState`（snake_case）保持一致。 */
+export type McpServerState = 'disabled' | 'starting' | 'running' | 'stopping' | 'failed';
+
+/** 与 `subtitle_core::mcp::McpToolCatalogItem`（camelCase）保持一致。 */
+export interface McpToolCatalogItem {
   name: string;
   description: string;
+  access: McpAccessMode;
 }
 
-/** 与 `subtitle_core::mcp::McpStatusSnapshot`（camelCase）保持一致。 */
-export interface McpStatusSnapshot {
-  enabled: boolean;
-  autoStart: boolean;
-  port: number;
-  hasAuthToken: boolean;
-  running: boolean;
-  endpointUrl: string;
+/** 与 `subtitle_core::mcp::McpStatusDto`（camelCase）保持一致。 */
+export interface McpStatusDto {
+  state: McpServerState;
+  desiredConfig: McpConfig;
+  effectiveConfig: McpConfig | null;
+  effectiveListenAddr: string | null;
+  accessMode: McpAccessMode;
   lastError: string | null;
+  tokenConfigured: boolean;
   toolCount: number;
-  tools: McpToolSummary[];
+  tools: McpToolCatalogItem[];
 }
 
-/** 与 `subtitle_core::mcp::McpAuthTokenAction`（serde tag = mode）保持一致。 */
-export type McpAuthTokenAction =
-  | { mode: 'keep' }
-  | { mode: 'set'; token: string }
-  | { mode: 'clear' };
+/** 与 `subtitle_core::mcp::McpTokenDto`（camelCase）保持一致。 */
+export interface McpTokenDto {
+  token: string;
+}
+
+/** 与 `subtitle_core::mcp::NetworkInterfaceKind`（snake_case）保持一致。 */
+export type NetworkInterfaceKind = 'loopback' | 'tailscale' | 'lan' | 'other';
+
+/** 与 `subtitle_core::mcp::NetworkInterfaceDto`（camelCase）保持一致。 */
+export interface NetworkInterfaceDto {
+  name: string;
+  ip: string;
+  kind: NetworkInterfaceKind;
+  recommended: boolean;
+}
 
 /** 与 `subtitle_core::llm::LlmProxyMode`（camelCase）保持一致。 */
 export type LlmProxyMode = 'direct' | 'system' | 'custom';
@@ -65,14 +88,6 @@ export type LlmProxyCustomUrlAction =
 export interface LlmProxySettingsUpdate {
   mode: LlmProxyMode;
   customUrlAction?: LlmProxyCustomUrlAction;
-}
-
-/** 与 `subtitle_core::mcp::McpSettingsUpdate`（camelCase，字段级合并）保持一致。 */
-export interface McpSettingsUpdate {
-  enabled?: boolean;
-  autoStart?: boolean;
-  port?: number;
-  authTokenAction?: McpAuthTokenAction;
 }
 
 /**
@@ -116,18 +131,59 @@ export function openCustomFontsDir(): Promise<void> {
   return invokeTauri<void>('open_custom_fonts_dir');
 }
 
-export function getMcpStatus(): Promise<McpStatusSnapshot> {
+const MCP_DESKTOP_ONLY_ERROR = 'MCP 服务仅在桌面端可用';
+
+export function getMcpStatus(): Promise<McpStatusDto> {
   if (!isTauriRuntime()) {
-    return Promise.reject(new Error('MCP 服务仅在桌面端可用'));
+    return Promise.reject(new Error(MCP_DESKTOP_ONLY_ERROR));
   }
-  return invokeTauri<McpStatusSnapshot>('mcp_get_status');
+  return invokeTauri<McpStatusDto>('get_mcp_status');
 }
 
-export function updateMcpSettings(patch: McpSettingsUpdate): Promise<McpStatusSnapshot> {
+export function applyMcpConfig(config: McpConfig): Promise<McpStatusDto> {
   if (!isTauriRuntime()) {
-    return Promise.reject(new Error('MCP 服务仅在桌面端可用'));
+    return Promise.reject(new Error(MCP_DESKTOP_ONLY_ERROR));
   }
-  return invokeTauri<McpStatusSnapshot>('mcp_update_settings', { patch });
+  return invokeTauri<McpStatusDto>('apply_mcp_config', { config });
+}
+
+export function getMcpToken(): Promise<McpTokenDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(MCP_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<McpTokenDto>('get_mcp_token');
+}
+
+export function rotateMcpToken(): Promise<McpTokenDto> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(MCP_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<McpTokenDto>('rotate_mcp_token');
+}
+
+export function listNetworkInterfaces(): Promise<NetworkInterfaceDto[]> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(MCP_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<NetworkInterfaceDto[]>('list_network_interfaces');
+}
+
+/**
+ * 订阅 MCP 状态推送事件；非 Tauri 环境或监听注册失败时返回无害的空取消函数。
+ */
+export async function subscribeMcpStatus(
+  handler: (status: McpStatusDto) => void,
+): Promise<() => void> {
+  if (!isTauriRuntime()) {
+    return () => {};
+  }
+  try {
+    return await listen<McpStatusDto>('mcp://status', (event) => {
+      handler(event.payload);
+    });
+  } catch {
+    return () => {};
+  }
 }
 
 export function getLlmProxySettings(): Promise<LlmProxySettingsView> {

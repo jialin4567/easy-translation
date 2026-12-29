@@ -12,8 +12,13 @@ description = "字幕大师核心业务层：便携路径、字体扫描、LLM �
 test-hooks = []
 
 [dependencies]
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
 encoding_rs = "0.8"
+hyper = { version = "1", default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", default-features = false, features = ["http1", "server", "service", "tokio"] }
+if-addrs = "0.13"
 regex = "1"
+sha2 = "0.11"
 reqwest = { version = "0.12", default-features = false, features = [
   "rustls-tls",
   "json",

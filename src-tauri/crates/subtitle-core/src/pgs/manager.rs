@@ -243,6 +243,38 @@ impl PgsJobManager {
         Ok(snapshot)
     }
 
+    /// 纯只读查看任务快照：仅在内存锁内读取当前记录，不触发过期淘汰、产物清理或磁盘 I/O。
+    pub fn peek_job_readonly(&self, id: &str) -> Option<PgsJobSnapshot> {
+        let now = now_ms();
+        let inner = self.lock();
+        inner
+            .jobs
+            .get(id)
+            .map(|job| snapshot_of(job, &inner.queue, now))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn expire_job_timestamps_for_test(
+        &self,
+        id: &str,
+        expire_artifact: bool,
+        expire_metadata: bool,
+    ) {
+        let past = now_ms().saturating_sub(1_000);
+        let mut inner = self.lock();
+        if let Some(job) = inner.jobs.get_mut(id) {
+            if let Some(handle) = job.cleanup_handle.take() {
+                handle.abort();
+            }
+            if expire_artifact {
+                job.expires_at = Some(past);
+            }
+            if expire_metadata {
+                job.metadata_expires_at = Some(past);
+            }
+        }
+    }
+
     pub fn get_job(&self, id: &str) -> Option<PgsJobSnapshot> {
         let now = now_ms();
         let mut inner = self.lock();

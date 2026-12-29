@@ -1,28 +1,38 @@
 import { act, createElement } from 'react';
 import type { Root } from 'react-dom/client';
-import { renderToStaticMarkup } from 'react-dom/server';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
-  McpClientConfigPreview,
+  DEFAULT_MCP_PORT,
+  MAX_MCP_PORT,
+  MCP_CLIENT_TOKEN_PLACEHOLDER,
+  MIN_MCP_PORT,
   McpSettingsModal,
   McpSingleFlightGate,
   attemptMcpDialogClose,
-  buildApplyAdvancedPatch,
-  buildClearTokenPatch,
   buildMcpClientConfig,
-  buildToggleAutoStartPatch,
-  buildToggleEnabledPatch,
+  buildMcpListenUrl,
+  buildNetworkInterfaceOptions,
   canCloseMcpDialog,
-  generateAuthToken,
-  getAuthTokenStatusLabel,
-  isCryptoRandomAvailable,
-  submitMcpSettingsPatch,
+  createDraftRaceController,
+  createStatusPushSequencer,
+  createTokenOpRaceController,
+  shouldShowEffectivePlaintextWarning,
+  shouldShowPlaintextLanWarning,
+  validateMcpPort,
 } from '@/components/McpSettingsModal';
-import type { McpStatusSnapshot, McpSettingsUpdate } from '@/lib/tauri';
+import type {
+  McpConfig,
+  McpStatusDto,
+  NetworkInterfaceDto,
+} from '@/lib/tauri';
 
 const coreMocks = vi.hoisted(() => ({
   invoke: vi.fn(),
   isTauri: vi.fn(() => false),
+}));
+
+const eventMocks = vi.hoisted(() => ({
+  listen: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -30,22 +40,43 @@ vi.mock('@tauri-apps/api/core', () => ({
   isTauri: coreMocks.isTauri,
 }));
 
-function makeSnapshot(overrides: Partial<McpStatusSnapshot> = {}): McpStatusSnapshot {
+vi.mock('@tauri-apps/api/event', () => ({
+  listen: eventMocks.listen,
+}));
+
+function makeConfig(overrides: Partial<McpConfig> = {}): McpConfig {
   return {
     enabled: true,
-    autoStart: false,
+    bindMode: { kind: 'local_only' },
     port: 8901,
-    hasAuthToken: true,
-    running: true,
-    endpointUrl: 'http://127.0.0.1:8901/mcp',
-    lastError: null,
-    toolCount: 2,
-    tools: [
-      { name: 'clean_subtitle', description: '清理字幕' },
-      { name: 'render_pgs', description: '渲染 PGS' },
-    ],
+    accessMode: 'read_only',
     ...overrides,
   };
+}
+
+function makeStatus(overrides: Partial<McpStatusDto> = {}): McpStatusDto {
+  return {
+    state: 'running',
+    desiredConfig: makeConfig(),
+    effectiveConfig: makeConfig(),
+    effectiveListenAddr: '127.0.0.1:8901',
+    accessMode: 'read_only',
+    lastError: null,
+    tokenConfigured: true,
+    toolCount: 1,
+    tools: [{ name: 'ping', description: '健康检查', access: 'read_only' }],
+    ...overrides,
+  };
+}
+
+function makeInterfaces(): NetworkInterfaceDto[] {
+  return [
+    { name: 'lo', ip: '127.0.0.1', kind: 'loopback', recommended: false },
+    { name: 'lo6', ip: '::1', kind: 'loopback', recommended: false },
+    { name: 'tailscale0', ip: '100.64.0.2', kind: 'tailscale', recommended: true },
+    { name: 'eth0', ip: '192.168.1.20', kind: 'lan', recommended: false },
+    { name: 'docker0', ip: '172.17.0.1', kind: 'other', recommended: false },
+  ];
 }
 
 beforeEach(() => {
@@ -58,85 +89,257 @@ afterEach(() => {
   vi.restoreAllMocks();
 });
 
-describe('token update intent', () => {
-  it('sends only enabled in the patch argument and never includes token clear', async () => {
-    coreMocks.isTauri.mockReturnValue(true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
-    const updated = makeSnapshot({ enabled: false, running: false });
-    coreMocks.invoke.mockResolvedValue(updated);
-    const { updateMcpSettings } = await import('@/lib/tauri');
-
-    const patch = buildToggleEnabledPatch(false);
-    expect(patch).toEqual({ enabled: false });
-    expect(Object.keys(patch)).toEqual(['enabled']);
-    expect('authTokenAction' in patch).toBe(false);
-
-    const result = await updateMcpSettings(patch);
-    expect(coreMocks.invoke).toHaveBeenCalledWith('mcp_update_settings', {
-      patch: { enabled: false },
-    });
-    expect(result).toEqual(updated);
+describe('validateMcpPort', () => {
+  it('exposes the v2 port constants', () => {
+    expect(DEFAULT_MCP_PORT).toBe(8901);
+    expect(MIN_MCP_PORT).toBe(1024);
+    expect(MAX_MCP_PORT).toBe(65535);
+    expect(MCP_CLIENT_TOKEN_PLACEHOLDER).toBe('<YOUR_MCP_TOKEN>');
   });
 
-  it('sends only autoStart for auto-start toggle and keeps saved token untouched', async () => {
-    coreMocks.isTauri.mockReturnValue(true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
-    coreMocks.invoke.mockResolvedValue(makeSnapshot({ autoStart: true }));
-    const { updateMcpSettings } = await import('@/lib/tauri');
-
-    const patch = buildToggleAutoStartPatch(true);
-    expect(patch).toEqual({ autoStart: true });
-    expect(Object.keys(patch)).toEqual(['autoStart']);
-    expect('port' in patch).toBe(false);
-    expect('authTokenAction' in patch).toBe(false);
-
-    await updateMcpSettings(patch);
-    expect(coreMocks.invoke).toHaveBeenCalledWith('mcp_update_settings', {
-      patch: { autoStart: true },
-    });
+  it('accepts valid integers including the configured boundaries', () => {
+    expect(validateMcpPort('8901')).toEqual({ valid: true, port: 8901 });
+    expect(validateMcpPort(' 9000 ')).toEqual({ valid: true, port: 9000 });
+    expect(validateMcpPort('1024')).toEqual({ valid: true, port: 1024 });
+    expect(validateMcpPort('65535')).toEqual({ valid: true, port: 65535 });
   });
 
-  it('uses explicit keep/set/clear token intents for advanced settings', () => {
-    expect(buildApplyAdvancedPatch(9000, '')).toEqual({ port: 9000 });
-    expect('authTokenAction' in buildApplyAdvancedPatch(9000, '')).toBe(false);
-    expect(buildApplyAdvancedPatch(9000, 'new-token')).toEqual({
-      port: 9000,
-      authTokenAction: { mode: 'set', token: 'new-token' },
-    });
-    expect(buildClearTokenPatch()).toEqual({ authTokenAction: { mode: 'clear' } });
-    expect(getAuthTokenStatusLabel(true)).toBe('已配置鉴权 Token');
-    expect(getAuthTokenStatusLabel(false)).toBe('未配置鉴权 Token');
-  });
-
-  it('does not fall back to Math.random when crypto.getRandomValues is unavailable', () => {
-    const randomSpy = vi.spyOn(Math, 'random');
-    vi.stubGlobal('crypto', undefined);
-
-    expect(isCryptoRandomAvailable()).toBe(false);
-    expect(generateAuthToken()).toBeNull();
-    expect(randomSpy).not.toHaveBeenCalled();
-
-    vi.stubGlobal('crypto', {});
-    expect(generateAuthToken()).toBeNull();
-    expect(randomSpy).not.toHaveBeenCalled();
-  });
-
-  it('generates a token with crypto.getRandomValues when available', () => {
-    vi.stubGlobal('crypto', {
-      getRandomValues: (bytes: Uint8Array) => {
-        bytes.fill(0xab);
-        return bytes;
-      },
-    });
-    expect(isCryptoRandomAvailable()).toBe(true);
-    expect(generateAuthToken()).toBe(`smcp_${'ab'.repeat(24)}`);
+  it('rejects empty, non-numeric, out-of-range and fractional inputs', () => {
+    for (const input of ['', '   ']) {
+      const result = validateMcpPort(input);
+      expect(result.valid).toBe(false);
+    }
+    for (const input of ['abc', '8901.5', '-1', '1e4', '0x2265']) {
+      expect(validateMcpPort(input).valid).toBe(false);
+    }
+    for (const input of ['0', '80', '1023', '65536', '999999']) {
+      expect(validateMcpPort(input).valid).toBe(false);
+    }
   });
 });
 
-describe('pending save', () => {
-  it('rejects Escape, overlay, and close button attempts while busy', () => {
-    const onClose = vi.fn();
+describe('buildMcpListenUrl', () => {
+  it('builds URLs for IPv4 and localhost listen addresses', () => {
+    expect(buildMcpListenUrl('127.0.0.1:8901')).toBe('http://127.0.0.1:8901/mcp');
+    expect(buildMcpListenUrl('127.0.0.1:8901')).toBe('http://127.0.0.1:8901/mcp');
+    expect(buildMcpListenUrl('localhost:9000')).toBe('http://localhost:9000/mcp');
+  });
 
+  it('builds URLs for bracketed IPv6 and bare IPv6 addresses', () => {
+    expect(buildMcpListenUrl('[::1]:8901')).toBe('http://[::1]:8901/mcp');
+    expect(buildMcpListenUrl('::1')).toBe('http://[::1]/mcp');
+    expect(buildMcpListenUrl('[fe80::1]:8901')).toBe('http://[fe80::1]:8901/mcp');
+  });
+
+  it('trims outer whitespace and normalizes leading scheme or trailing slash', () => {
+    expect(buildMcpListenUrl('  192.168.1.20:8901  ')).toBe('http://192.168.1.20:8901/mcp');
+    expect(buildMcpListenUrl('http://127.0.0.1:8901/')).toBe('http://127.0.0.1:8901/mcp');
+  });
+
+  it('returns null for empty, missing, malformed or unsafe addresses', () => {
+    expect(buildMcpListenUrl(null)).toBeNull();
+    expect(buildMcpListenUrl('')).toBeNull();
+    expect(buildMcpListenUrl('   ')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1')).toBeNull();
+    expect(buildMcpListenUrl('localhost')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1:')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1:99999')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1:0')).toBeNull();
+    expect(buildMcpListenUrl('[::1')).toBeNull();
+    expect(buildMcpListenUrl('[not-ipv6]:8901')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1:8901 extra')).toBeNull();
+    expect(buildMcpListenUrl('127.0.0.1:8901\n')).toBe('http://127.0.0.1:8901/mcp');
+    expect(buildMcpListenUrl('127.0.0.1:89\u000001')).toBeNull();
+    expect(buildMcpListenUrl('999.1.1.1:8901')).toBeNull();
+  });
+});
+
+describe('buildNetworkInterfaceOptions', () => {
+  it('starts with local-only and filters loopback interfaces', () => {
+    const options = buildNetworkInterfaceOptions(makeInterfaces(), { kind: 'local_only' });
+    expect(options[0]).toEqual({ value: 'local', label: '127.0.0.1（仅本机）' });
+    expect(options.some((option) => option.label.includes('127.0.0.1 ·'))).toBe(false);
+    expect(options.some((option) => option.label.includes('::1'))).toBe(false);
+  });
+
+  it('labels Tailscale, LAN and other interfaces with recommended wording', () => {
+    const options = buildNetworkInterfaceOptions(makeInterfaces(), { kind: 'local_only' });
+    expect(options).toEqual([
+      { value: 'local', label: '127.0.0.1（仅本机）' },
+      { value: 'ip:100.64.0.2', label: '100.64.0.2 · tailscale0（Tailscale 推荐）' },
+      { value: 'ip:192.168.1.20', label: '192.168.1.20 · eth0（局域网 IP）' },
+      { value: 'ip:172.17.0.1', label: '172.17.0.1 · docker0（其他网卡）' },
+    ]);
+  });
+
+  it('deduplicates repeated IPs and preserves unknown current interface_ip', () => {
+    const interfaces: NetworkInterfaceDto[] = [
+      ...makeInterfaces(),
+      { name: 'eth0-alias', ip: '192.168.1.20', kind: 'lan', recommended: false },
+    ];
+    const known = buildNetworkInterfaceOptions(interfaces, {
+      kind: 'interface_ip',
+      ip: '192.168.1.20',
+    });
+    expect(known.filter((option) => option.value === 'ip:192.168.1.20')).toHaveLength(1);
+
+    const unknown = buildNetworkInterfaceOptions(interfaces, {
+      kind: 'interface_ip',
+      ip: '10.0.0.9',
+    });
+    expect(unknown[unknown.length - 1]).toEqual({
+      value: 'ip:10.0.0.9',
+      label: '10.0.0.9（当前配置）',
+    });
+  });
+});
+
+describe('shouldShowPlaintextLanWarning', () => {
+  it('does not warn for local-only or Tailscale bindings', () => {
+    expect(shouldShowPlaintextLanWarning({ kind: 'local_only' }, makeInterfaces())).toBe(false);
+    expect(
+      shouldShowPlaintextLanWarning(
+        { kind: 'interface_ip', ip: '100.64.0.2' },
+        makeInterfaces(),
+      ),
+    ).toBe(false);
+  });
+
+  it('warns for LAN and unknown non-loopback interface IPs', () => {
+    expect(
+      shouldShowPlaintextLanWarning(
+        { kind: 'interface_ip', ip: '192.168.1.20' },
+        makeInterfaces(),
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowPlaintextLanWarning(
+        { kind: 'interface_ip', ip: '10.0.0.9' },
+        makeInterfaces(),
+      ),
+    ).toBe(true);
+    expect(
+      shouldShowPlaintextLanWarning(
+        { kind: 'interface_ip', ip: '172.17.0.1' },
+        makeInterfaces(),
+      ),
+    ).toBe(true);
+  });
+
+  it('treats loopback interface IPs as safe', () => {
+    expect(
+      shouldShowPlaintextLanWarning(
+        { kind: 'interface_ip', ip: '127.0.0.1' },
+        makeInterfaces(),
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowPlaintextLanWarning({ kind: 'interface_ip', ip: '::1' }, makeInterfaces()),
+    ).toBe(false);
+  });
+
+  it('detects plaintext warnings from effective listen address independently of draft', () => {
+    expect(shouldShowEffectivePlaintextWarning(null, makeInterfaces())).toBe(false);
+    expect(shouldShowEffectivePlaintextWarning('127.0.0.1:8901', makeInterfaces())).toBe(false);
+    expect(shouldShowEffectivePlaintextWarning('localhost:8901', makeInterfaces())).toBe(false);
+    expect(shouldShowEffectivePlaintextWarning('[::1]:8901', makeInterfaces())).toBe(false);
+    expect(shouldShowEffectivePlaintextWarning('100.64.0.2:8901', makeInterfaces())).toBe(false);
+    expect(shouldShowEffectivePlaintextWarning('192.168.1.20:8901', makeInterfaces())).toBe(true);
+    expect(shouldShowEffectivePlaintextWarning('10.0.0.9:8901', makeInterfaces())).toBe(true);
+    expect(shouldShowEffectivePlaintextWarning('100.128.0.1:8901', makeInterfaces())).toBe(true);
+    expect(shouldShowEffectivePlaintextWarning('not-an-address', makeInterfaces())).toBe(false);
+  });
+});
+
+describe('buildMcpClientConfig', () => {
+  it('emits subtitle-master HTTP config with placeholder token when no token is supplied', () => {
+    const json = buildMcpClientConfig('http://127.0.0.1:8901/mcp');
+    const parsed = JSON.parse(json) as {
+      mcpServers: Record<
+        string,
+        { type: string; url: string; headers: { Authorization: string } }
+      >;
+    };
+    expect(parsed.mcpServers['subtitle-master']).toEqual({
+      type: 'http',
+      url: 'http://127.0.0.1:8901/mcp',
+      headers: { Authorization: `Bearer ${MCP_CLIENT_TOKEN_PLACEHOLDER}` },
+    });
+    expect(json).toContain('\n  ');
+  });
+
+  it('uses placeholder for null/empty/whitespace tokens and real token otherwise', () => {
+    for (const token of [null, undefined, '', '   ']) {
+      const json = buildMcpClientConfig('http://127.0.0.1:8901/mcp', token);
+      expect(json).toContain(`Bearer ${MCP_CLIENT_TOKEN_PLACEHOLDER}`);
+    }
+    const real = buildMcpClientConfig('http://100.64.0.2:8901/mcp', 'token-abc');
+    const parsed = JSON.parse(real) as {
+      mcpServers: Record<string, { headers: { Authorization: string } }>;
+    };
+    expect(parsed.mcpServers['subtitle-master'].headers.Authorization).toBe('Bearer token-abc');
+  });
+});
+
+describe('race controllers', () => {
+  it('keeps draft edits made during apply dirty instead of being clobbered', () => {
+    const controller = createDraftRaceController();
+    const submitted = controller.snapshot();
+
+    // 模拟提交期间用户继续编辑：版本推进后旧提交回包不得视为当前草稿。
+    controller.markEdited();
+    expect(controller.isCurrent(submitted)).toBe(false);
+
+    // 重新提交并成功后同步会再次推进版本并使旧版本失效。
+    const resubmitted = controller.snapshot();
+    expect(controller.isCurrent(resubmitted)).toBe(true);
+    controller.markSynced();
+    expect(controller.isCurrent(resubmitted)).toBe(false);
+  });
+
+  it('invalidates in-flight token reads when rotation bumps tokenOpVersionRef', () => {
+    const controller = createTokenOpRaceController();
+    const reading = controller.snapshot();
+    expect(controller.isCurrent(reading)).toBe(true);
+
+    controller.invalidate();
+    expect(controller.isCurrent(reading)).toBe(false);
+    expect(controller.version).toBe(reading + 1);
+
+    const rotated = controller.snapshot();
+    expect(controller.isCurrent(rotated)).toBe(true);
+    controller.invalidate();
+    expect(controller.isCurrent(rotated)).toBe(false);
+  });
+
+  it('ignores a late initial snapshot after a pushed status event arrives', () => {
+    const sequencer = createStatusPushSequencer();
+    const snapshotSeq = sequencer.captureSnapshotSeq();
+    expect(sequencer.isSnapshotCurrent(snapshotSeq)).toBe(true);
+
+    sequencer.recordPush();
+    expect(sequencer.isSnapshotCurrent(snapshotSeq)).toBe(false);
+    expect(sequencer.value).toBe(snapshotSeq + 1);
+
+    const freshSnapshotSeq = sequencer.captureSnapshotSeq();
+    expect(sequencer.isSnapshotCurrent(freshSnapshotSeq)).toBe(true);
+    sequencer.recordPush();
+    sequencer.recordPush();
+    expect(sequencer.value).toBe(snapshotSeq + 3);
+    expect(sequencer.isSnapshotCurrent(freshSnapshotSeq)).toBe(false);
+  });
+
+  it('allows reading status data through a simulator loop without mutating callers', () => {
+    const status = makeStatus();
+    const snapshot = JSON.parse(JSON.stringify(status)) as McpStatusDto;
+    expect(snapshot.desiredConfig.bindMode).toEqual({ kind: 'local_only' });
+    expect(snapshot.tools[0].access).toBe('read_only');
+  });
+});
+
+describe('single-flight gate and close guard', () => {
+  it('blocks Escape/overlay/close attempts while busy', () => {
+    const onClose = vi.fn();
     expect(canCloseMcpDialog(true)).toBe(false);
     expect(attemptMcpDialogClose(true, onClose)).toBe(false);
     expect(onClose).not.toHaveBeenCalled();
@@ -146,351 +349,88 @@ describe('pending save', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('blocks a second write while the first is pending and allows retry after finish', async () => {
+  it('rejects overlapping saves until the in-flight save finishes', async () => {
     const gate = new McpSingleFlightGate();
-    const writes: McpSettingsUpdate[] = [];
-    let resolveFirst!: (snapshot: McpStatusSnapshot) => void;
-    const pending = new Promise<McpStatusSnapshot>((resolve) => {
-      resolveFirst = resolve;
-    });
-    const onClose = vi.fn();
-
-    const startWrite = (patch: McpSettingsUpdate) => {
-      if (!gate.tryStart()) return 'rejected' as const;
-      writes.push(patch);
-      void submitMcpSettingsPatch(patch, () => pending).finally(() => gate.finish());
-      return 'started' as const;
-    };
-
-    expect(startWrite(buildToggleEnabledPatch(false))).toBe('started');
+    expect(gate.tryStart()).toBe(true);
     expect(gate.isBusy).toBe(true);
-    expect(startWrite(buildToggleEnabledPatch(true))).toBe('rejected');
-    expect(writes).toHaveLength(1);
+    expect(gate.tryStart()).toBe(false);
 
-    expect(attemptMcpDialogClose(gate.isBusy, onClose)).toBe(false);
-    expect(onClose).not.toHaveBeenCalled();
-
-    resolveFirst(makeSnapshot({ enabled: false, running: false }));
-    await pending;
     await Promise.resolve();
+    gate.finish();
     expect(gate.isBusy).toBe(false);
-    expect(attemptMcpDialogClose(gate.isBusy, onClose)).toBe(true);
-    expect(onClose).toHaveBeenCalledTimes(1);
-  });
-
-  it('returns the server-confirmed snapshot on success and error text on failure', async () => {
-    const confirmed = makeSnapshot({ enabled: true, running: true });
-    const success = await submitMcpSettingsPatch(
-      buildToggleEnabledPatch(true),
-      vi.fn().mockResolvedValue(confirmed),
-    );
-    expect(success).toEqual({ ok: true, snapshot: confirmed });
-
-    const failure = await submitMcpSettingsPatch(
-      buildToggleEnabledPatch(true),
-      vi.fn().mockRejectedValue(new Error('写入失败')),
-    );
-    expect(failure).toEqual({ ok: false, error: '写入失败' });
-    expect('snapshot' in failure).toBe(false);
-  });
-
-  it('locks close button, Escape, overlay, and duplicate submits while a save is pending in the rendered modal', async () => {
-    coreMocks.isTauri.mockReturnValue(true);
-    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
-    let resolveSave!: (snapshot: McpStatusSnapshot) => void;
-    const pendingSave = new Promise<McpStatusSnapshot>((resolve) => {
-      resolveSave = resolve;
-    });
-    coreMocks.invoke.mockImplementation((command: string) => {
-      if (command === 'mcp_get_status') {
-        return Promise.resolve(makeSnapshot({ enabled: false, running: false, hasAuthToken: false }));
-      }
-      if (command === 'mcp_update_settings') {
-        return pendingSave;
-      }
-      return Promise.reject(new Error(`unexpected command: ${command}`));
-    });
-
-    const onClose = vi.fn();
-    const dom = await mountMcpModal(onClose);
-    try {
-      const saveButton = dom.findButton('应用并保存');
-      const closeButton = dom.findButton('关闭');
-      const overlay = dom.findByRole('presentation');
-
-      await dom.click(saveButton);
-      expect(closeButton.disabled).toBe(true);
-      expect(coreMocks.invoke).toHaveBeenCalledTimes(2); // get_status + 1 update_settings
-
-      // 保存未落盘期间，重复点击保存、点击遮罩、点击关闭按钮、按 Escape 均不得触发二次写入或关闭弹窗。
-      await dom.click(saveButton);
-      await dom.click(closeButton);
-      await dom.click(overlay);
-      await dom.pressEscape();
-      expect(coreMocks.invoke).toHaveBeenCalledTimes(2);
-      expect(onClose).not.toHaveBeenCalled();
-
-      await act(async () => {
-        resolveSave(makeSnapshot({ enabled: false, running: false, hasAuthToken: false }));
-        await pendingSave;
-      });
-      expect(closeButton.disabled).toBe(false);
-
-      await dom.pressEscape();
-      expect(onClose).toHaveBeenCalledTimes(1);
-    } finally {
-      await dom.unmount();
-    }
+    expect(gate.tryStart()).toBe(true);
+    gate.finish();
   });
 });
 
-describe('client config', () => {
-  it('shows configured status on reopen without confirmed token and never outputs unauthenticated config', () => {
-    const snapshot = makeSnapshot({ hasAuthToken: true });
-    const model = buildMcpClientConfig(snapshot, null, false);
+describe('tauri v2 MCP IPC contract', () => {
+  it('rejects IPC calls cleanly outside a Tauri runtime', async () => {
+    const tauri = await import('@/lib/tauri');
+    await expect(tauri.getMcpStatus()).rejects.toThrow('MCP 服务仅在桌面端可用');
+    await expect(tauri.applyMcpConfig(makeConfig())).rejects.toThrow('MCP 服务仅在桌面端可用');
+    await expect(tauri.getMcpToken()).rejects.toThrow('MCP 服务仅在桌面端可用');
+    await expect(tauri.rotateMcpToken()).rejects.toThrow('MCP 服务仅在桌面端可用');
+    await expect(tauri.listNetworkInterfaces()).rejects.toThrow('MCP 服务仅在桌面端可用');
+    expect(coreMocks.invoke).not.toHaveBeenCalled();
 
-    expect(model.description).toContain('已启用鉴权，请填入您保存的 Token');
-    expect(model.description).not.toContain('无需额外请求头');
-    expect(model.copyLabel).toBe('复制 JSON 模板');
-
-    const parsed = JSON.parse(model.visibleJson) as {
-      mcpServers: Record<string, { headers?: { Authorization: string } }>;
-    };
-    expect(parsed.mcpServers['subtitle-master'].headers?.Authorization).toBe(
-      'Bearer <YOUR_MCP_TOKEN>',
-    );
-
-    const markup = renderToStaticMarkup(
-      createElement(McpClientConfigPreview, {
-        snapshot,
-        confirmedToken: null,
-        tokenVisible: false,
-        loading: false,
-        onCopy: vi.fn(),
-      }),
-    );
-    expect(markup).toContain('已启用鉴权，请填入您保存的 Token');
-    expect(markup).not.toContain('无需额外请求头');
+    const unlisten = await tauri.subscribeMcpStatus(() => {});
+    expect(typeof unlisten).toBe('function');
+    expect(eventMocks.listen).not.toHaveBeenCalled();
   });
 
-  it('outputs standard JSON without headers when no token is configured', () => {
-    const snapshot = makeSnapshot({ hasAuthToken: false });
-    const model = buildMcpClientConfig(snapshot, 'should-not-leak', false);
-    const parsed = JSON.parse(model.visibleJson) as {
-      mcpServers: Record<string, { headers?: unknown; url: string }>;
-    };
-    expect(parsed.mcpServers['subtitle-master'].headers).toBeUndefined();
-    expect(model.visibleJson).not.toContain('should-not-leak');
-    expect(model.copyLabel).toBe('复制 JSON 配置');
-  });
-
-  it('hides confirmed token by default, masks pre output, and keeps copy/template JSON valid', () => {
-    const snapshot = makeSnapshot({ hasAuthToken: true });
-    const confirmedToken = 'confirmed"secret\\token';
-    const draft = 'draft"value\\with\\quotes';
-    const hidden = buildMcpClientConfig(snapshot, confirmedToken, false);
-
-    expect(hidden.visibleJson).not.toContain(confirmedToken);
-    expect(hidden.visibleJson).not.toContain(draft);
-    expect(hidden.visibleJson).toContain('Bearer ••••••••');
-    expect(hidden.copyLabel).toBe('复制含 Token 配置');
-
-    const hiddenParsed = JSON.parse(hidden.visibleJson) as {
-      mcpServers: Record<string, { headers?: { Authorization: string } }>;
-    };
-    expect(hiddenParsed.mcpServers['subtitle-master'].headers?.Authorization).toBe(
-      'Bearer ••••••••',
-    );
-
-    const copyParsed = JSON.parse(hidden.copyJson) as {
-      mcpServers: Record<string, { headers?: { Authorization: string } }>;
-    };
-    expect(copyParsed.mcpServers['subtitle-master'].headers?.Authorization).toBe(
-      `Bearer ${confirmedToken}`,
-    );
-
-    const markupHidden = renderToStaticMarkup(
-      createElement(McpClientConfigPreview, {
-        snapshot,
-        confirmedToken,
-        tokenVisible: false,
-        loading: false,
-        onCopy: vi.fn(),
-      }),
-    );
-    expect(markupHidden).not.toContain('confirmed&quot;secret');
-    expect(markupHidden).not.toContain('confirmed"secret');
-    expect(markupHidden).toContain('••••••••');
-
-    const visible = buildMcpClientConfig(snapshot, confirmedToken, true);
-    expect(visible.visibleJson).toContain(JSON.stringify(`Bearer ${confirmedToken}`).slice(1, -1));
-    expect(() => JSON.parse(visible.visibleJson)).not.toThrow();
-    expect(() => JSON.parse(visible.copyJson)).not.toThrow();
-
-    const markupVisible = renderToStaticMarkup(
-      createElement(McpClientConfigPreview, {
-        snapshot,
-        confirmedToken,
-        tokenVisible: true,
-        loading: false,
-        onCopy: vi.fn(),
-      }),
-    );
-    expect(markupVisible).not.toContain('••••••••');
-    expect(markupVisible).toContain('secret');
-    expect(markupVisible).toContain('token');
-  });
-
-  it('never leaks failed draft token and shows loading/no-snapshot preview without default config', () => {
-    const snapshot = makeSnapshot({ hasAuthToken: true });
-    const failedDraft = 'bad"draft\\token';
-    const model = buildMcpClientConfig(snapshot, null, false);
-    expect(model.visibleJson).not.toContain(failedDraft);
-    expect(() => JSON.parse(model.visibleJson)).not.toThrow();
-
-    const loadingMarkup = renderToStaticMarkup(
-      createElement(McpClientConfigPreview, {
-        snapshot: null,
-        confirmedToken: null,
-        tokenVisible: false,
-        loading: true,
-        onCopy: vi.fn(),
-      }),
-    );
-    expect(loadingMarkup).toContain('正在读取已确认的服务状态');
-    expect(loadingMarkup).not.toContain('可直接连接');
-    expect(loadingMarkup).not.toContain('<pre');
-
-    const failedMarkup = renderToStaticMarkup(
-      createElement(McpClientConfigPreview, {
-        snapshot: null,
-        confirmedToken: null,
-        tokenVisible: false,
-        loading: false,
-        onCopy: vi.fn(),
-      }),
-    );
-    expect(failedMarkup).toContain('未能读取已确认的服务状态');
-    expect(failedMarkup).not.toContain('可直接连接');
-    expect(failedMarkup).not.toContain('<pre');
-  });
-
-  it('keeps JSON preview masked when clicking draft show after confirmed-A and only reveals via independent preview toggle', async () => {
+  it('invokes the 5 v2 commands with exact names and arguments', async () => {
     coreMocks.isTauri.mockReturnValue(true);
     vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
-    let currentSnapshot = makeSnapshot({ hasAuthToken: false });
-    coreMocks.invoke.mockImplementation((command: string, args?: { patch?: McpSettingsUpdate }) => {
-      if (command === 'mcp_get_status') {
-        return Promise.resolve(currentSnapshot);
-      }
-      if (command === 'mcp_update_settings') {
-        const patch = args?.patch;
-        if (patch?.authTokenAction?.mode === 'set') {
-          currentSnapshot = makeSnapshot({ hasAuthToken: true, port: patch.port ?? currentSnapshot.port });
-        }
-        return Promise.resolve(currentSnapshot);
-      }
-      return Promise.reject(new Error(`unexpected command: ${command}`));
+    const tauri = await import('@/lib/tauri');
+    const config = makeConfig({
+      bindMode: { kind: 'interface_ip', ip: '100.64.0.2' },
+      accessMode: 'read_write',
     });
 
-    const dom = await mountMcpModal(vi.fn());
-    try {
-      const tokenInput = dom.findInputById('mcp-auth-token');
-      await dom.typeInput(tokenInput, 'confirmed-A');
-      await dom.click(dom.findButton('应用并保存'));
+    coreMocks.invoke
+      .mockResolvedValueOnce(makeStatus())
+      .mockResolvedValueOnce(makeStatus({ desiredConfig: config }))
+      .mockResolvedValueOnce({ token: 'secret' })
+      .mockResolvedValueOnce({ token: 'rotated' })
+      .mockResolvedValueOnce([{ name: 'eth0', ip: '192.168.1.20', kind: 'lan', recommended: false }]);
 
-      // 保存 confirmed-A 后：预览默认脱敏，不含 confirmed-A 明文。
-      const preAfterSave = dom.findFirstByTag('pre');
-      expect(preAfterSave.textContent).toContain('Bearer ••••••••');
-      expect(preAfterSave.textContent).not.toContain('confirmed-A');
+    await expect(tauri.getMcpStatus()).resolves.toEqual(makeStatus());
+    expect(coreMocks.invoke).toHaveBeenNthCalledWith(1, 'get_mcp_status', undefined);
 
-      // 输入未保存草稿 draft-B 并点击输入框旁「显示」：仅输入框变为明文，JSON <pre> 仍脱敏且不含 A 或 B。
-      await dom.typeInput(tokenInput, 'draft-B');
-      await dom.click(dom.findButton('显示'));
-      expect(tokenInput.type).toBe('text');
-      expect(tokenInput.value).toBe('draft-B');
-      expect(preAfterSave.textContent).toContain('Bearer ••••••••');
-      expect(preAfterSave.textContent).not.toContain('confirmed-A');
-      expect(preAfterSave.textContent).not.toContain('draft-B');
+    await tauri.applyMcpConfig(config);
+    expect(coreMocks.invoke).toHaveBeenNthCalledWith(2, 'apply_mcp_config', { config });
 
-      // 只有点击预览区独立开关「显示预览中的 Token」才显示已确认的 confirmed-A（仍不含 draft-B）。
-      await dom.click(dom.findButton('显示预览中的 Token'));
-      expect(preAfterSave.textContent).toContain('Bearer confirmed-A');
-      expect(preAfterSave.textContent).not.toContain('draft-B');
+    await expect(tauri.getMcpToken()).resolves.toEqual({ token: 'secret' });
+    expect(coreMocks.invoke).toHaveBeenNthCalledWith(3, 'get_mcp_token', undefined);
 
-      // 保持预览区明文展开状态下保存新 Token draft-B，previewTokenVisible 必须自动重置为默认脱敏。
-      await dom.click(dom.findButton('应用并保存'));
-      expect(preAfterSave.textContent).toContain('Bearer ••••••••');
-      expect(preAfterSave.textContent).not.toContain('draft-B');
-      expect(dom.findButton('显示预览中的 Token').textContent.trim()).toBe('显示预览中的 Token');
+    await expect(tauri.rotateMcpToken()).resolves.toEqual({ token: 'rotated' });
+    expect(coreMocks.invoke).toHaveBeenNthCalledWith(4, 'rotate_mcp_token', undefined);
 
-      await dom.click(dom.findButton('显示预览中的 Token'));
-      expect(preAfterSave.textContent).toContain('Bearer draft-B');
-      await dom.click(dom.findButton('隐藏预览中的 Token'));
-      expect(preAfterSave.textContent).toContain('Bearer ••••••••');
-      expect(preAfterSave.textContent).not.toContain('draft-B');
-    } finally {
-      await dom.unmount();
-    }
+    await tauri.listNetworkInterfaces();
+    expect(coreMocks.invoke).toHaveBeenNthCalledWith(5, 'list_network_interfaces', undefined);
   });
 
-  it('keeps JSON preview masked after saving a revealed draft-B and copies Bearer draft-B without leaking failed drafts', async () => {
+  it('subscribes to mcp://status and forwards event payloads to the handler', async () => {
     coreMocks.isTauri.mockReturnValue(true);
     vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
-    let shouldFailSave = false;
-    coreMocks.invoke.mockImplementation((command: string, args?: { patch?: McpSettingsUpdate }) => {
-      if (command === 'mcp_get_status') {
-        return Promise.resolve(makeSnapshot({ hasAuthToken: false }));
-      }
-      if (command === 'mcp_update_settings') {
-        if (shouldFailSave) {
-          return Promise.reject(new Error('写入失败'));
-        }
-        return Promise.resolve(
-          makeSnapshot({
-            hasAuthToken: true,
-            port: args?.patch?.port ?? 8901,
-          }),
-        );
-      }
-      return Promise.reject(new Error(`unexpected command: ${command}`));
-    });
+    const unlisten = vi.fn();
+    let listener: ((event: { payload: McpStatusDto }) => void) | undefined;
+    eventMocks.listen.mockImplementation(
+      async (_name: string, callback: (event: { payload: McpStatusDto }) => void) => {
+        listener = callback;
+        return unlisten;
+      },
+    );
+    const { subscribeMcpStatus } = await import('@/lib/tauri');
+    const received: McpStatusDto[] = [];
+    const off = await subscribeMcpStatus((next) => received.push(next));
 
-    const dom = await mountMcpModal(vi.fn());
-    try {
-      const tokenInput = dom.findInputById('mcp-auth-token');
-      await dom.typeInput(tokenInput, 'draft-B');
-      await dom.click(dom.findButton('显示'));
-      expect(tokenInput.type).toBe('text');
-
-      await dom.click(dom.findButton('应用并保存'));
-      const pre = dom.findFirstByTag('pre');
-      expect(pre.textContent).toContain('Bearer ••••••••');
-      expect(pre.textContent).not.toContain('draft-B');
-
-      await dom.click(dom.findButton('复制含 Token 配置'));
-      expect(dom.copiedTexts).toHaveLength(1);
-      const copied = JSON.parse(dom.copiedTexts[0]) as {
-        mcpServers: Record<string, { headers?: { Authorization: string } }>;
-      };
-      expect(copied.mcpServers['subtitle-master'].headers?.Authorization).toBe('Bearer draft-B');
-
-      // 失败的草稿既不得覆盖预览，也不得污染复制输出。
-      shouldFailSave = true;
-      await dom.typeInput(tokenInput, 'failed-draft-C');
-      await dom.click(dom.findButton('应用并保存'));
-      expect(pre.textContent).toContain('Bearer ••••••••');
-      expect(pre.textContent).not.toContain('failed-draft-C');
-      await dom.click(dom.findButton('复制含 Token 配置'));
-      const copiedAfterFailure = JSON.parse(dom.copiedTexts[1]) as {
-        mcpServers: Record<string, { headers?: { Authorization: string } }>;
-      };
-      expect(copiedAfterFailure.mcpServers['subtitle-master'].headers?.Authorization).toBe(
-        'Bearer draft-B',
-      );
-    } finally {
-      await dom.unmount();
-    }
+    expect(eventMocks.listen).toHaveBeenCalledWith('mcp://status', expect.any(Function));
+    const pushed = makeStatus({ state: 'failed', lastError: '端口占用' });
+    listener?.({ payload: pushed });
+    expect(received).toEqual([pushed]);
+    off();
+    expect(unlisten).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -540,24 +480,17 @@ class FakeNode {
   insertBefore<T extends FakeNode>(child: T, refNode: FakeNode | null): T {
     if (child.nodeType === 11) {
       const items = [...child.childNodes];
-      for (const item of items) {
-        this.insertBefore(item, refNode);
-      }
+      for (const item of items) this.insertBefore(item, refNode);
       return child;
     }
-    if (child.parentNode) {
-      child.parentNode.removeChild(child);
-    }
+    if (child.parentNode) child.parentNode.removeChild(child);
     child.parentNode = this;
     if (!refNode) {
       this.childNodes.push(child);
     } else {
       const index = this.childNodes.indexOf(refNode);
-      if (index === -1) {
-        this.childNodes.push(child);
-      } else {
-        this.childNodes.splice(index, 0, child);
-      }
+      if (index === -1) this.childNodes.push(child);
+      else this.childNodes.splice(index, 0, child);
     }
     return child;
   }
@@ -571,7 +504,11 @@ class FakeNode {
     return child;
   }
 
-  addEventListener(type: string, listener: (event: unknown) => void, options?: boolean | { capture?: boolean }) {
+  addEventListener(
+    type: string,
+    listener: (event: unknown) => void,
+    options?: boolean | { capture?: boolean },
+  ) {
     const capture = typeof options === 'boolean' ? options : Boolean(options?.capture);
     const list = this.listeners.get(type) ?? [];
     list.push({ listener, capture });
@@ -666,6 +603,8 @@ class FakeElement extends FakeNode {
   tagName: string;
   attributes = new Map<string, string>();
   style: Record<string, string> = {};
+  selected = false;
+  defaultSelected = false;
   private _value = '';
   private _checked = false;
   private _disabled = false;
@@ -673,6 +612,25 @@ class FakeElement extends FakeNode {
   constructor(tagName: string, ownerDocument: FakeDocument) {
     super(1, tagName.toUpperCase(), ownerDocument);
     this.tagName = tagName.toUpperCase();
+    if (this.tagName === 'SELECT') {
+      Object.defineProperty(this, 'options', {
+        configurable: true,
+        get: () =>
+          this.childNodes.filter(
+            (node): node is FakeElement =>
+              node instanceof FakeElement && node.tagName === 'OPTION',
+          ),
+      });
+    }
+    if (this.tagName === 'OPTION') {
+      Object.defineProperty(this, 'value', {
+        configurable: true,
+        get: () => this.attributes.get('value') ?? this.textContent,
+        set: (next: string) => {
+          this.attributes.set('value', String(next));
+        },
+      });
+    }
   }
 
   get value(): string {
@@ -697,11 +655,8 @@ class FakeElement extends FakeNode {
 
   set disabled(next: boolean) {
     this._disabled = Boolean(next);
-    if (this._disabled) {
-      this.attributes.set('disabled', '');
-    } else {
-      this.attributes.delete('disabled');
-    }
+    if (this._disabled) this.attributes.set('disabled', '');
+    else this.attributes.delete('disabled');
   }
 
   get type(): string {
@@ -730,12 +685,11 @@ class FakeElement extends FakeNode {
 
   setAttribute(name: string, value: string) {
     const key = name.toLowerCase();
-    const str = String(value);
     if (key === 'disabled') {
       this.disabled = true;
       return;
     }
-    this.attributes.set(key, str);
+    this.attributes.set(key, String(value));
   }
 
   getAttribute(name: string): string | null {
@@ -756,9 +710,7 @@ class FakeElement extends FakeNode {
   }
 
   set innerHTML(next: string) {
-    if (next === '') {
-      this.textContent = '';
-    }
+    if (next === '') this.textContent = '';
   }
 
   focus() {
@@ -784,9 +736,7 @@ class FakeDomEvent {
   }
 
   preventDefault() {
-    if (this.cancelable) {
-      this.defaultPrevented = true;
-    }
+    if (this.cancelable) this.defaultPrevented = true;
   }
 
   stopPropagation() {
@@ -849,26 +799,33 @@ function collectElements(root: FakeNode, predicate: (el: FakeElement) => boolean
   return results;
 }
 
-async function mountMcpModal(onClose: () => void) {
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function mountMcpModal(onClose = vi.fn()) {
   const fakeDoc = new FakeDocument();
   const copiedTexts: string[] = [];
+  const clipboardWrite = vi.fn(async (text: string) => {
+    copiedTexts.push(text);
+  });
   const FakeIFrameElement = class {};
   const FakeShadowRoot = class {};
   const fakeWindow = {
     document: fakeDoc,
     __TAURI_INTERNALS__: (globalThis as { __TAURI_INTERNALS__?: unknown }).__TAURI_INTERNALS__,
-    navigator: {
-      userAgent: 'node',
-      clipboard: {
-        writeText: vi.fn(async (text: string) => {
-          copiedTexts.push(text);
-        }),
-      },
-    },
+    navigator: { userAgent: 'node', clipboard: { writeText: clipboardWrite } },
     location: { protocol: 'http:' },
     Element: FakeElement,
     HTMLElement: FakeElement,
     HTMLInputElement: FakeElement,
+    HTMLSelectElement: FakeElement,
     HTMLIFrameElement: FakeIFrameElement,
     ShadowRoot: FakeShadowRoot,
     Node: FakeNode,
@@ -884,6 +841,7 @@ async function mountMcpModal(onClose: () => void) {
   vi.stubGlobal('Element', FakeElement);
   vi.stubGlobal('HTMLElement', FakeElement);
   vi.stubGlobal('HTMLInputElement', FakeElement);
+  vi.stubGlobal('HTMLSelectElement', FakeElement);
   vi.stubGlobal('HTMLIFrameElement', FakeIFrameElement);
   vi.stubGlobal('ShadowRoot', FakeShadowRoot);
   vi.stubGlobal('Node', FakeNode);
@@ -896,20 +854,36 @@ async function mountMcpModal(onClose: () => void) {
     root = createRoot(container as unknown as Element);
     root.render(createElement(McpSettingsModal, { open: true, onClose }));
   });
-  await act(async () => {
-    await Promise.resolve();
-  });
+  for (let i = 0; i < 4; i++) {
+    await act(async () => {
+      await Promise.resolve();
+    });
+  }
+
+  let unmounted = false;
+  const unmount = async () => {
+    if (unmounted) return;
+    unmounted = true;
+    await act(async () => {
+      root.unmount();
+    });
+  };
 
   return {
+    container,
     copiedTexts,
+    clipboardWrite,
+    onClose,
+    unmount,
+    text(): string {
+      return container.textContent;
+    },
     findButton(label: string): FakeElement {
       const matches = collectElements(
         container,
         (el) => el.tagName === 'BUTTON' && el.textContent.trim() === label,
       );
-      if (matches.length === 0) {
-        throw new Error(`Button not found: ${label}`);
-      }
+      if (matches.length === 0) throw new Error(`Button not found: ${label}`);
       return matches[0];
     },
     findInputById(id: string): FakeElement {
@@ -917,27 +891,15 @@ async function mountMcpModal(onClose: () => void) {
         container,
         (el) => el.tagName === 'INPUT' && el.id === id,
       );
-      if (matches.length === 0) {
-        throw new Error(`Input not found: ${id}`);
-      }
+      if (matches.length === 0) throw new Error(`Input not found: ${id}`);
       return matches[0];
     },
-    findFirstByTag(tag: string): FakeElement {
-      const upper = tag.toUpperCase();
-      const matches = collectElements(container, (el) => el.tagName === upper);
-      if (matches.length === 0) {
-        throw new Error(`Tag not found: ${tag}`);
-      }
-      return matches[0];
-    },
-    findByRole(role: string): FakeElement {
+    findSelectById(id: string): FakeElement {
       const matches = collectElements(
         container,
-        (el) => el.getAttribute('role') === role,
+        (el) => el.tagName === 'SELECT' && el.id === id,
       );
-      if (matches.length === 0) {
-        throw new Error(`Role not found: ${role}`);
-      }
+      if (matches.length === 0) throw new Error(`Select not found: ${id}`);
       return matches[0];
     },
     async click(el: FakeElement) {
@@ -955,17 +917,301 @@ async function mountMcpModal(onClose: () => void) {
         el.dispatchEvent(new FakeDomEvent('change', { bubbles: true, cancelable: true }));
       });
     },
-    async pressEscape() {
+    async changeSelect(el: FakeElement, nextValue: string) {
+      const descriptor = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'value');
       await act(async () => {
-        fakeDoc.dispatchEvent(
-          new FakeDomEvent('keydown', { bubbles: true, cancelable: true, key: 'Escape' }),
-        );
-      });
-    },
-    async unmount() {
-      await act(async () => {
-        root.unmount();
+        descriptor?.set?.call(el, nextValue);
+        el.dispatchEvent(new FakeDomEvent('change', { bubbles: true, cancelable: true }));
       });
     },
   };
 }
+
+describe('apply status ordering', () => {
+  it('keeps newer failed status push and disabled copy buttons when apply resolves later', async () => {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    let pushListener: ((event: { payload: McpStatusDto }) => void) | undefined;
+    eventMocks.listen.mockImplementation(async (_name, callback) => {
+      pushListener = callback as (event: { payload: McpStatusDto }) => void;
+      return () => {};
+    });
+    const applyDeferred = deferred<McpStatusDto>();
+    const initial = makeStatus({
+      state: 'running',
+      effectiveListenAddr: '127.0.0.1:8901',
+      tokenConfigured: true,
+    });
+    let backendStatus = initial;
+    coreMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'get_mcp_status') return Promise.resolve(backendStatus);
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      if (command === 'apply_mcp_config') return applyDeferred.promise;
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    const dom = await mountMcpModal();
+    try {
+      await dom.click(dom.findButton('应用配置'));
+      const failedPush = makeStatus({
+        state: 'failed',
+        effectiveListenAddr: null,
+        lastError: '端口被占用',
+      });
+      backendStatus = failedPush;
+      await act(async () => {
+        pushListener?.({ payload: failedPush });
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('异常');
+      expect(dom.findButton('复制连接配置（不含密钥）').disabled).toBe(true);
+      expect(dom.findButton('复制含 Token 配置').disabled).toBe(true);
+
+      await act(async () => {
+        applyDeferred.resolve(
+          makeStatus({
+            state: 'running',
+            effectiveListenAddr: '127.0.0.1:8901',
+            tokenConfigured: true,
+          }),
+        );
+        await applyDeferred.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('异常');
+      expect(dom.text()).not.toContain('运行中');
+      expect(dom.text()).toContain('未监听（请先启用并应用服务）');
+      expect(dom.findButton('复制连接配置（不含密钥）').disabled).toBe(true);
+      expect(dom.findButton('复制含 Token 配置').disabled).toBe(true);
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('reconciles with getMcpStatus when a stale push races a successful apply', async () => {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    let pushListener: ((event: { payload: McpStatusDto }) => void) | undefined;
+    eventMocks.listen.mockImplementation(async (_name, callback) => {
+      pushListener = callback as (event: { payload: McpStatusDto }) => void;
+      return () => {};
+    });
+    const applyDeferred = deferred<McpStatusDto>();
+    const initial = makeStatus({
+      state: 'running',
+      desiredConfig: makeConfig({ enabled: true, port: 8901 }),
+      effectiveConfig: makeConfig({ enabled: true, port: 8901 }),
+      effectiveListenAddr: '127.0.0.1:8901',
+      tokenConfigured: true,
+    });
+    const reconciled = makeStatus({
+      state: 'running',
+      desiredConfig: makeConfig({ enabled: true, port: 8902 }),
+      effectiveConfig: makeConfig({ enabled: true, port: 8902 }),
+      effectiveListenAddr: '127.0.0.1:8902',
+      tokenConfigured: true,
+    });
+    let statusCalls = 0;
+    coreMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'get_mcp_status') {
+        statusCalls += 1;
+        return Promise.resolve(statusCalls === 1 ? initial : reconciled);
+      }
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      if (command === 'apply_mcp_config') return applyDeferred.promise;
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    const dom = await mountMcpModal();
+    try {
+      await dom.typeInput(dom.findInputById('mcp-port'), '8902');
+      expect(dom.text()).toContain('有未应用的更改');
+      await dom.click(dom.findButton('应用配置'));
+
+      // 模拟旧 running/8901 推送在 apply 在途时迟到。
+      await act(async () => {
+        pushListener?.({ payload: initial });
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('有未应用的更改');
+
+      await act(async () => {
+        applyDeferred.resolve(reconciled);
+        await applyDeferred.promise;
+        await Promise.resolve();
+        await Promise.resolve();
+        await Promise.resolve();
+      });
+      expect(statusCalls).toBeGreaterThanOrEqual(2);
+      expect(dom.findInputById('mcp-port').value).toBe('8902');
+      expect(dom.text()).toContain('http://127.0.0.1:8902/mcp');
+      expect(dom.text()).not.toContain('http://127.0.0.1:8901/mcp');
+      expect(dom.text()).not.toContain('有未应用的更改');
+      expect(dom.findButton('复制连接配置（不含密钥）').disabled).toBe(false);
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('applies response status and clears dirty draft when no push arrives', async () => {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    eventMocks.listen.mockImplementation(async () => () => {});
+    const applyDeferred = deferred<McpStatusDto>();
+    const initial = makeStatus({
+      state: 'disabled',
+      desiredConfig: makeConfig({ enabled: false, port: 8901 }),
+      effectiveConfig: null,
+      effectiveListenAddr: null,
+      tokenConfigured: true,
+    });
+    coreMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'get_mcp_status') return Promise.resolve(initial);
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      if (command === 'apply_mcp_config') return applyDeferred.promise;
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    const dom = await mountMcpModal();
+    try {
+      await dom.typeInput(dom.findInputById('mcp-port'), '8902');
+      expect(dom.text()).toContain('有未应用的更改');
+      await dom.click(dom.findButton('应用配置'));
+      expect(dom.text()).toContain('有未应用的更改');
+
+      await act(async () => {
+        applyDeferred.resolve(
+          makeStatus({
+            state: 'running',
+            desiredConfig: makeConfig({ enabled: true, port: 8902 }),
+            effectiveConfig: makeConfig({ enabled: true, port: 8902 }),
+            effectiveListenAddr: '127.0.0.1:8902',
+            tokenConfigured: true,
+          }),
+        );
+        await applyDeferred.promise;
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('运行中');
+      expect(dom.text()).not.toContain('有未应用的更改');
+      expect(dom.text()).toContain('http://127.0.0.1:8902/mcp');
+    } finally {
+      await dom.unmount();
+    }
+  });
+});
+
+describe('token copy after unmount', () => {
+  it('never copies stale token after unmount/remount/rotation and does not fetch on reopen', async () => {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    eventMocks.listen.mockImplementation(async () => () => {});
+    const tokenDeferred1 = deferred<{ token: string }>();
+    const tokenDeferred2 = deferred<{ token: string }>();
+    let tokenCalls = 0;
+    const rotateDeferred = deferred<{ token: string }>();
+    const initial = makeStatus({
+      state: 'running',
+      effectiveListenAddr: '127.0.0.1:8901',
+      tokenConfigured: true,
+    });
+    coreMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'get_mcp_status') return Promise.resolve(initial);
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      if (command === 'get_mcp_token') {
+        tokenCalls += 1;
+        return tokenCalls === 1 ? tokenDeferred1.promise : tokenDeferred2.promise;
+      }
+      if (command === 'rotate_mcp_token') return rotateDeferred.promise;
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    const first = await mountMcpModal();
+    await first.click(first.findButton('复制 Token'));
+    await first.click(first.findButton('复制含 Token 配置'));
+    expect(tokenCalls).toBe(2);
+    await first.unmount();
+
+    const second = await mountMcpModal();
+    try {
+      expect(tokenCalls).toBe(2);
+      await second.click(second.findButton('重置 Token'));
+      await second.click(second.findButton('确认重置'));
+      await act(async () => {
+        rotateDeferred.resolve({ token: 'new-token' });
+        await rotateDeferred.promise;
+        await Promise.resolve();
+      });
+      expect(second.text()).toContain('旧 Token 已失效，请同步更新客户端配置');
+
+      await act(async () => {
+        tokenDeferred1.resolve({ token: 'old-token' });
+        tokenDeferred2.resolve({ token: 'old-token' });
+        await Promise.all([tokenDeferred1.promise, tokenDeferred2.promise]);
+        await Promise.resolve();
+      });
+      expect(first.copiedTexts).toEqual([]);
+      expect(second.copiedTexts).toEqual([]);
+      expect(second.clipboardWrite).not.toHaveBeenCalled();
+    } finally {
+      await second.unmount();
+    }
+  });
+});
+
+describe('effective plaintext warning', () => {
+  it('keeps warning and LAN URL copyable while draft is local_only, then clears on loopback push', async () => {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    let pushListener: ((event: { payload: McpStatusDto }) => void) | undefined;
+    eventMocks.listen.mockImplementation(async (_name, callback) => {
+      pushListener = callback as (event: { payload: McpStatusDto }) => void;
+      return () => {};
+    });
+    const lanConfig = makeConfig({
+      enabled: true,
+      bindMode: { kind: 'interface_ip', ip: '192.168.1.20' },
+      port: 8901,
+    });
+    const initial = makeStatus({
+      state: 'running',
+      desiredConfig: lanConfig,
+      effectiveConfig: lanConfig,
+      effectiveListenAddr: '192.168.1.20:8901',
+      tokenConfigured: true,
+    });
+    coreMocks.invoke.mockImplementation((command: string) => {
+      if (command === 'get_mcp_status') return Promise.resolve(initial);
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+
+    const dom = await mountMcpModal();
+    try {
+      expect(dom.text()).toContain('当前服务正在通过明文 HTTP');
+      await dom.changeSelect(dom.findSelectById('mcp-bind-address'), 'local');
+      expect(dom.text()).toContain('http://192.168.1.20:8901/mcp');
+      expect(dom.findButton('复制连接配置（不含密钥）').disabled).toBe(false);
+      expect(dom.text()).toContain('当前服务正在通过明文 HTTP');
+      expect(dom.text()).not.toContain('当前选择普通局域网/其他网卡 IP');
+
+      await act(async () => {
+        pushListener?.({
+          payload: makeStatus({
+            state: 'running',
+            desiredConfig: makeConfig({ enabled: true, bindMode: { kind: 'local_only' } }),
+            effectiveConfig: makeConfig({ enabled: true, bindMode: { kind: 'local_only' } }),
+            effectiveListenAddr: '127.0.0.1:8901',
+            tokenConfigured: true,
+          }),
+        });
+        await Promise.resolve();
+      });
+      expect(dom.text()).not.toContain('当前服务正在通过明文 HTTP');
+      expect(dom.text()).toContain('http://127.0.0.1:8901/mcp');
+    } finally {
+      await dom.unmount();
+    }
+  });
+});

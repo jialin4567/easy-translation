@@ -20,7 +20,10 @@
   - **传输层与管理器（Step B2b / B2c）**（`mcp/{server,manager}.rs`）：`12 MiB` 请求体上限、32 并发 `503`、绝对请求头超时（含 CRLF/LF 流水线截留）与 Keep-Alive 空闲超时、路由前错误补齐 `Cache-Control: no-store`；`McpManager` 预写撤权守护 `mcp_revocation_guard.json`、旧 `mcp-settings.json` 崩溃安全一次性迁移（默认 `read_only`）、撤权优先预绑定回滚、独立后台无锁 `NotifyQueue` 与有界 `shutdown_for_app_exit`。
   - **IPC 与前端设置升级（Step B3）**（`mcp/mod.rs`、`src-tauri/src/lib.rs`、`src/lib/tauri.ts`、`src/components/McpSettingsModal.tsx`、`tests/mcpSettingsModal.test.ts`）：移除旧手写 HTTP 服务与遗留 IPC，切换为 5 个新 IPC（`get_mcp_status`/`apply_mcp_config`/`get_mcp_token`/`rotate_mcp_token`/`list_network_interfaces`）+ `mcp://status` 事件；保持 `MCP → media → PGS` 退出顺序；前端弹窗升级为独立草稿、网卡监听与明文 HTTP 警告、权限分级、按需 Token 读取与两步重置、IPv6 URL 与客户端配置复制及竞态防护。
 - **轨道 B 全量验证**：Vitest `35 files / 689 tests`、`npx tsc --noEmit`、`npm run lint`、`npm run build`、`cargo check --workspace`、`cargo test --workspace`（`295 tests`：`subtitle-core` 281 + `subtitle-master` 14）全部通过。
-- **后续接续**：翻译第二批（`{\an8}` 顶部文化/专名注释），或按需实机回归（Windows/macOS、PGS 兼容性样本、LLM SSE keepalive）。
+- **收工与推送**：今日工作已完成，`ff25d97..bb66ab2`（轨道 A + 轨道 B + `DEVLOG.md`）已推送至 `origin/main`（`https://github.com/jialin4567/easy-translation.git`）。
+- **后续接续**：
+  - **新重点功能规划（下一阶段）**：调研并将 `https://github.com/yaser01/mkv-muxing-batch-gui`（MKV 批量混流 / 封装能力）合并集成到 `字幕大师` 中，补齐字幕处理 / PGS 导出后的批量 MKV 封装闭环；
+  - 原有待办保留：翻译第二批（`{\an8}` 顶部文化/专名注释），以及按需实机回归（Windows/macOS、PGS 兼容性样本、LLM SSE keepalive）。
 
 ## 2026-12-27 工作日志（收录 paseo/ocr 播放器与 MCP 可复用架构参考）
 

@@ -323,8 +323,16 @@ jobs:
               exit 1
               ;;
           esac
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
-          echo "Release tag ${GITHUB_REF_NAME} matches version ${VERSION}"
+          echo "release_version=${TAG_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "Release tag ${GITHUB_REF_NAME} matches version ${VERSION} (release notes version ${TAG_VERSION})"
+
+      - name: Extract release notes from CHANGELOG.md
+        shell: bash
+        env:
+          RELEASE_VERSION: ${{ steps.version.outputs.release_version }}
+        run: node scripts/extract-release-notes.mjs "$RELEASE_VERSION" CHANGELOG.md release-notes.md
 
       - name: Download artifacts
         uses: actions/download-artifact@v4
@@ -380,7 +388,8 @@ jobs:
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
-          generate_release_notes: true
+          body_path: release-notes.md
+          generate_release_notes: false
           fail_on_unmatched_files: true
           files: |
             release-final/subtitle-master-${{ steps.version.outputs.version }}-windows-x64-setup.exe

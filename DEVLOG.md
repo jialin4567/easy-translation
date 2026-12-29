@@ -2,6 +2,7 @@
 
 ## 2026-12-29 工作日志（轨道 A 播放器流畅度 P0 + 媒体流服务加固 P1 + 轨道 B MCP 底座升级完成）
 
+- **v1.2.0 正式版发布准备**：补全 `CHANGELOG.md` 的 `1.2.0` 版本记录并修正 `1.0.0` 日期与四步流水线摘要；新增 `scripts/extract-release-notes.mjs` 与 `tests/extractReleaseNotes.test.ts`，在 `.github/workflows/build-desktop.yml` 发布任务中自动从 `CHANGELOG.md` 提取发布说明（`body_path`）修复 GitHub Release 说明为空的问题；同步全仓版本号至 `1.2.0`。
 - **归档**：`06fcf13` 收录 `2026-12-27` 的 OCR MCP 与播放器调研日志（`DEVLOG.md`、`docs/reference-ocr-mcp-and-player.md`）。
 - **轨道 A 完成（Commit `34c9738`）**：
   - **前端播放器 P0**（`src/modules/video-preview/seekControl.ts`、`useVideoPlayback.ts`、`VideoPlayerBar.tsx`、`PgsVideoPreviewCard.tsx`、`AssWorkspace.tsx`）：

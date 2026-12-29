@@ -1,14 +1,32 @@
 # Changelog
 
-本项目遵循语义化版本。当前发布版本为 `1.1.1`。
+本项目遵循语义化版本。当前发布版本为 `1.2.0`。
 
 ## [Unreleased]
 
 ### 后续规划
 
-- 可选文化梗 / 专有名词顶部注释生成，并与第 3 步 SRT 转 ASS 的 `{\an8}` 顶部独立小号注释样式联动。
+- **批量 MKV 混流 / 封装**：调研并合并集成 [`yaser01/mkv-muxing-batch-gui`](https://github.com/yaser01/mkv-muxing-batch-gui)，补齐字幕处理与 PGS 导出后的批量 MKV 封装闭环。
+- **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}`），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
 - **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
-- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例。
+- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例，以及 Windows / macOS 实机回归验证。
+
+## [1.2.0] - 2026-12-29
+
+### 新增
+
+- **视频预览与媒体流升级**：
+  - 进度条拖动与提交解耦：Direct 播放零延迟同步跳转，非 Direct（Remux / Transcode）统一 150ms 防抖提交并绑定播放源代次，切源、手动跳转或暂停自动作废旧手势，显著缓解拖动 seek 风暴。
+  - 新增作用域内时间轴快捷键（`←` / `→` ±1 秒、`Shift+←/→` ±10 秒、`Home` / `End` 跳至首尾、`Space` 播放/暂停，且不干扰音量 / 倍速等控件）与 `-10s / -1s / +1s / +10s` 紧凑步进按钮。
+- **MCP 服务底座与安全升级**：
+  - 升级至 `axum 0.8` 无状态 Streamable HTTP 与 MCP `2025-06-18` 协议（兼容协商 `2025-03-26`）。
+  - 保留全部 11 个字幕工具并按 8 个只读 / 3 个写入权限分级（补充工具注解）；新增五步顺序鉴权链（query 凭证 → Origin → Host → 强制 Bearer 常量时间比对 → 协议版本校验）、独立安全 `mcp_token` 存储（`0o600`，支持热轮换）、预写撤权守护（`mcp_revocation_guard.json`）与旧 `mcp-settings.json` 崩溃安全一次性迁移（默认只读）。
+  - 支持多网卡监听选择（本机回环 / Tailscale 推荐 / 局域网 IP），并对局域网明文 HTTP 监听给出明确警告；全新 MCP 设置弹窗支持权限分级展示、独立草稿保存、按需读取与两步重置 Token、IPv6 地址与客户端配置复制。
+
+### 优化与修复
+
+- **媒体流服务加固**：后端严格校验 `start_ms`（非法值或 `>= duration_ms` 在启动 FFmpeg 前返回 `400`）与 HTTP 请求行；全部响应（含 Direct 与错误响应）补齐 `Cache-Control: no-store`；新增 64 槽分级 LRU 淘汰并取消被淘汰活跃流；同步 `Drop` + `shutting_down` 原子门禁，服务关闭后延迟连接返回 `503` 且不再启动 FFmpeg。
+- **MCP 传输层加固**：`12 MiB` 请求体上限、32 并发过载 `503`、绝对请求头超时（含 CRLF/LF 流水线截留防护）与 Keep-Alive 空闲超时，路由前错误统一补齐 `Cache-Control: no-store`；缺失 `exports/` 延迟至提交闸门后创建，消除撤权删目录竞态。
 
 ## [1.1.1] - 2026-12-22
 
@@ -67,12 +85,13 @@
 - 新增低延迟思考参数（`reasoning_effort` / `enable_thinking`）自动分级剥离重试，并在翻译与 AI 审阅中实时展示 token `usage`（输入 / 输出 / 总计 / 思考 / 缓存命中）。
 - 文档与配置收尾：重写 `README.md` 为桌面版结构与使用说明，补充 Windows 安装版/便携版、macOS DMG、`mkvtool` 热检测、MCP 服务、全局代理与 Tauri IPC / 工具概览；清理 `docker-compose.yml` 中过时的镜像与代理注释。
 
-## [1.0.0] - 2026-12-03
+## [1.0.0] - 2026-12-16
 
-正式发布 1.0.0。
+正式发布 1.0.0 桌面版。
 
 ### 桌面端正式发布
 
+- 基于 Vite + React 19 + TypeScript + Tailwind CSS + Tauri v2 构建本地四步字幕流水线桌面应用：**清理与审阅（`/clean`）→ 大模型翻译（`/translate`）→ SRT 转 ASS（`/srt-to-ass`）→ ASS 转 PGS（`/ass-to-pgs`）**，四步核心能力见下方 `0.1.0` 版本记录。
 - 完成 Tauri v2 桌面壳与前端 IPC 贯通：Vite + React 19 前端通过 13 个 Tauri IPC 命令调用 Rust `subtitle-core` 核心层，支持标准安装与 Windows 绿色便携模式。
 - 删除过时的 `docker-publish.yml` 工作流，新增 `.github/workflows/build-desktop.yml`（检查、Windows x64 / macOS arm64 / macOS x64 构建与 Release 发布）。
 - 发布产物：Windows x64 安装版（`subtitle-master-{VERSION}-windows-x64-setup.exe`）与绿色便携版（`subtitle-master-{VERSION}-windows-x64-portable.zip`）、macOS Apple Silicon / Intel 安装包（`subtitle-master-{VERSION}-macos-arm64.dmg`、`subtitle-master-{VERSION}-macos-x64.dmg`），并附带 `SHA256SUMS.txt` 校验文件。

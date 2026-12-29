@@ -135,6 +135,7 @@ struct MediaEntry {
     mode: PlaybackMode,
     ffmpeg_bin: Option<PathBuf>,
     audio_stream_index: Option<usize>,
+    duration_ms: u64,
     protected: bool,
     last_used: u64,
     active: Option<ActiveStream>,
@@ -143,6 +144,7 @@ struct MediaEntry {
 struct ServerState {
     entries: HashMap<String, MediaEntry>,
     next_seq: u64,
+    shutting_down: bool,
 }
 
 struct InFlight {
@@ -215,6 +217,7 @@ struct MediaTarget {
     mode: PlaybackMode,
     ffmpeg_bin: Option<PathBuf>,
     audio_stream_index: Option<usize>,
+    duration_ms: u64,
 }
 
 /// 本机回环 HTTP/1.1 媒体服务。
@@ -238,6 +241,7 @@ impl MediaServer {
             state: Mutex::new(ServerState {
                 entries: HashMap::new(),
                 next_seq: 1,
+                shutting_down: false,
             }),
             in_flight: Arc::new(InFlight::new()),
             next_stream_id: AtomicU64::new(1),
@@ -267,57 +271,87 @@ impl MediaServer {
         mode: PlaybackMode,
         ffmpeg_bin: Option<PathBuf>,
         audio_stream_index: Option<usize>,
+        duration_ms: u64,
     ) -> String {
         let path = path.as_ref();
         let canonical_path = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         let media_id = uuid::Uuid::new_v4().simple().to_string();
-        let mut state = lock_state(&self.shared);
+        let mut stale_cancels: Vec<watch::Sender<bool>> = Vec::new();
+        let mut evicted_cancels: Vec<watch::Sender<bool>> = Vec::new();
+        {
+            let mut state = lock_state(&self.shared);
 
-        // 同规范路径重复注册：失效旧 ID 并取消其活跃流。
-        let stale_ids: Vec<String> = state
-            .entries
-            .iter()
-            .filter(|(_, entry)| entry.canonical_path == canonical_path)
-            .map(|(id, _)| id.clone())
-            .collect();
-        for stale_id in stale_ids {
-            if let Some(old) = state.entries.remove(&stale_id) {
-                if let Some(active) = old.active {
-                    let _ = active.cancel.send(true);
-                }
-            }
-        }
-
-        // 容量上限：仅淘汰未受保护且无活跃流的最旧记录。
-        while state.entries.len() >= MAX_REGISTERED_MEDIA {
-            let victim = state
+            // 同规范路径重复注册：失效旧 ID 并取消其活跃流。
+            let stale_ids: Vec<String> = state
                 .entries
                 .iter()
-                .filter(|(_, entry)| !entry.protected && entry.active.is_none())
-                .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(id, _)| id.clone());
-            match victim {
-                Some(id) => {
-                    state.entries.remove(&id);
+                .filter(|(_, entry)| entry.canonical_path == canonical_path)
+                .map(|(id, _)| id.clone())
+                .collect();
+            for stale_id in stale_ids {
+                if let Some(old) = state.entries.remove(&stale_id) {
+                    if let Some(active) = old.active {
+                        stale_cancels.push(active.cancel);
+                    }
                 }
-                None => break,
             }
-        }
 
-        let seq = state.next_seq;
-        state.next_seq = seq.wrapping_add(1);
-        state.entries.insert(
-            media_id.clone(),
-            MediaEntry {
-                canonical_path,
-                mode,
-                ffmpeg_bin,
-                audio_stream_index,
-                protected: false,
-                last_used: seq,
-                active: None,
-            },
-        );
+            // 容量上限：分层淘汰，始终保证 entries.len() <= MAX_REGISTERED_MEDIA。
+            // 1) 未受保护且无活跃流；2) 未受保护；3) 任意最旧记录。
+            while state.entries.len() >= MAX_REGISTERED_MEDIA {
+                let victim = state
+                    .entries
+                    .iter()
+                    .filter(|(_, entry)| !entry.protected && entry.active.is_none())
+                    .min_by_key(|(_, entry)| entry.last_used)
+                    .map(|(id, _)| id.clone())
+                    .or_else(|| {
+                        state
+                            .entries
+                            .iter()
+                            .filter(|(_, entry)| !entry.protected)
+                            .min_by_key(|(_, entry)| entry.last_used)
+                            .map(|(id, _)| id.clone())
+                    })
+                    .or_else(|| {
+                        state
+                            .entries
+                            .iter()
+                            .min_by_key(|(_, entry)| entry.last_used)
+                            .map(|(id, _)| id.clone())
+                    });
+                match victim {
+                    Some(id) => {
+                        if let Some(old) = state.entries.remove(&id) {
+                            if let Some(active) = old.active {
+                                evicted_cancels.push(active.cancel);
+                            }
+                        }
+                    }
+                    None => break,
+                }
+            }
+
+            let seq = state.next_seq;
+            state.next_seq = seq.wrapping_add(1);
+            state.entries.insert(
+                media_id.clone(),
+                MediaEntry {
+                    canonical_path,
+                    mode,
+                    ffmpeg_bin,
+                    audio_stream_index,
+                    duration_ms,
+                    protected: false,
+                    last_used: seq,
+                    active: None,
+                },
+            );
+        }
+        // 在释放 state 锁之后发送取消信号，避免持锁唤醒取消流程。
+        for cancel in stale_cancels.into_iter().chain(evicted_cancels) {
+            let _ = cancel.send(true);
+        }
         media_id
     }
 
@@ -383,10 +417,28 @@ impl MediaServer {
         }
     }
 
+    /// 共享停服入口：发出停服信号、在同一把 state 锁内封闭新流安装并摘出
+    /// 现有活跃流的取消发送端，释放锁后再发送取消。
+    fn begin_shutdown_and_cancel_active(&self) {
+        let _ = self.shutdown_tx.send(true);
+        let mut senders = Vec::new();
+        {
+            let mut state = lock_state(&self.shared);
+            state.shutting_down = true;
+            for entry in state.entries.values_mut() {
+                if let Some(active) = entry.active.take() {
+                    senders.push(active.cancel);
+                }
+            }
+        }
+        for sender in senders {
+            let _ = sender.send(true);
+        }
+    }
+
     /// 通知停服并在给定时间内等待 accept 循环与在途连接退出。
     pub async fn shutdown_and_wait(&self, timeout: Duration) -> bool {
-        let _ = self.shutdown_tx.send(true);
-        self.stop_all_active();
+        self.begin_shutdown_and_cancel_active();
         let deadline = tokio::time::Instant::now() + timeout;
 
         let accept_done = {
@@ -408,6 +460,20 @@ impl MediaServer {
         };
         let drained = self.shared.in_flight.wait_zero(deadline).await;
         accept_done && drained
+    }
+}
+
+impl Drop for MediaServer {
+    fn drop(&mut self) {
+        self.begin_shutdown_and_cancel_active();
+        let handle = self
+            .accept_task
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(handle) = handle {
+            handle.abort();
+        }
     }
 }
 
@@ -468,8 +534,8 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     }
 
     let (path, query) = match request.target.split_once('?') {
-        Some((path, query)) => (path, query),
-        None => (request.target.as_str(), ""),
+        Some((path, query)) => (path, Some(query)),
+        None => (request.target.as_str(), None),
     };
     let media_id = match parse_media_path(path) {
         Some(id) => id.to_string(),
@@ -479,7 +545,8 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
         }
     };
 
-    let token_ok = query_param(query, "token")
+    let token_ok = query
+        .and_then(|query| query_param(query, "token"))
         .map(|candidate| constant_time_eq(candidate.as_bytes(), shared.token.as_bytes()))
         .unwrap_or(false);
     if !token_ok {
@@ -499,6 +566,7 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
                     mode: entry.mode,
                     ffmpeg_bin: entry.ffmpeg_bin.clone(),
                     audio_stream_index: entry.audio_stream_index,
+                    duration_ms: entry.duration_ms,
                 })
             }
             None => None,
@@ -512,10 +580,13 @@ async fn handle_connection(shared: Arc<Shared>, mut stream: TcpStream) {
     match target.mode {
         PlaybackMode::Direct => serve_direct(&mut stream, &request, &target).await,
         PlaybackMode::Remux | PlaybackMode::Transcode => {
-            let start_ms = query_param(query, "start_ms")
-                .and_then(parse_saturating_u64)
-                .unwrap_or(0)
-                .min(MAX_START_MS);
+            let start_ms = match parse_start_ms_param(query) {
+                Ok(value) if target.duration_ms == 0 || value < target.duration_ms => value,
+                _ => {
+                    let _ = write_simple(&mut stream, 400, &[], b"").await;
+                    return;
+                }
+            };
             serve_ffmpeg(
                 &shared,
                 &mut stream,
@@ -567,12 +638,27 @@ fn parse_request_head(buffer: &[u8]) -> Result<RequestHead, u16> {
     let text = std::str::from_utf8(&buffer[..end]).map_err(|_| 400u16)?;
     let mut lines = text.split("\r\n");
     let request_line = lines.next().ok_or(400u16)?;
-    let mut parts = request_line.split_whitespace();
-    let method = parts.next().ok_or(400u16)?.to_string();
-    let target = parts.next().ok_or(400u16)?.to_string();
-    if parts.next().is_none() {
+    let mut parts = request_line.split(' ');
+    let method = parts.next().ok_or(400u16)?;
+    let target = parts.next().ok_or(400u16)?;
+    let version = parts.next().ok_or(400u16)?;
+    if parts.next().is_some() {
         return Err(400);
     }
+    if method.is_empty()
+        || target.is_empty()
+        || (version != "HTTP/1.1" && version != "HTTP/1.0")
+        || !method
+            .bytes()
+            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+        || !target
+            .bytes()
+            .all(|byte| !byte.is_ascii_whitespace() && !byte.is_ascii_control())
+    {
+        return Err(400);
+    }
+    let method = method.to_string();
+    let target = target.to_string();
 
     let mut headers: HashMap<String, Vec<String>> = HashMap::new();
     for line in lines {
@@ -643,6 +729,38 @@ fn parse_saturating_u64(text: &str) -> Option<u64> {
             .saturating_add(u64::from(byte - b'0'));
     }
     Some(value)
+}
+
+/// 严格解析 `start_ms` 查询参数。
+/// - 缺省 -> `Ok(0)`；
+/// - 存在时必须非空、纯 ASCII 数字、可解析为 `u64` 且 `<= MAX_START_MS`；
+/// - 重复出现或任一值非法均返回 `Err(())`。
+fn parse_start_ms_param(query: Option<&str>) -> Result<u64, ()> {
+    let Some(query) = query else {
+        return Ok(0);
+    };
+    let mut parsed_value: Option<u64> = None;
+    for pair in query.split('&') {
+        let (name, raw) = match pair.split_once('=') {
+            Some((name, value)) => (name, value),
+            None => (pair, ""),
+        };
+        if name != "start_ms" {
+            continue;
+        }
+        if parsed_value.is_some() {
+            return Err(());
+        }
+        if raw.is_empty() || !raw.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(());
+        }
+        let value = raw.parse::<u64>().map_err(|_| ())?;
+        if value > MAX_START_MS {
+            return Err(());
+        }
+        parsed_value = Some(value);
+    }
+    Ok(parsed_value.unwrap_or(0))
 }
 
 /// 解析单个 `Range` 头（仅支持单区间 `bytes=`），`None` 表示应返回 416。
@@ -743,7 +861,7 @@ async fn write_simple(
         response.push_str(&format!("{name}: {value}\r\n"));
     }
     response.push_str(&format!(
-        "Content-Length: {}\r\nConnection: close\r\n\r\n",
+        "Content-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     ));
     write_all_timeout(stream, response.as_bytes()).await?;
@@ -780,7 +898,7 @@ async fn serve_direct(stream: &mut TcpStream, request: &RequestHead, target: &Me
 
     if request.method == "HEAD" {
         let head = format!(
-            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
         );
         let _ = write_all_timeout(stream, head.as_bytes()).await;
         return;
@@ -808,7 +926,7 @@ async fn serve_direct(stream: &mut TcpStream, request: &RequestHead, target: &Me
         Some((start, end)) => {
             let length = end - start + 1;
             let head = format!(
-                "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 206 Partial Content\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Range: bytes {start}-{end}/{total}\r\nContent-Length: {length}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             );
             if write_all_timeout(stream, head.as_bytes()).await.is_err() {
                 return;
@@ -817,7 +935,7 @@ async fn serve_direct(stream: &mut TcpStream, request: &RequestHead, target: &Me
         }
         None => {
             let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n"
             );
             if write_all_timeout(stream, head.as_bytes()).await.is_err() {
                 return;
@@ -876,10 +994,25 @@ impl Drop for ActiveStreamSlot {
     }
 }
 
-fn install_active_stream(shared: &Shared, media_id: &str) -> Option<(u64, watch::Receiver<bool>)> {
+#[derive(Debug)]
+enum InstallStreamError {
+    ShuttingDown,
+    NotFound,
+}
+
+fn install_active_stream(
+    shared: &Shared,
+    media_id: &str,
+) -> Result<(u64, watch::Receiver<bool>), InstallStreamError> {
     let stream_id = shared.next_stream_id.fetch_add(1, Ordering::SeqCst);
     let mut state = lock_state(shared);
-    let entry = state.entries.get_mut(media_id)?;
+    if state.shutting_down {
+        return Err(InstallStreamError::ShuttingDown);
+    }
+    let entry = state
+        .entries
+        .get_mut(media_id)
+        .ok_or(InstallStreamError::NotFound)?;
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let old = entry.active.replace(ActiveStream {
         stream_id,
@@ -888,7 +1021,7 @@ fn install_active_stream(shared: &Shared, media_id: &str) -> Option<(u64, watch:
     if let Some(old) = old {
         let _ = old.cancel.send(true);
     }
-    Some((stream_id, cancel_rx))
+    Ok((stream_id, cancel_rx))
 }
 
 async fn wait_cancel(rx: &mut watch::Receiver<bool>) {
@@ -926,9 +1059,16 @@ async fn serve_ffmpeg(
         return;
     };
 
-    let Some((stream_id, mut cancel_rx)) = install_active_stream(shared, media_id) else {
-        let _ = write_simple(stream, 404, &[], b"").await;
-        return;
+    let (stream_id, mut cancel_rx) = match install_active_stream(shared, media_id) {
+        Ok(value) => value,
+        Err(InstallStreamError::ShuttingDown) => {
+            let _ = write_simple(stream, 503, &[], b"").await;
+            return;
+        }
+        Err(InstallStreamError::NotFound) => {
+            let _ = write_simple(stream, 404, &[], b"").await;
+            return;
+        }
     };
     let _active_slot = ActiveStreamSlot {
         shared: Arc::clone(shared),
@@ -1327,7 +1467,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_auth_methods_and_unknown_id() {
         let (_dir, path, server) = loopback_server().await;
-        let id = server.register(&path, PlaybackMode::Direct, None, None);
+        let id = server.register(&path, PlaybackMode::Direct, None, None, 0);
         let addr = format!("127.0.0.1:{}", server.port());
 
         let raw = send_raw(&addr, &request_line("GET", &format!("/media/{id}"))).await;
@@ -1369,7 +1509,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_direct_head_get_range_and_416() {
         let (_dir, path, server) = loopback_server().await;
-        let id = server.register(&path, PlaybackMode::Direct, None, None);
+        let id = server.register(&path, PlaybackMode::Direct, None, None, 0);
         let addr = format!("127.0.0.1:{}", server.port());
         let target = format!("/media/{id}?token={}", server.token());
 
@@ -1385,6 +1525,7 @@ mod tests {
         assert_eq!(status_code(&head), 200);
         assert_eq!(header_value(&head, "accept-ranges"), Some("bytes"));
         assert_eq!(header_value(&head, "content-length"), Some("16"));
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
         assert!(body.is_empty());
 
         // 全量 GET
@@ -1393,6 +1534,7 @@ mod tests {
         assert_eq!(status_code(&head), 200);
         assert_eq!(header_value(&head, "accept-ranges"), Some("bytes"));
         assert_eq!(header_value(&head, "content-length"), Some("16"));
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
         assert_eq!(body, b"0123456789ABCDEF");
 
         // Range 206 精确字节
@@ -1407,6 +1549,7 @@ mod tests {
         assert_eq!(status_code(&head), 206);
         assert_eq!(header_value(&head, "content-range"), Some("bytes 2-5/16"));
         assert_eq!(header_value(&head, "content-length"), Some("4"));
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
         assert_eq!(body, b"2345");
 
         // suffix Range
@@ -1433,6 +1576,7 @@ mod tests {
         let (head, _) = split_response(&raw);
         assert_eq!(status_code(&head), 416);
         assert_eq!(header_value(&head, "content-range"), Some("bytes */16"));
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
 
         // 多 Range 头 416
         let raw = send_raw(
@@ -1444,6 +1588,7 @@ mod tests {
         .await;
         let (head, _) = split_response(&raw);
         assert_eq!(status_code(&head), 416);
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
 
         assert!(server.shutdown_and_wait(Duration::from_secs(2)).await);
     }
@@ -1451,7 +1596,7 @@ mod tests {
     #[tokio::test]
     async fn loopback_remux_head_does_not_spawn_ffmpeg() {
         let (_dir, path, server) = loopback_server().await;
-        let id = server.register(&path, PlaybackMode::Remux, None, None);
+        let id = server.register(&path, PlaybackMode::Remux, None, None, 0);
         let addr = format!("127.0.0.1:{}", server.port());
         let raw = send_raw(
             &addr,
@@ -1470,8 +1615,8 @@ mod tests {
     #[tokio::test]
     async fn reregister_same_path_invalidates_old_id() {
         let (_dir, path, server) = loopback_server().await;
-        let old_id = server.register(&path, PlaybackMode::Direct, None, None);
-        let new_id = server.register(&path, PlaybackMode::Direct, None, None);
+        let old_id = server.register(&path, PlaybackMode::Direct, None, None, 0);
+        let new_id = server.register(&path, PlaybackMode::Direct, None, None, 0);
         assert_ne!(old_id, new_id);
         let addr = format!("127.0.0.1:{}", server.port());
 
@@ -1504,7 +1649,7 @@ mod tests {
         let server = MediaServer::start().await.unwrap();
         let mut ids = Vec::new();
         for path in paths.iter().take(MAX_REGISTERED_MEDIA) {
-            ids.push(server.register(path, PlaybackMode::Direct, None, None));
+            ids.push(server.register(path, PlaybackMode::Direct, None, None, 0));
         }
         // 保护最早注册的记录：之后应淘汰次老的 id。
         assert!(server.mark_active(&ids[0]));
@@ -1513,6 +1658,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         );
         let _ = server.unmark_active(&ids[0]);
 
@@ -1608,7 +1754,7 @@ mod tests {
         );
 
         let server = MediaServer::start().await.unwrap();
-        let id = server.register(&path, PlaybackMode::Remux, Some(script), None);
+        let id = server.register(&path, PlaybackMode::Remux, Some(script), None, 0);
         let addr = format!("127.0.0.1:{}", server.port());
         let target = format!("/media/{id}?token={}", server.token());
 
@@ -1670,7 +1816,7 @@ mod tests {
         );
 
         let server = MediaServer::start().await.unwrap();
-        let id = server.register(&path, PlaybackMode::Remux, Some(script), None);
+        let id = server.register(&path, PlaybackMode::Remux, Some(script), None, 0);
         let addr = format!("127.0.0.1:{}", server.port());
         let target = format!("/media/{id}?token={}", server.token());
 
@@ -1737,6 +1883,7 @@ mod tests {
             PlaybackMode::Remux,
             Some(ok_script),
             None,
+            0,
         );
         let addr = format!("127.0.0.1:{}", server.port());
         let target = format!("/media/{id}?token={}", server.token());
@@ -1755,6 +1902,7 @@ mod tests {
             PlaybackMode::Transcode,
             Some(fail_script),
             Some(0),
+            60_000,
         );
         let raw = send_raw(
             &addr,
@@ -1775,5 +1923,475 @@ mod tests {
         assert!(server.shutdown_and_wait(Duration::from_secs(2)).await);
         let connect = TcpStream::connect(("127.0.0.1", port)).await;
         assert!(connect.is_err());
+    }
+
+    #[test]
+    fn parse_start_ms_param_strict_edges() {
+        assert_eq!(parse_start_ms_param(None), Ok(0));
+        assert_eq!(parse_start_ms_param(Some("")), Ok(0));
+        assert_eq!(
+            parse_start_ms_param(Some("token=abc&mode=remux")),
+            Ok(0)
+        );
+        assert_eq!(parse_start_ms_param(Some("start_ms=0")), Ok(0));
+        assert_eq!(
+            parse_start_ms_param(Some("mode=remux&start_ms=1234&token=abc")),
+            Ok(1234)
+        );
+        assert_eq!(
+            parse_start_ms_param(Some(&format!("start_ms={MAX_START_MS}"))),
+            Ok(MAX_START_MS)
+        );
+
+        let too_large = MAX_START_MS + 1;
+        let invalid_cases = [
+            "start_ms=-1".to_string(),
+            "start_ms=abc".to_string(),
+            "start_ms=".to_string(),
+            "start_ms=18446744073709551616".to_string(),
+            "start_ms=999999999999999999999999999999".to_string(),
+            format!("start_ms={too_large}"),
+            "start_ms=1&start_ms=2".to_string(),
+            "start_ms=10&start_ms=bad".to_string(),
+            "start_ms=+1".to_string(),
+            "start_ms=1.5".to_string(),
+            "mode=remux&start_ms= ".to_string(),
+        ];
+        for case in invalid_cases {
+            assert!(
+                parse_start_ms_param(Some(&case)).is_err(),
+                "应拒绝非法 start_ms 参数: {case}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remux_invalid_start_ms_returns_400_without_spawning_or_cancelling_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.mp4");
+        std::fs::write(&path, b"fake").unwrap();
+        let marker = dir.path().join("marker.txt");
+        let script = write_executable_script(
+            dir.path(),
+            "stream-zero.sh",
+            &format!(
+                "#!/bin/sh\necho $$ >> '{}'\nexec cat /dev/zero\n",
+                marker.display()
+            ),
+        );
+
+        let server = MediaServer::start().await.unwrap();
+        let id = server.register(&path, PlaybackMode::Remux, Some(script), None, 10_000);
+        let addr = format!("127.0.0.1:{}", server.port());
+        let token = server.token().to_string();
+        let base = format!("/media/{id}?token={token}");
+
+        // 先建立一个活跃流：后续非法 start_ms 不得取消或替换它。
+        let mut client_a = TcpStream::connect(&addr).await.unwrap();
+        client_a
+            .write_all(request_line("GET", &base).as_bytes())
+            .await
+            .unwrap();
+        let pids = wait_for_pid_lines(&marker, 1).await;
+        let old_pid = pids[0];
+        tokio::time::sleep(Duration::from_millis(300)).await;
+
+        let active_before = {
+            let state = lock_state(&server.shared);
+            state
+                .entries
+                .get(&id)
+                .and_then(|entry| entry.active.as_ref())
+                .map(|active| (active.stream_id, *active.cancel.borrow()))
+        };
+        let (stream_id_before, cancel_before) = active_before.expect("应存在活跃流");
+        assert!(!cancel_before);
+
+        let too_large = MAX_START_MS + 1;
+        let invalid_queries = [
+            "start_ms=-1".to_string(),
+            "start_ms=abc".to_string(),
+            "start_ms=".to_string(),
+            "start_ms=18446744073709551616".to_string(),
+            format!("start_ms={too_large}"),
+            "start_ms=10000".to_string(),
+            "start_ms=20000".to_string(),
+            "start_ms=1&start_ms=2".to_string(),
+        ];
+        for query in &invalid_queries {
+            let target = format!("{base}&{query}&mode=remux");
+            for method in ["GET", "HEAD"] {
+                let raw = send_raw(&addr, &request_line(method, &target)).await;
+                let (head, body) = split_response(&raw);
+                assert_eq!(
+                    status_code(&head),
+                    400,
+                    "{method} {query} 应返回 400，实际响应头: {head:?}"
+                );
+                assert_eq!(
+                    header_value(&head, "cache-control"),
+                    Some("no-store"),
+                    "{method} {query} 400 应带 no-store"
+                );
+                assert!(body.is_empty());
+            }
+        }
+
+        // 请求行折叠空白/额外字段：不能截断 start_ms，也不能替换活跃流。
+        for method in ["GET", "HEAD"] {
+            let malformed = format!(
+                "{method} {base}&start_ms=0 1 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n"
+            );
+            let raw = send_raw(&addr, &malformed).await;
+            let (head, body) = split_response(&raw);
+            assert_eq!(
+                status_code(&head),
+                400,
+                "{method} 畸形请求行应返回 400，实际响应头: {head:?}"
+            );
+            assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
+            assert!(body.is_empty());
+        }
+
+        // 原有活跃流未被取消或替换。
+        let active_after = {
+            let state = lock_state(&server.shared);
+            state
+                .entries
+                .get(&id)
+                .and_then(|entry| entry.active.as_ref())
+                .map(|active| (active.stream_id, *active.cancel.borrow()))
+        };
+        assert_eq!(
+            active_after,
+            Some((stream_id_before, false)),
+            "非法 start_ms 不应取消或替换活跃流"
+        );
+
+        // 未额外拉起任何 fake FFmpeg 进程，且原有活跃流进程仍存活。
+        let pid_lines = std::fs::read_to_string(&marker)
+            .unwrap()
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .count();
+        assert_eq!(pid_lines, 1, "非法 start_ms 不应启动新的 FFmpeg 进程");
+        assert!(process_alive(old_pid), "非法 start_ms 不应取消活跃流");
+
+        // 活跃流槽位仍在，可被 stop_media 正常取消。
+        assert!(server.stop_media(&id));
+        let old_dead = wait_until_process_dead(old_pid, Duration::from_millis(1500)).await;
+        drop(client_a);
+        assert!(old_dead, "旧 FFmpeg 流在 stop_media 后未迅速结束");
+
+        // 对照：标准请求行 + 空查询段 `&&mode=remux` 应正常通过。
+        let control_path = dir.path().join("control.mp4");
+        std::fs::write(&control_path, b"fake").unwrap();
+        let control_script = write_executable_script(
+            dir.path(),
+            "fake-ffmpeg-control.sh",
+            "#!/bin/sh\nprintf 'fmp4data'\n",
+        );
+        let control_id = server.register(
+            &control_path,
+            PlaybackMode::Remux,
+            Some(control_script),
+            None,
+            10_000,
+        );
+        let control_target = format!(
+            "/media/{control_id}?token={token}&start_ms=0&&mode=remux"
+        );
+        let raw = send_raw(&addr, &request_line("GET", &control_target)).await;
+        let (head, body) = split_response(&raw);
+        assert_eq!(status_code(&head), 200, "对照请求应通过: {head:?}");
+        assert_eq!(body, b"fmp4data");
+
+        assert!(server.shutdown_and_wait(Duration::from_secs(2)).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn remux_valid_start_ms_values_succeed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let known_path = dir.path().join("known.mp4");
+        let unknown_path = dir.path().join("unknown.mp4");
+        std::fs::write(&known_path, b"fake").unwrap();
+        std::fs::write(&unknown_path, b"fake").unwrap();
+        let script = dir.path().join("fake-ffmpeg-ok.sh");
+        std::fs::write(&script, "#!/bin/sh\nprintf 'fmp4data'\n").unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let server = MediaServer::start().await.unwrap();
+        let known_id = server.register(
+            &known_path,
+            PlaybackMode::Remux,
+            Some(script.clone()),
+            None,
+            10_000,
+        );
+        let unknown_id = server.register(
+            &unknown_path,
+            PlaybackMode::Transcode,
+            Some(script),
+            None,
+            0,
+        );
+        let addr = format!("127.0.0.1:{}", server.port());
+        let token = server.token();
+
+        // 已知时长（10_000ms）：缺省、0、duration_ms - 1、兼容 mode 参数。
+        let valid_known = [
+            format!("/media/{known_id}?token={token}"),
+            format!("/media/{known_id}?token={token}&mode=remux&start_ms=0"),
+            format!("/media/{known_id}?token={token}&start_ms=9999&mode=remux"),
+        ];
+        for target in valid_known {
+            let raw = send_raw(&addr, &request_line("GET", &target)).await;
+            let (head, body) = split_response(&raw);
+            assert_eq!(status_code(&head), 200, "应成功: {target} -> {head:?}");
+            assert_eq!(body, b"fmp4data");
+        }
+
+        // HEAD 带合法 start_ms 也返回 200。
+        let raw = send_raw(
+            &addr,
+            &request_line(
+                "HEAD",
+                &format!("/media/{known_id}?token={token}&mode=remux&start_ms=9999"),
+            ),
+        )
+        .await;
+        let (head, body) = split_response(&raw);
+        assert_eq!(status_code(&head), 200);
+        assert!(body.is_empty());
+
+        // 时长未知（duration_ms == 0）：合法 start_ms（含 MAX_START_MS）应放行。
+        for start in [1000u64, MAX_START_MS] {
+            let target =
+                format!("/media/{unknown_id}?token={token}&mode=transcode&start_ms={start}");
+            let raw = send_raw(&addr, &request_line("GET", &target)).await;
+            let (head, body) = split_response(&raw);
+            assert_eq!(status_code(&head), 200, "未知时长应放行: {target} -> {head:?}");
+            assert_eq!(body, b"fmp4data");
+        }
+
+        assert!(server.shutdown_and_wait(Duration::from_secs(2)).await);
+    }
+
+    #[tokio::test]
+    async fn lru_cap_evicts_oldest_when_all_protected_and_active() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut paths = Vec::new();
+        for index in 0..(MAX_REGISTERED_MEDIA + 1) {
+            let path = dir.path().join(format!("protected-{index}.mp4"));
+            std::fs::write(&path, b"x").unwrap();
+            paths.push(path);
+        }
+        let server = MediaServer::start().await.unwrap();
+        let mut ids = Vec::new();
+        let mut receivers = Vec::new();
+        for path in paths.iter().take(MAX_REGISTERED_MEDIA) {
+            let id = server.register(path, PlaybackMode::Direct, None, None, 0);
+            assert!(server.mark_active(&id));
+            let (_stream_id, rx) = install_active_stream(&server.shared, &id)
+                .expect("应为受保护记录安装活跃流通道");
+            receivers.push(rx);
+            ids.push(id);
+        }
+        assert_eq!(
+            lock_state(&server.shared).entries.len(),
+            MAX_REGISTERED_MEDIA
+        );
+
+        let newest_id = server.register(
+            &paths[MAX_REGISTERED_MEDIA],
+            PlaybackMode::Direct,
+            None,
+            None,
+            0,
+        );
+
+        {
+            let state = lock_state(&server.shared);
+            assert_eq!(state.entries.len(), MAX_REGISTERED_MEDIA);
+            assert!(!state.entries.contains_key(&ids[0]), "最旧记录应被淘汰");
+            assert!(state.entries.contains_key(&newest_id));
+        }
+        assert!(
+            *receivers[0].borrow(),
+            "被淘汰记录的活动取消通道应收到 true"
+        );
+        for rx in &receivers[1..] {
+            assert!(!*rx.borrow(), "未被淘汰的记录不应收到取消信号");
+        }
+
+        let addr = format!("127.0.0.1:{}", server.port());
+        let token = server.token();
+        let raw = send_raw(
+            &addr,
+            &request_line(
+                "HEAD",
+                &format!("/media/{}?token={token}", ids[0]),
+            ),
+        )
+        .await;
+        let (head, _) = split_response(&raw);
+        assert_eq!(status_code(&head), 404);
+        assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
+
+        let raw = send_raw(
+            &addr,
+            &request_line(
+                "HEAD",
+                &format!("/media/{newest_id}?token={token}"),
+            ),
+        )
+        .await;
+        let (head, _) = split_response(&raw);
+        assert_eq!(status_code(&head), 200);
+
+        assert!(server.shutdown_and_wait(Duration::from_secs(2)).await);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn shutdown_rejects_late_stream_install() {
+        enum StopMode {
+            Drop,
+            Shutdown,
+        }
+
+        async fn run_case(mode: StopMode) {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("sample.mp4");
+            std::fs::write(&path, b"fake").unwrap();
+            let marker = dir.path().join("ffmpeg-spawned.txt");
+            let script = write_executable_script(
+                dir.path(),
+                "late-ffmpeg.sh",
+                &format!(
+                    "#!/bin/sh\necho started >> '{}'\nprintf 'fmp4data'\n",
+                    marker.display()
+                ),
+            );
+
+            let server = Arc::new(MediaServer::start().await.unwrap());
+            let id = server.register(&path, PlaybackMode::Remux, Some(script), None, 0);
+            let addr = format!("127.0.0.1:{}", server.port());
+            let token = server.token().to_string();
+            let shared = Arc::clone(&server.shared);
+
+            let mut client = TcpStream::connect(&addr).await.unwrap();
+            let partial = format!(
+                "GET /media/{id}?token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n"
+            );
+            client.write_all(partial.as_bytes()).await.unwrap();
+            client.flush().await.unwrap();
+
+            // 同步点：连接任务已被接收（in_flight == 1），但请求头缺少终止空行，
+            // 尚未进入路由与 install_active_stream。
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while shared.in_flight.count.load(Ordering::Acquire) != 1 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "等待已接收连接进入 in_flight 超时"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            let shutdown_task = match mode {
+                StopMode::Drop => {
+                    drop(server);
+                    None
+                }
+                StopMode::Shutdown => {
+                    let shutdown_rx = server.shutdown_tx.subscribe();
+                    let shutdown_server = Arc::clone(&server);
+                    let task = tokio::spawn(async move {
+                        shutdown_server
+                            .shutdown_and_wait(Duration::from_secs(5))
+                            .await
+                    });
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+                    while !*shutdown_rx.borrow() {
+                        assert!(
+                            tokio::time::Instant::now() < deadline,
+                            "等待停服入口执行超时"
+                        );
+                        tokio::task::yield_now().await;
+                    }
+                    Some(task)
+                }
+            };
+
+            // 放行剩余请求头。
+            client.write_all(b"\r\n").await.unwrap();
+            client.flush().await.unwrap();
+
+            let mut response = Vec::new();
+            tokio::time::timeout(Duration::from_secs(5), client.read_to_end(&mut response))
+                .await
+                .expect("读取迟到请求响应超时")
+                .expect("连接应被服务端干净关闭");
+            let (head, body) = split_response(&response);
+            assert_eq!(
+                status_code(&head),
+                503,
+                "停服后迟到流安装应被拒绝，实际响应: {head:?}"
+            );
+            assert_eq!(header_value(&head, "cache-control"), Some("no-store"));
+            assert!(body.is_empty());
+            assert!(!marker.exists(), "停服后迟到请求不应启动 FFmpeg");
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            while shared.in_flight.count.load(Ordering::Acquire) != 0 {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "等待连接任务退出超时"
+                );
+                tokio::task::yield_now().await;
+            }
+
+            if let Some(task) = shutdown_task {
+                let finished = tokio::time::timeout(Duration::from_secs(5), task)
+                    .await
+                    .expect("等待 shutdown_and_wait 完成超时")
+                    .expect("shutdown_and_wait 任务失败");
+                assert!(finished, "shutdown_and_wait 应在时限内返回 true");
+            }
+        }
+
+        run_case(StopMode::Drop).await;
+        run_case(StopMode::Shutdown).await;
+    }
+
+    #[tokio::test]
+    async fn drop_cancels_active_stream_and_stops_listener() {
+        let (_dir, path, server) = loopback_server().await;
+        let id = server.register(&path, PlaybackMode::Direct, None, None, 0);
+        let (_stream_id, cancel_rx) =
+            install_active_stream(&server.shared, &id).expect("应安装活跃流通道");
+        assert!(!*cancel_rx.borrow());
+        let port = server.port();
+        let addr = format!("127.0.0.1:{port}");
+
+        drop(server);
+
+        assert!(*cancel_rx.borrow(), "Drop 应取消活跃流通道");
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut listener_closed = false;
+        while tokio::time::Instant::now() < deadline {
+            match TcpStream::connect(&addr).await {
+                Ok(_) => tokio::time::sleep(Duration::from_millis(20)).await,
+                Err(_) => {
+                    listener_closed = true;
+                    break;
+                }
+            }
+        }
+        assert!(listener_closed, "Drop 后应停止接受新连接");
     }
 }

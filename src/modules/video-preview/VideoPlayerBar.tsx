@@ -9,11 +9,23 @@
  *   （来自 `useVideoPlayback`，确保与舞台 `<video>` 生命周期一致）。
  */
 
-import { useRef, useState } from 'react';
-import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
+import type {
+  ChangeEvent,
+  KeyboardEvent as ReactKeyboardEvent,
+  PointerEvent as ReactPointerEvent,
+} from 'react';
 import { isTauriRuntime } from '@/lib/tauri';
 import { parseMediaError, pickLocalVideoFile } from './ipc';
 import type { PlaybackMode } from './ipc';
+import {
+  SEEK_SLIDER_STEP_MS,
+  SEEK_STEP_LARGE_MS,
+  SEEK_STEP_SMALL_MS,
+  clampSeekMs,
+  resolveSeekShortcutAction,
+} from './seekControl';
+import type { VideoSeekHandlers } from './seekControl';
 import { useVideoPreviewStore } from './store';
 
 const PLAYBACK_RATES: readonly number[] = [0.5, 0.75, 1, 1.25, 1.5, 2];
@@ -35,6 +47,8 @@ export interface VideoPlayerBarProps {
   onTogglePlay: () => void | Promise<void>;
   /** 跳转到指定毫秒（来自 `useVideoPlayback.seekToMs`）。 */
   onSeek: (ms: number) => void | Promise<void>;
+  /** 可选：解耦拖动/提交/防抖定位处理器（来自 `useVideoPlayback.seekHandlers`）。 */
+  seekHandlers?: VideoSeekHandlers;
   /** 可选：上一条字幕跳转。 */
   onPrevCue?: () => void;
   /** 可选：下一条字幕跳转。 */
@@ -61,6 +75,22 @@ function formatClock(ms: number): string {
   return `${pad2(h)}:${pad2(m)}:${pad2(s)}`;
 }
 
+function isTimelineKeyboardTarget(
+  target: EventTarget | null,
+  currentTarget: EventTarget | null,
+): boolean {
+  if (!target) return false;
+  if (target === currentTarget) return true;
+  const element = target as {
+    dataset?: { timelineScrubber?: string };
+    getAttribute?: (name: string) => string | null;
+  };
+  return (
+    element.dataset?.timelineScrubber === 'true' ||
+    element.getAttribute?.('data-timeline-scrubber') === 'true'
+  );
+}
+
 function Spinner() {
   return (
     <span
@@ -73,6 +103,7 @@ function Spinner() {
 export function VideoPlayerBar({
   onTogglePlay,
   onSeek,
+  seekHandlers,
   onPrevCue,
   onNextCue,
   hasCues,
@@ -81,6 +112,7 @@ export function VideoPlayerBar({
   className,
 }: VideoPlayerBarProps) {
   const source = useVideoPreviewStore((state) => state.source);
+  const videoActivationId = useVideoPreviewStore((state) => state.videoActivationId);
   const isPlaying = useVideoPreviewStore((state) => state.isPlaying);
   const playbackRate = useVideoPreviewStore((state) => state.playbackRate);
   const volume = useVideoPreviewStore((state) => state.volume);
@@ -103,6 +135,77 @@ export function VideoPlayerBar({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [picking, setPicking] = useState(false);
+  const isPointerDraggingRef = useRef(false);
+  const isPointerDragInvalidatedRef = useRef(false);
+  const hasDragValueChangedRef = useRef(false);
+  const latestDragTargetRef = useRef<number | null>(null);
+  const activeScrubTokenRef = useRef<number | null>(null);
+  const seekHandlersRef = useRef(seekHandlers);
+
+  useEffect(() => {
+    seekHandlersRef.current = seekHandlers;
+  }, [seekHandlers]);
+
+  const finishPointerDrag = useCallback((): void => {
+    if (!isPointerDraggingRef.current) return;
+    isPointerDraggingRef.current = false;
+    const wasInvalidated = isPointerDragInvalidatedRef.current;
+    isPointerDragInvalidatedRef.current = false;
+    const changed = hasDragValueChangedRef.current;
+    const target = latestDragTargetRef.current;
+    const token = activeScrubTokenRef.current;
+    hasDragValueChangedRef.current = false;
+    latestDragTargetRef.current = null;
+    activeScrubTokenRef.current = null;
+    if (wasInvalidated) return;
+    if (changed && target !== null) {
+      if (seekHandlers && token !== null) {
+        void seekHandlers.commitSeekMs(token, target);
+      } else {
+        void onSeek(target);
+      }
+    } else if (seekHandlers && token !== null) {
+      seekHandlers.cancelScrub(token);
+    }
+  }, [onSeek, seekHandlers]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return undefined;
+    const handleWindowBlur = (): void => {
+      finishPointerDrag();
+    };
+    window.addEventListener('blur', handleWindowBlur);
+    return () => {
+      window.removeEventListener('blur', handleWindowBlur);
+    };
+  }, [finishPointerDrag]);
+
+  // 换源后旧片源手势立即失效；若指针仍按住，保留“拖动中但已失效”状态直到本轮指针交互结束。
+  useEffect(() => {
+    const token = activeScrubTokenRef.current;
+    activeScrubTokenRef.current = null;
+    hasDragValueChangedRef.current = false;
+    latestDragTargetRef.current = null;
+    if (isPointerDraggingRef.current) {
+      isPointerDragInvalidatedRef.current = true;
+    } else {
+      isPointerDragInvalidatedRef.current = false;
+    }
+    if (token !== null) seekHandlersRef.current?.cancelScrub(token);
+  }, [videoActivationId]);
+
+  useEffect(
+    () => () => {
+      const token = activeScrubTokenRef.current;
+      isPointerDraggingRef.current = false;
+      isPointerDragInvalidatedRef.current = false;
+      hasDragValueChangedRef.current = false;
+      latestDragTargetRef.current = null;
+      activeScrubTokenRef.current = null;
+      if (token !== null) seekHandlersRef.current?.cancelScrub(token);
+    },
+    [],
+  );
 
   const openPicker = async (): Promise<void> => {
     if (isTauriRuntime()) {
@@ -232,10 +335,84 @@ export function VideoPlayerBar({
     ? PLAYBACK_RATES
     : [...PLAYBACK_RATES, playbackRate].sort((a, b) => a - b);
 
-  const handleSeekSliderKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === ' ' || event.key === 'Spacebar' || event.code === 'Space') {
-      event.preventDefault();
+  const handleSeekPointerDown = (event: ReactPointerEvent<HTMLInputElement>): void => {
+    isPointerDraggingRef.current = true;
+    isPointerDragInvalidatedRef.current = false;
+    hasDragValueChangedRef.current = false;
+    latestDragTargetRef.current = null;
+    activeScrubTokenRef.current = seekHandlers ? seekHandlers.beginScrub() : null;
+    event.currentTarget.setPointerCapture?.(event.pointerId);
+  };
+
+  const handleSeekSliderChange = (event: ChangeEvent<HTMLInputElement>): void => {
+    const nextMs = clampSeekMs(Number(event.target.value), effectiveDurationMs);
+    if (isPointerDraggingRef.current) {
+      if (isPointerDragInvalidatedRef.current) return;
+      hasDragValueChangedRef.current = true;
+      latestDragTargetRef.current = nextMs;
+      const token = activeScrubTokenRef.current;
+      if (seekHandlers && token !== null) seekHandlers.previewSeekMs(nextMs, token);
+      else if (!seekHandlers) void onSeek(nextMs);
+      return;
     }
+    if (seekHandlers) seekHandlers.seekDebouncedMs(nextMs);
+    else void onSeek(nextMs);
+  };
+
+  const handleTimelineKeyDown = (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+    if (!isTimelineKeyboardTarget(event.target, event.currentTarget)) return false;
+    const action = resolveSeekShortcutAction({
+      key: event.key,
+      shiftKey: event.shiftKey,
+      ctrlKey: event.ctrlKey,
+      metaKey: event.metaKey,
+      altKey: event.altKey,
+      repeat: event.repeat,
+      currentTimeMs: clampedTimeMs,
+      durationMs: effectiveDurationMs,
+    });
+    if (!action) return false;
+    event.preventDefault();
+    if (action.type === 'ignore') return true;
+    if (action.type === 'togglePlay') {
+      void onTogglePlay();
+      return true;
+    }
+    if (action.immediate) {
+      if (seekHandlers) void seekHandlers.seekImmediateMs(action.targetMs);
+      else void onSeek(action.targetMs);
+      return true;
+    }
+    if (seekHandlers) seekHandlers.seekDebouncedMs(action.targetMs);
+    else void onSeek(action.targetMs);
+    return true;
+  };
+
+  const handleTimelineKeyUp = (event: ReactKeyboardEvent<HTMLElement>): boolean => {
+    if (!isTimelineKeyboardTarget(event.target, event.currentTarget)) return false;
+    if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+      void seekHandlers?.flushDebouncedSeek();
+      return true;
+    }
+    return false;
+  };
+
+  const stopKeyboardBubble = (event: ReactKeyboardEvent<HTMLElement>): void => {
+    (event as { stopPropagation?: () => void }).stopPropagation?.();
+  };
+
+  const handleSliderKeyDown = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (handleTimelineKeyDown(event)) stopKeyboardBubble(event);
+  };
+
+  const handleSliderKeyUp = (event: ReactKeyboardEvent<HTMLInputElement>): void => {
+    if (handleTimelineKeyUp(event)) stopKeyboardBubble(event);
+  };
+
+  const stepSeekBy = (deltaMs: number): void => {
+    const target = clampSeekMs(clampedTimeMs + deltaMs, effectiveDurationMs);
+    if (seekHandlers) seekHandlers.seekDebouncedMs(target);
+    else void onSeek(target);
   };
 
   return (
@@ -302,20 +479,70 @@ export function VideoPlayerBar({
       {/* 错误提示条 */}
       {errorBanner}
 
-      {/* 进度滑块 */}
-      <input
-        type="range"
-        aria-label="视频播放进度"
-        min={0}
-        max={effectiveDurationMs}
-        step={1}
-        value={clampedTimeMs}
-        onChange={(event) => {
-          void onSeek(Number(event.target.value));
-        }}
-        onKeyDown={handleSeekSliderKeyDown}
-        className="w-full cursor-pointer"
-      />
+      {/* 进度滑块与步进控制 */}
+      <div
+        tabIndex={0}
+        onKeyDown={handleTimelineKeyDown}
+        onKeyUp={handleTimelineKeyUp}
+        className="flex flex-col gap-1 rounded-md focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-accent"
+      >
+        <input
+          type="range"
+          aria-label="视频播放进度"
+          data-timeline-scrubber="true"
+          min={0}
+          max={effectiveDurationMs}
+          step={SEEK_SLIDER_STEP_MS}
+          value={clampedTimeMs}
+          aria-valuetext={formatClock(clampedTimeMs)}
+          onChange={handleSeekSliderChange}
+          onPointerDown={handleSeekPointerDown}
+          onPointerUp={finishPointerDrag}
+          onPointerCancel={finishPointerDrag}
+          onLostPointerCapture={finishPointerDrag}
+          onKeyDown={handleSliderKeyDown}
+          onKeyUp={handleSliderKeyUp}
+          className="w-full cursor-pointer"
+        />
+        <div className="flex flex-wrap items-center gap-1">
+          <button
+            type="button"
+            title="后退 10 秒 (Shift+←)"
+            aria-label="后退 10 秒 (Shift+←)"
+            onClick={() => stepSeekBy(-SEEK_STEP_LARGE_MS)}
+            className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[0.7rem] text-fg transition-colors hover:border-line-strong"
+          >
+            -10s
+          </button>
+          <button
+            type="button"
+            title="后退 1 秒 (←)"
+            aria-label="后退 1 秒 (←)"
+            onClick={() => stepSeekBy(-SEEK_STEP_SMALL_MS)}
+            className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[0.7rem] text-fg transition-colors hover:border-line-strong"
+          >
+            -1s
+          </button>
+          <button
+            type="button"
+            title="前进 1 秒 (→)"
+            aria-label="前进 1 秒 (→)"
+            onClick={() => stepSeekBy(SEEK_STEP_SMALL_MS)}
+            className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[0.7rem] text-fg transition-colors hover:border-line-strong"
+          >
+            +1s
+          </button>
+          <button
+            type="button"
+            title="前进 10 秒 (Shift+→)"
+            aria-label="前进 10 秒 (Shift+→)"
+            onClick={() => stepSeekBy(SEEK_STEP_LARGE_MS)}
+            className="rounded-md border border-line bg-elevated px-1.5 py-0.5 text-[0.7rem] text-fg transition-colors hover:border-line-strong"
+          >
+            +10s
+          </button>
+        </div>
+      </div>
 
       {/* 控制条 */}
       <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1.5 text-[0.75rem]">

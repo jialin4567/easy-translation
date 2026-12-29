@@ -275,6 +275,7 @@ export function PgsVideoPreviewCard({
     togglePlay: toggleVideoPlayback,
     pause: pauseVideoPlayback,
     seekToMs: seekVideoMs,
+    seekHandlers: videoSeekHandlers,
     jumpToCueMs: jumpVideoToCueMs,
     onLoadedMetadata: onVideoLoadedMetadata,
     onTimeUpdate: onVideoTimeUpdate,
@@ -852,6 +853,7 @@ export function PgsVideoPreviewCard({
         <VideoPlayerBar
           onTogglePlay={toggleVideoPlayback}
           onSeek={seekVideoMs}
+          seekHandlers={videoSeekHandlers}
           onPrevCue={handlePrevCue}
           onNextCue={handleNextCue}
           hasCues={hasCues}

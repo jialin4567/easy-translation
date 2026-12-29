@@ -644,6 +644,7 @@ export function AssWorkspace() {
     togglePlay: toggleVideoPlayback,
     pause: pauseVideoPlayback,
     seekToMs: seekVideoMs,
+    seekHandlers: videoSeekHandlers,
     jumpToCueMs: jumpVideoToCueMs,
     onLoadedMetadata: onVideoLoadedMetadata,
     onTimeUpdate: onVideoTimeUpdate,
@@ -1947,6 +1948,7 @@ export function AssWorkspace() {
   const videoPlayerBarProps = {
     onTogglePlay: toggleVideoPlayback,
     onSeek: seekVideoMs,
+    seekHandlers: videoSeekHandlers,
     onPrevCue: handlePrevCue,
     onNextCue: handleNextCue,
     hasCues: hasSubtitleCues,

@@ -9,7 +9,7 @@
  *   暂停时冻结当前帧并回收子进程，播放/拖动时按目标时间重连。
  */
 
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { RefObject } from 'react';
 import {
   parseMediaError,
@@ -24,12 +24,21 @@ import type {
   PrepareVideoPlaybackResponse,
   VideoSource,
 } from './ipc';
+import { NON_DIRECT_SEEK_DEBOUNCE_MS } from './seekControl';
+import type { VideoSeekHandlers } from './seekControl';
 import { useVideoPreviewStore } from './store';
 
 export interface UseVideoPlaybackOptions {
   videoRef: RefObject<HTMLVideoElement | null>;
   freezeCanvasRef?: RefObject<HTMLCanvasElement | null>;
   enabledShortcuts?: boolean;
+}
+
+interface ActiveScrubState {
+  token: number;
+  activationId: number;
+  hasPreviewed: boolean;
+  targetMs: number | null;
 }
 
 function createWebBlobSession(
@@ -120,11 +129,78 @@ export function useVideoPlayback({
   const hasFreezeFrameRef = useRef(false);
   const pendingPlayRef = useRef(false);
 
+  // 拖动 / 防抖定位状态：
+  // scrubTokenSeqRef：单调递增的手势身份来源；
+  // activeScrubRef：当前有效指针手势（绑定 videoActivationId，可被显式定位/换源/卸载失效）；
+  // seekDebounceTimerRef / pendingDebounceTargetMsRef / pendingDebounceActivationIdRef：
+  // 非 direct 防抖计时器、目标时间与所属片源激活序号。
+  const scrubTokenSeqRef = useRef(0);
+  const activeScrubRef = useRef<ActiveScrubState | null>(null);
+  const seekDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const pendingDebounceTargetMsRef = useRef<number | null>(null);
+  const pendingDebounceActivationIdRef = useRef<number | null>(null);
+
   const updateFreezeFlag = useCallback((value: boolean) => {
     if (hasFreezeFrameRef.current === value) return;
     hasFreezeFrameRef.current = value;
     setHasFreezeFrame(value);
   }, []);
+
+  const clearPendingSeekTimers = useCallback((invalidateScrub: boolean) => {
+    if (seekDebounceTimerRef.current !== null) {
+      clearTimeout(seekDebounceTimerRef.current);
+      seekDebounceTimerRef.current = null;
+    }
+    pendingDebounceTargetMsRef.current = null;
+    pendingDebounceActivationIdRef.current = null;
+    if (invalidateScrub) {
+      activeScrubRef.current = null;
+    }
+  }, []);
+
+  const isEventSuppressionActive = useCallback((): boolean => {
+    return (
+      activeScrubRef.current?.hasPreviewed === true ||
+      seekDebounceTimerRef.current !== null
+    );
+  }, []);
+
+  const isScrubTokenValid = useCallback((token: number): boolean => {
+    const scrub = activeScrubRef.current;
+    if (!scrub || scrub.token !== token) return false;
+    const state = useVideoPreviewStore.getState();
+    return Boolean(state.source) && scrub.activationId === state.videoActivationId;
+  }, []);
+
+  const isDirectModeNow = useCallback((): boolean => {
+    const state = useVideoPreviewStore.getState();
+    const currentSource = state.source;
+    if (!currentSource) return false;
+    const hasPendingPrepare = state.playbackLoading;
+    return (
+      !hasPendingPrepare &&
+      (currentSource.kind === 'web-blob' ||
+        state.playbackSession?.seekable === true ||
+        (!state.playbackSession && state.lastDetectedMode === 'direct'))
+    );
+  }, []);
+
+  const clampPreviewMs = useCallback(
+    (targetMs: number): number => {
+      const state = useVideoPreviewStore.getState();
+      const session = state.playbackSession;
+      const video = videoRef.current;
+      const target = Number.isFinite(targetMs) ? Math.max(0, Math.floor(targetMs)) : 0;
+      const duration =
+        state.durationMs ||
+        session?.durationMs ||
+        (video && Number.isFinite(video.duration) && video.duration > 0
+          ? video.duration * 1000
+          : 0);
+      return duration > 0 ? Math.min(target, duration) : target;
+    },
+    [videoRef],
+  );
 
   const captureFreezeFrame = useCallback(
     (video: HTMLVideoElement): boolean => {
@@ -335,6 +411,8 @@ export function useVideoPlayback({
   }, [handlePlaybackFailure, videoRef]);
 
   const pause = useCallback((): void => {
+    // 暂停前先取消待触发的非 direct 防抖定位并清理拖动状态，避免暂停后又被定时器恢复播放。
+    clearPendingSeekTimers(true);
     const video = videoRef.current;
     const state = useVideoPreviewStore.getState();
     const session = state.playbackSession;
@@ -395,12 +473,15 @@ export function useVideoPlayback({
       state.setPlaybackLoading(false);
       state.setIsPlaying(false);
     }
-  }, [captureFreezeFrame, updateFreezeFlag, videoRef]);
+  }, [captureFreezeFrame, clearPendingSeekTimers, updateFreezeFlag, videoRef]);
 
   const togglePlay = useCallback(async (): Promise<void> => {
     const video = videoRef.current;
     const state = useVideoPreviewStore.getState();
     if (!state.source || !video) return;
+
+    // 切换播放前清理防抖定时器与拖动标记；已预览的 store.timeMs 会作为播放起点。
+    clearPendingSeekTimers(true);
 
     const playing = state.isPlaying || !video.paused;
     if (playing) {
@@ -448,9 +529,9 @@ export function useVideoPlayback({
     const forceTranscode =
       transcodeFallbackUsedRef.current || state.lastDetectedMode === 'transcode';
     await startStream(targetMs, forceTranscode, true);
-  }, [pause, playCurrentVideo, startStream, videoRef]);
+  }, [clearPendingSeekTimers, pause, playCurrentVideo, startStream, videoRef]);
 
-  const seekToMs = useCallback(
+  const executeSeekToMs = useCallback(
     async (targetMs: number): Promise<void> => {
       const video = videoRef.current;
       const state = useVideoPreviewStore.getState();
@@ -516,6 +597,15 @@ export function useVideoPlayback({
     [startStream, videoRef],
   );
 
+  const seekToMs = useCallback(
+    async (targetMs: number): Promise<void> => {
+      // 外部显式定位（如 jumpToCueMs）立即作废旧手势与待触发的防抖定位，避免旧状态覆盖跳转结果。
+      clearPendingSeekTimers(true);
+      await executeSeekToMs(targetMs);
+    },
+    [clearPendingSeekTimers, executeSeekToMs],
+  );
+
   const jumpToCueMs = useCallback(
     async (startMs: number, endMs: number): Promise<void> => {
       const start = Number.isFinite(startMs) ? Math.max(0, startMs) : 0;
@@ -524,6 +614,167 @@ export function useVideoPlayback({
       await seekToMs(target);
     },
     [seekToMs],
+  );
+
+  const beginScrub = useCallback((): number => {
+    const token = scrubTokenSeqRef.current + 1;
+    scrubTokenSeqRef.current = token;
+    const state = useVideoPreviewStore.getState();
+    const activationId = state.source ? state.videoActivationId : -1;
+    // 尚未产生新定位意图：保留已接受的防抖步进，也不开启旧流事件抑制。
+    activeScrubRef.current = {
+      token,
+      activationId,
+      hasPreviewed: false,
+      targetMs: null,
+    };
+    return token;
+  }, []);
+
+  const previewSeekMs = useCallback(
+    (targetMs: number, token: number): void => {
+      if (!isScrubTokenValid(token)) return;
+      const scrub = activeScrubRef.current;
+      if (!scrub) return;
+      const state = useVideoPreviewStore.getState();
+      if (!state.source) return;
+      const video = videoRef.current;
+      const clamped = clampPreviewMs(targetMs);
+      // 产生真实新定位意图后，先前已接受的防抖步进不得再提交。
+      clearPendingSeekTimers(false);
+      scrub.hasPreviewed = true;
+      scrub.targetMs = clamped;
+      // 立即写入 store，让 ASS DOM 与 PGS canvas 覆盖层实时跟随。
+      state.setPlaybackTimeMs(clamped);
+      if (isDirectModeNow()) {
+        if (video) {
+          if (video.readyState >= 1) {
+            try {
+              video.currentTime = clamped / 1000;
+              pendingSeekOnLoadRef.current = null;
+            } catch {
+              pendingSeekOnLoadRef.current = clamped;
+            }
+          } else {
+            pendingSeekOnLoadRef.current = clamped;
+          }
+        }
+        return;
+      }
+      // 非 direct：保持拖动标记，等待 commitSeekMs；拖动期间绝不重启 FFmpeg。
+    },
+    [
+      clampPreviewMs,
+      clearPendingSeekTimers,
+      isDirectModeNow,
+      isScrubTokenValid,
+      videoRef,
+    ],
+  );
+
+  const commitSeekMs = useCallback(
+    async (token: number, targetMs?: number): Promise<void> => {
+      if (!isScrubTokenValid(token)) return;
+      const scrub = activeScrubRef.current;
+      if (!scrub) return;
+      if (!scrub.hasPreviewed && targetMs === undefined) {
+        // 原位释放：不打断先前已接受的防抖定位，也不新建定位。
+        activeScrubRef.current = null;
+        return;
+      }
+      const effective = targetMs !== undefined ? targetMs : scrub.targetMs;
+      activeScrubRef.current = null;
+      clearPendingSeekTimers(false);
+      if (effective === null || !Number.isFinite(effective)) return;
+      const state = useVideoPreviewStore.getState();
+      if (!state.source) return;
+      await executeSeekToMs(effective);
+    },
+    [clearPendingSeekTimers, executeSeekToMs, isScrubTokenValid],
+  );
+
+  const cancelScrub = useCallback((token: number): void => {
+    // 只释放仍属于当前手势的标记；迟到的取消不得清掉更新的手势或已接受的防抖定位。
+    if (activeScrubRef.current?.token === token) {
+      activeScrubRef.current = null;
+    }
+  }, []);
+
+  const seekImmediateMs = useCallback(
+    async (targetMs: number): Promise<void> => {
+      await seekToMs(targetMs);
+    },
+    [seekToMs],
+  );
+
+  const seekDebouncedMs = useCallback(
+    (targetMs: number): void => {
+      const state = useVideoPreviewStore.getState();
+      if (!state.source) return;
+      const clamped = clampPreviewMs(targetMs);
+      if (isDirectModeNow()) {
+        void seekToMs(clamped);
+        return;
+      }
+      // 非 direct：字幕/覆盖层立即跟随预览，但延迟合并 FFmpeg 重启。
+      state.setPlaybackTimeMs(clamped);
+      pendingDebounceTargetMsRef.current = clamped;
+      pendingDebounceActivationIdRef.current = state.videoActivationId;
+      if (seekDebounceTimerRef.current !== null) {
+        clearTimeout(seekDebounceTimerRef.current);
+      }
+      seekDebounceTimerRef.current = setTimeout(() => {
+        seekDebounceTimerRef.current = null;
+        const target = pendingDebounceTargetMsRef.current;
+        const activationId = pendingDebounceActivationIdRef.current;
+        pendingDebounceTargetMsRef.current = null;
+        pendingDebounceActivationIdRef.current = null;
+        if (target === null || unmountedRef.current) return;
+        const latest = useVideoPreviewStore.getState();
+        if (!latest.source || latest.videoActivationId !== activationId) return;
+        void executeSeekToMs(target);
+      }, NON_DIRECT_SEEK_DEBOUNCE_MS);
+    },
+    [clampPreviewMs, executeSeekToMs, isDirectModeNow, seekToMs],
+  );
+
+  const flushDebouncedSeek = useCallback(async (): Promise<void> => {
+    if (
+      seekDebounceTimerRef.current === null ||
+      pendingDebounceTargetMsRef.current === null
+    ) {
+      return;
+    }
+    clearTimeout(seekDebounceTimerRef.current);
+    seekDebounceTimerRef.current = null;
+    const target = pendingDebounceTargetMsRef.current;
+    const activationId = pendingDebounceActivationIdRef.current;
+    pendingDebounceTargetMsRef.current = null;
+    pendingDebounceActivationIdRef.current = null;
+    const latest = useVideoPreviewStore.getState();
+    if (!latest.source || latest.videoActivationId !== activationId) return;
+    await executeSeekToMs(target);
+  }, [executeSeekToMs]);
+
+  const seekHandlers = useMemo<VideoSeekHandlers>(
+    () => ({
+      beginScrub,
+      previewSeekMs,
+      commitSeekMs,
+      cancelScrub,
+      seekImmediateMs,
+      seekDebouncedMs,
+      flushDebouncedSeek,
+    }),
+    [
+      beginScrub,
+      previewSeekMs,
+      commitSeekMs,
+      cancelScrub,
+      seekImmediateMs,
+      seekDebouncedMs,
+      flushDebouncedSeek,
+    ],
   );
 
   const handleLoadedMetadata = useCallback((): void => {
@@ -555,6 +806,8 @@ export function useVideoPlayback({
   const handleTimeUpdate = useCallback((): void => {
     const video = videoRef.current;
     if (!video) return;
+    // 已预览的拖动或防抖等待期间，旧流的 timeupdate 不得覆盖预览中的 timeMs。
+    if (isEventSuppressionActive()) return;
     if (!isEventForActiveSession(video)) return;
     const state = useVideoPreviewStore.getState();
     const session = state.playbackSession;
@@ -566,11 +819,13 @@ export function useVideoPlayback({
     if (hasFreezeFrameRef.current && !video.paused) {
       updateFreezeFlag(false);
     }
-  }, [isEventForActiveSession, updateFreezeFlag, videoRef]);
+  }, [isEventForActiveSession, isEventSuppressionActive, updateFreezeFlag, videoRef]);
 
   const handleEnded = useCallback((): void => {
     const video = videoRef.current;
     if (!video) return;
+    // 已预览的拖动或防抖等待期间，旧流 EOF 不得提前清除 isPlaying 或回收会话。
+    if (isEventSuppressionActive()) return;
     if (!isEventForActiveSession(video)) return;
     const state = useVideoPreviewStore.getState();
     const session = state.playbackSession;
@@ -594,7 +849,13 @@ export function useVideoPlayback({
       latest.setPlaybackSession(null);
       latest.setPlaybackLoading(false);
     }
-  }, [captureFreezeFrame, isEventForActiveSession, updateFreezeFlag, videoRef]);
+  }, [
+    captureFreezeFrame,
+    isEventForActiveSession,
+    isEventSuppressionActive,
+    updateFreezeFlag,
+    videoRef,
+  ]);
 
   const handleError = useCallback((): void => {
     const video = videoRef.current;
@@ -624,6 +885,7 @@ export function useVideoPlayback({
     const video = videoRef.current;
     return () => {
       unmountedRef.current = true;
+      clearPendingSeekTimers(true);
       playbackSeqRef.current += 1;
       activeSessionSeqRef.current = 0;
       pendingSeekOnLoadRef.current = null;
@@ -646,7 +908,7 @@ export function useVideoPlayback({
       }
       useVideoPreviewStore.getState().resetPlayback();
     };
-  }, [videoRef]);
+  }, [clearPendingSeekTimers, videoRef]);
 
   // 按 videoActivationId 驱动片源切换与初始探测。
   useEffect(() => {
@@ -654,6 +916,8 @@ export function useVideoPlayback({
     const currentSource = state.source;
     const activationId = state.videoActivationId;
     const video = videoRef.current;
+
+    clearPendingSeekTimers(true);
 
     const seq = playbackSeqRef.current + 1;
     playbackSeqRef.current = seq;
@@ -749,7 +1013,13 @@ export function useVideoPlayback({
         latest.setPlaybackLoading(false);
         latest.setPlaybackError(toReadablePlaybackError(parsed));
       });
-  }, [stopActiveBackendSession, updateFreezeFlag, videoActivationId, videoRef]);
+  }, [
+    clearPendingSeekTimers,
+    stopActiveBackendSession,
+    updateFreezeFlag,
+    videoActivationId,
+    videoRef,
+  ]);
 
   // 同步 <video> 的受控 DOM 属性，并在就绪时走双路径恢复。
   useEffect(() => {
@@ -877,6 +1147,7 @@ export function useVideoPlayback({
     pause,
     seekToMs,
     jumpToCueMs,
+    seekHandlers,
     onLoadedMetadata: handleLoadedMetadata,
     onTimeUpdate: handleTimeUpdate,
     onEnded: handleEnded,

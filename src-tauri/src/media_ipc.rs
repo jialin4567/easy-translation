@@ -140,6 +140,7 @@ pub(crate) fn commit_prepare_media(
     mode: PlaybackMode,
     ffmpeg_bin: Option<PathBuf>,
     audio_stream_index: Option<usize>,
+    duration_ms: u64,
 ) -> Result<String, MediaApiError> {
     let mut guard = lock_session(session);
     if guard.shutting_down || guard.epoch != my_epoch {
@@ -149,7 +150,7 @@ pub(crate) fn commit_prepare_media(
         server.stop_media(&old_id);
         server.unmark_active(&old_id);
     }
-    let new_id = server.register(path, mode, ffmpeg_bin, audio_stream_index);
+    let new_id = server.register(path, mode, ffmpeg_bin, audio_stream_index, duration_ms);
     server.mark_active(&new_id);
     guard.active_id = Some(new_id.clone());
     Ok(new_id)
@@ -215,6 +216,7 @@ pub async fn prepare_video_playback(
         mode,
         tools.ffmpeg_bin,
         meta.audio_stream_index,
+        meta.duration_ms,
     )?;
 
     let url = server.build_url(&media_id, mode, stream_start_ms);
@@ -336,6 +338,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap();
 
@@ -348,6 +351,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap_err();
         assert_eq!(error.code, "playback_superseded");
@@ -378,6 +382,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap();
 
@@ -390,6 +395,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap();
         assert_ne!(id1, id2);
@@ -447,6 +453,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap();
         {
@@ -470,6 +477,7 @@ mod tests {
             PlaybackMode::Direct,
             None,
             None,
+            0,
         )
         .unwrap_err();
         assert_eq!(error.code, "playback_superseded");

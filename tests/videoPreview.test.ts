@@ -1405,3 +1405,596 @@ describe('useVideoPlayback race conditions', () => {
     expect(video.pause).toHaveBeenCalled();
   });
 });
+
+describe('video-preview seekControl helpers', () => {
+  it('clampSeekMs handles non-finite, negative, duration and rounding', async () => {
+    const { clampSeekMs } = await import('@/modules/video-preview/seekControl');
+
+    expect(clampSeekMs(Number.NaN, 60_000)).toBe(0);
+    expect(clampSeekMs(Number.POSITIVE_INFINITY, 60_000)).toBe(0);
+    expect(clampSeekMs(-10, 60_000)).toBe(0);
+    expect(clampSeekMs(0, 60_000)).toBe(0);
+    expect(clampSeekMs(12_345, 60_000)).toBe(12_345);
+    expect(clampSeekMs(70_000, 60_000)).toBe(60_000);
+    expect(clampSeekMs(1234.6, 0)).toBe(1235);
+    expect(clampSeekMs(70_000, Number.NaN)).toBe(70_000);
+  });
+
+  it('resolveSeekShortcutAction maps arrows, Home/End, Space and modifiers', async () => {
+    const { resolveSeekShortcutAction } = await import(
+      '@/modules/video-preview/seekControl'
+    );
+    const base = {
+      key: 'ArrowLeft',
+      shiftKey: false,
+      ctrlKey: false,
+      metaKey: false,
+      altKey: false,
+      repeat: false,
+      currentTimeMs: 25_000,
+      durationMs: 60_000,
+    };
+
+    expect(resolveSeekShortcutAction(base)).toEqual({
+      type: 'seek',
+      targetMs: 24_000,
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: 'ArrowRight' })).toEqual({
+      type: 'seek',
+      targetMs: 26_000,
+    });
+    expect(
+      resolveSeekShortcutAction({ ...base, key: 'ArrowLeft', shiftKey: true }),
+    ).toEqual({ type: 'seek', targetMs: 15_000 });
+    expect(
+      resolveSeekShortcutAction({ ...base, key: 'ArrowRight', shiftKey: true }),
+    ).toEqual({ type: 'seek', targetMs: 35_000 });
+    expect(
+      resolveSeekShortcutAction({ ...base, key: 'ArrowLeft', currentTimeMs: 5_000 }),
+    ).toEqual({ type: 'seek', targetMs: 4_000 });
+    expect(
+      resolveSeekShortcutAction({ ...base, key: 'ArrowRight', currentTimeMs: 60_000 }),
+    ).toEqual({ type: 'seek', targetMs: 60_000 });
+
+    expect(resolveSeekShortcutAction({ ...base, key: 'Home' })).toEqual({
+      type: 'seek',
+      targetMs: 0,
+      immediate: true,
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: 'Home', shiftKey: true })).toBeNull();
+    expect(resolveSeekShortcutAction({ ...base, key: 'End' })).toEqual({
+      type: 'seek',
+      targetMs: 60_000,
+      immediate: true,
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: 'End', shiftKey: true })).toBeNull();
+
+    expect(resolveSeekShortcutAction({ ...base, key: ' ' })).toEqual({
+      type: 'togglePlay',
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: 'Spacebar' })).toEqual({
+      type: 'togglePlay',
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: ' ', repeat: true })).toEqual({
+      type: 'ignore',
+    });
+    expect(resolveSeekShortcutAction({ ...base, key: ' ', shiftKey: true })).toBeNull();
+
+    expect(resolveSeekShortcutAction({ ...base, key: 'ArrowRight', ctrlKey: true })).toBeNull();
+    expect(resolveSeekShortcutAction({ ...base, key: 'ArrowRight', metaKey: true })).toBeNull();
+    expect(resolveSeekShortcutAction({ ...base, key: 'ArrowRight', altKey: true })).toBeNull();
+    expect(resolveSeekShortcutAction({ ...base, key: 'k' })).toBeNull();
+  });
+});
+
+describe('useVideoPlayback seek helpers', () => {
+  let restoreDom: (() => void) | null = null;
+
+  beforeEach(() => {
+    restoreDom = installFakeDom();
+  });
+
+  afterEach(async () => {
+    while (activeHarnesses.length > 0) {
+      const unmount = activeHarnesses.pop();
+      if (unmount) await unmount();
+    }
+    restoreDom?.();
+    restoreDom = null;
+  });
+
+  async function mountPlayingRemux() {
+    const calls = installPrepareMock();
+    const harness = await mountPlayback({ source: TAURI_SOURCE });
+    await settlePrepare(
+      calls[0],
+      createMediaResponse({
+        mediaId: 'probe-remux',
+        url: 'http://127.0.0.1/media/probe-remux',
+      }),
+    );
+    const { pending: togglePromise } = await startPendingAction(() =>
+      harness.api().togglePlay(),
+    );
+    await settlePrepare(
+      calls[1],
+      createMediaResponse({
+        mediaId: 'play-remux',
+        url: 'http://127.0.0.1/media/play-remux',
+        streamStartMs: 0,
+      }),
+      togglePromise,
+    );
+    return { ...harness, calls };
+  }
+
+  it('Direct mode: previewSeekMs and seekDebouncedMs update immediately without prepare', async () => {
+    const calls = installPrepareMock();
+    const { api, store, video } = await mountPlayback({ source: TAURI_SOURCE });
+    await settlePrepare(
+      calls[0],
+      createMediaResponse({
+        mediaId: 'direct-probe',
+        url: 'http://127.0.0.1/media/direct-probe',
+        mode: 'direct',
+        seekable: true,
+        streamStartMs: 0,
+        durationMs: 60_000,
+      }),
+    );
+    video.readyState = 1;
+    video.duration = 60;
+    const callsBefore = calls.length;
+    const React = await import('react');
+
+    let token = 0;
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(12_345, token);
+    });
+    expect(store.getState().timeMs).toBe(12_345);
+    expect(video.currentTime).toBe(12.345);
+
+    await React.act(async () => {
+      api().seekHandlers.cancelScrub(token);
+      api().seekHandlers.seekDebouncedMs(25_000);
+      await flushMicrotasks();
+    });
+    expect(store.getState().timeMs).toBe(25_000);
+    expect(video.currentTime).toBe(25);
+    expect(calls).toHaveLength(callsBefore);
+  });
+
+  it('Non-Direct playing: scrub previews immediately, suppresses timeupdate and commits one stream', async () => {
+    const { api, store, video, calls } = await mountPlayingRemux();
+    expect(store.getState().isPlaying).toBe(true);
+    expect(store.getState().playbackSession?.mediaId).toBe('play-remux');
+    const callsBefore = calls.length;
+    const React = await import('react');
+
+    let token = 0;
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(10_000, token);
+      api().seekHandlers.previewSeekMs(20_000, token);
+      api().seekHandlers.previewSeekMs(15_000, token);
+      video.currentTime = 2;
+      api().onTimeUpdate();
+    });
+    expect(store.getState().timeMs).toBe(15_000);
+    expect(calls).toHaveLength(callsBefore);
+
+    const { pending: commitPromise } = await startPendingAction(() =>
+      api().seekHandlers.commitSeekMs(token),
+    );
+    expect(calls).toHaveLength(callsBefore + 1);
+    expect(calls[callsBefore].request.startMs).toBe(15_000);
+    expect(store.getState().timeMs).toBe(15_000);
+
+    await settlePrepare(
+      calls[callsBefore],
+      createMediaResponse({
+        mediaId: 'seek-remux',
+        url: 'http://127.0.0.1/media/seek-remux',
+        streamStartMs: 15_000,
+      }),
+      commitPromise,
+    );
+    expect(store.getState().playbackSession?.mediaId).toBe('seek-remux');
+    expect(store.getState().timeMs).toBe(15_000);
+  });
+
+  it('Non-Direct playing: seekDebouncedMs coalesces at 150ms and flushDebouncedSeek commits once', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const { NON_DIRECT_SEEK_DEBOUNCE_MS } = await import(
+      '@/modules/video-preview/seekControl'
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const callsBefore = calls.length;
+      await React.act(async () => {
+        api().seekHandlers.seekDebouncedMs(5_000);
+        api().seekHandlers.seekDebouncedMs(8_000);
+        api().seekHandlers.seekDebouncedMs(12_000);
+      });
+      expect(store.getState().timeMs).toBe(12_000);
+      expect(calls).toHaveLength(callsBefore);
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(NON_DIRECT_SEEK_DEBOUNCE_MS - 1);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(callsBefore);
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(1);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(callsBefore + 1);
+      expect(calls[callsBefore].request.startMs).toBe(12_000);
+
+      await settlePrepare(
+        calls[callsBefore],
+        createMediaResponse({
+          mediaId: 'debounced-remux',
+          url: 'http://127.0.0.1/media/debounced-remux',
+          streamStartMs: 12_000,
+        }),
+      );
+      expect(store.getState().playbackSession?.mediaId).toBe('debounced-remux');
+
+      const beforeFlush = calls.length;
+      await React.act(async () => {
+        api().seekHandlers.seekDebouncedMs(18_000);
+        api().seekHandlers.seekDebouncedMs(22_000);
+      });
+      expect(calls).toHaveLength(beforeFlush);
+
+      let flushPromise!: Promise<void>;
+      await React.act(async () => {
+        flushPromise = api().seekHandlers.flushDebouncedSeek();
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(beforeFlush + 1);
+      expect(calls[beforeFlush].request.startMs).toBe(22_000);
+
+      await settlePrepare(
+        calls[beforeFlush],
+        createMediaResponse({
+          mediaId: 'flush-remux',
+          url: 'http://127.0.0.1/media/flush-remux',
+          streamStartMs: 22_000,
+        }),
+        flushPromise,
+      );
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(NON_DIRECT_SEEK_DEBOUNCE_MS * 2);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(beforeFlush + 1);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Non-Direct playing: pause cancels a pending debounce timer', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const { NON_DIRECT_SEEK_DEBOUNCE_MS } = await import(
+      '@/modules/video-preview/seekControl'
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const callsBefore = calls.length;
+      await React.act(async () => {
+        api().seekHandlers.seekDebouncedMs(18_000);
+      });
+      await React.act(async () => {
+        api().pause();
+        await Promise.resolve();
+      });
+      expect(store.getState().isPlaying).toBe(false);
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(NON_DIRECT_SEEK_DEBOUNCE_MS * 2);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(callsBefore);
+      expect(store.getState().playbackSession).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Non-Direct paused: scrub commit updates time, stops lingering session and starts no prepare', async () => {
+    const calls = installPrepareMock();
+    const { api, store, video } = await mountPlayback({ source: TAURI_SOURCE });
+    await settlePrepare(
+      calls[0],
+      createMediaResponse({
+        mediaId: 'probe-remux',
+        url: 'http://127.0.0.1/media/probe-remux',
+      }),
+    );
+    store.getState().setPlaybackSession(
+      createMediaResponse({
+        mediaId: 'lingering-remux',
+        url: 'http://127.0.0.1/media/lingering-remux',
+        streamStartMs: 0,
+      }),
+    );
+    store.getState().setIsPlaying(false);
+    video.paused = true;
+    coreMocks.invoke.mockClear();
+    const React = await import('react');
+
+    let token = 0;
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(12_000, token);
+      api().seekHandlers.previewSeekMs(18_000, token);
+    });
+    expect(store.getState().timeMs).toBe(18_000);
+    expect(calls).toHaveLength(1);
+
+    await React.act(async () => {
+      await api().seekHandlers.commitSeekMs(token);
+      await flushMicrotasks();
+    });
+    expect(store.getState().timeMs).toBe(18_000);
+    expect(store.getState().playbackSession).toBeNull();
+    expect(coreMocks.invoke).toHaveBeenCalledWith('stop_video_playback', {
+      req: { mediaId: 'lingering-remux' },
+    });
+    expect(calls).toHaveLength(1);
+  });
+
+  it('High 1: stale scrub preview/release cannot override explicit seekToMs', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const callsBefore = calls.length;
+    let token = 0;
+
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(18_000, token);
+    });
+    expect(store.getState().timeMs).toBe(18_000);
+
+    const { pending: explicitPromise } = await startPendingAction(() =>
+      api().seekToMs(30_000),
+    );
+    expect(store.getState().timeMs).toBe(30_000);
+    expect(calls).toHaveLength(callsBefore + 1);
+    expect(calls[callsBefore].request.startMs).toBe(30_000);
+
+    await React.act(async () => {
+      api().seekHandlers.previewSeekMs(18_000, token);
+      await api().seekHandlers.commitSeekMs(token, 18_000);
+      api().seekHandlers.cancelScrub(token);
+    });
+    expect(store.getState().timeMs).toBe(30_000);
+    expect(calls).toHaveLength(callsBefore + 1);
+    expect(calls[callsBefore].request.startMs).toBe(30_000);
+
+    await settlePrepare(
+      calls[callsBefore],
+      createMediaResponse({
+        mediaId: 'explicit-30',
+        url: 'http://127.0.0.1/media/explicit-30',
+        streamStartMs: 30_000,
+      }),
+      explicitPromise,
+    );
+    expect(store.getState().playbackSession?.mediaId).toBe('explicit-30');
+    expect(store.getState().timeMs).toBe(30_000);
+  });
+
+  it('High 2: old source scrub release after source switch leaves new source untouched', async () => {
+    const { api, store, video, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    let token = 0;
+
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(18_000, token);
+    });
+    expect(store.getState().timeMs).toBe(18_000);
+
+    await React.act(async () => {
+      store.getState().setVideoSource({
+        kind: 'tauri',
+        path: '/videos/other.mkv',
+        name: 'other.mkv',
+      });
+      await flushMicrotasks();
+    });
+    const bProbeCall = calls[calls.length - 1];
+    expect(bProbeCall.request.startMs).toBe(0);
+    await settlePrepare(
+      bProbeCall,
+      createMediaResponse({
+        mediaId: 'b-probe',
+        url: 'http://127.0.0.1/media/b-probe',
+      }),
+    );
+
+    const { pending: playB } = await startPendingAction(() => api().togglePlay());
+    const bPlayCall = calls[calls.length - 1];
+    expect(bPlayCall.request.startMs).toBe(0);
+    await settlePrepare(
+      bPlayCall,
+      createMediaResponse({
+        mediaId: 'b-play',
+        url: 'http://127.0.0.1/media/b-play',
+        streamStartMs: 0,
+      }),
+      playB,
+    );
+    expect(store.getState().isPlaying).toBe(true);
+
+    video.currentTime = 3;
+    await React.act(async () => {
+      api().onTimeUpdate();
+    });
+    expect(store.getState().timeMs).toBe(3_000);
+
+    const callsBeforeRelease = calls.length;
+    await React.act(async () => {
+      api().seekHandlers.previewSeekMs(18_000, token);
+      await api().seekHandlers.commitSeekMs(token, 18_000);
+      api().seekHandlers.cancelScrub(token);
+    });
+    expect(store.getState().timeMs).toBe(3_000);
+    expect(calls).toHaveLength(callsBeforeRelease);
+  });
+
+  it('Medium 1: no-change scrub click preserves pending debounced step', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const { NON_DIRECT_SEEK_DEBOUNCE_MS } = await import(
+      '@/modules/video-preview/seekControl'
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const callsBefore = calls.length;
+      await React.act(async () => {
+        api().seekHandlers.seekDebouncedMs(6_000);
+      });
+      expect(store.getState().timeMs).toBe(6_000);
+
+      await React.act(async () => {
+        const token = api().seekHandlers.beginScrub();
+        api().seekHandlers.cancelScrub(token);
+      });
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(NON_DIRECT_SEEK_DEBOUNCE_MS);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(callsBefore + 1);
+      expect(calls[callsBefore].request.startMs).toBe(6_000);
+
+      await settlePrepare(
+        calls[callsBefore],
+        createMediaResponse({
+          mediaId: 'step-6',
+          url: 'http://127.0.0.1/media/step-6',
+          streamStartMs: 6_000,
+        }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Medium 1: drag preview supersedes pending debounced step', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const { NON_DIRECT_SEEK_DEBOUNCE_MS } = await import(
+      '@/modules/video-preview/seekControl'
+    );
+
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const callsBefore = calls.length;
+      await React.act(async () => {
+        api().seekHandlers.seekDebouncedMs(6_000);
+      });
+
+      let token = 0;
+      await React.act(async () => {
+        token = api().seekHandlers.beginScrub();
+        api().seekHandlers.previewSeekMs(9_000, token);
+      });
+      expect(store.getState().timeMs).toBe(9_000);
+
+      const { pending: commitPromise } = await startPendingAction(() =>
+        api().seekHandlers.commitSeekMs(token, 9_000),
+      );
+      expect(calls).toHaveLength(callsBefore + 1);
+      expect(calls[callsBefore].request.startMs).toBe(9_000);
+
+      await React.act(async () => {
+        vi.advanceTimersByTime(NON_DIRECT_SEEK_DEBOUNCE_MS * 2);
+        await flushMicrotasks();
+      });
+      expect(calls).toHaveLength(callsBefore + 1);
+
+      await settlePrepare(
+        calls[callsBefore],
+        createMediaResponse({
+          mediaId: 'drag-9',
+          url: 'http://127.0.0.1/media/drag-9',
+          streamStartMs: 9_000,
+        }),
+        commitPromise,
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('Medium 2: untouched scrub lets current session ended recycle without new prepare', async () => {
+    const { api, store, video, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const callsBefore = calls.length;
+    let token = 0;
+
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      video.currentTime = 59;
+      api().onEnded();
+    });
+    expect(store.getState().isPlaying).toBe(false);
+    expect(store.getState().playbackSession).toBeNull();
+    expect(coreMocks.invoke).toHaveBeenCalledWith('stop_video_playback', {
+      req: { mediaId: 'play-remux' },
+    });
+
+    await React.act(async () => {
+      api().seekHandlers.cancelScrub(token);
+    });
+    expect(calls).toHaveLength(callsBefore);
+  });
+
+  it('Medium 2: previewed scrub suppresses old ended and commits single replacement', async () => {
+    const { api, store, calls } = await mountPlayingRemux();
+    const React = await import('react');
+    const callsBefore = calls.length;
+    let token = 0;
+
+    await React.act(async () => {
+      token = api().seekHandlers.beginScrub();
+      api().seekHandlers.previewSeekMs(18_000, token);
+      api().onEnded();
+    });
+    expect(store.getState().isPlaying).toBe(true);
+    expect(store.getState().playbackSession?.mediaId).toBe('play-remux');
+    expect(store.getState().timeMs).toBe(18_000);
+    expect(calls).toHaveLength(callsBefore);
+
+    const { pending: commitPromise } = await startPendingAction(() =>
+      api().seekHandlers.commitSeekMs(token, 18_000),
+    );
+    expect(calls).toHaveLength(callsBefore + 1);
+    expect(calls[callsBefore].request.startMs).toBe(18_000);
+
+    await settlePrepare(
+      calls[callsBefore],
+      createMediaResponse({
+        mediaId: 'seek-18',
+        url: 'http://127.0.0.1/media/seek-18',
+        streamStartMs: 18_000,
+      }),
+      commitPromise,
+    );
+    expect(store.getState().playbackSession?.mediaId).toBe('seek-18');
+    expect(store.getState().isPlaying).toBe(true);
+  });
+});

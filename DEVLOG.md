@@ -1,6 +1,6 @@
 # DEVLOG
 
-## 2026-12-29 工作日志（轨道 A 播放器流畅度 P0 + 媒体流服务加固 P1 完成）
+## 2026-12-29 工作日志（轨道 A 播放器流畅度 P0 + 媒体流服务加固 P1 + 轨道 B MCP 底座升级完成）
 
 - **归档**：`06fcf13` 收录 `2026-12-27` 的 OCR MCP 与播放器调研日志（`DEVLOG.md`、`docs/reference-ocr-mcp-and-player.md`）。
 - **轨道 A 完成（Commit `34c9738`）**：
@@ -13,8 +13,14 @@
     - Direct 响应与错误响应统一补齐 `Cache-Control: no-store`；
     - 64 槽位分级 LRU 淘汰并取消被淘汰活跃流；
     - 同步 `Drop` + `shutting_down` 原子门禁，关闭后延迟连接返回 `503` 且不 spawn FFmpeg。
-- **全量验证**：Vitest `35 files / 674 tests`、`npx tsc --noEmit`、`npm run lint`、`npm run build`、`cargo test --workspace`（`185 tests`）全部通过。
-- **后续接续**：推进轨道 B（按 `docs/reference-ocr-mcp-and-player.md` 升级 MCP 底座）。
+- **轨道 A 全量验证**：Vitest `35 files / 674 tests`、`npx tsc --noEmit`、`npm run lint`、`npm run build`、`cargo test --workspace`（`185 tests`）全部通过。
+- **轨道 B 完成（Commit `d769f1b`）**：MCP 底座全面升级至 `axum 0.8` 无状态 Streamable HTTP 与 MCP `2025-06-18`（兼容协商 `2025-03-26`）：
+  - **基础安全与存储（Step B1）**（`mcp/{types,auth,network,token_store}.rs`）：引入 `axum 0.8`/`sha2 0.11`/`if-addrs 0.13`（保持 `subtitle-core` 无 GUI）；五步顺序鉴权（query 凭证 400 → Origin 403 → Host 403 → 强制 Bearer SHA-256 常量时间比对 401 → `MCP-Protocol-Version` 400）；IPv4 网卡分类（Loopback/Tailscale 推荐/LAN/Other）；独立 `mcp_token` 文件（OS CSPRNG 32-hex、`0o600`、防符号链接/Windows 重解析点、原子首建与轮换）。
+  - **协议层升级（Step B2a）**（`mcp/protocol.rs`、`pgs/manager.rs`）：保留全部 11 工具并按 8 只读 / 3 写入补充 `McpToolAnnotations`；按请求版本分流（`2025-06-18` 单信封、`2025-03-26`/无版本头保留 `≤32` batch 且保留已完成结果）；`AuthAdmissionGate` 统一撤权与写操作准入，缺失 `exports/` 延迟至 `CommitGate` 提交后创建（彻底消除撤权删目录 TOCTOU）；纯只读 `peek_job_readonly` 防预算预检误清过期任务。
+  - **传输层与管理器（Step B2b / B2c）**（`mcp/{server,manager}.rs`）：`12 MiB` 请求体上限、32 并发 `503`、绝对请求头超时（含 CRLF/LF 流水线截留）与 Keep-Alive 空闲超时、路由前错误补齐 `Cache-Control: no-store`；`McpManager` 预写撤权守护 `mcp_revocation_guard.json`、旧 `mcp-settings.json` 崩溃安全一次性迁移（默认 `read_only`）、撤权优先预绑定回滚、独立后台无锁 `NotifyQueue` 与有界 `shutdown_for_app_exit`。
+  - **IPC 与前端设置升级（Step B3）**（`mcp/mod.rs`、`src-tauri/src/lib.rs`、`src/lib/tauri.ts`、`src/components/McpSettingsModal.tsx`、`tests/mcpSettingsModal.test.ts`）：移除旧手写 HTTP 服务与遗留 IPC，切换为 5 个新 IPC（`get_mcp_status`/`apply_mcp_config`/`get_mcp_token`/`rotate_mcp_token`/`list_network_interfaces`）+ `mcp://status` 事件；保持 `MCP → media → PGS` 退出顺序；前端弹窗升级为独立草稿、网卡监听与明文 HTTP 警告、权限分级、按需 Token 读取与两步重置、IPv6 URL 与客户端配置复制及竞态防护。
+- **轨道 B 全量验证**：Vitest `35 files / 689 tests`、`npx tsc --noEmit`、`npm run lint`、`npm run build`、`cargo check --workspace`、`cargo test --workspace`（`295 tests`：`subtitle-core` 281 + `subtitle-master` 14）全部通过。
+- **后续接续**：翻译第二批（`{\an8}` 顶部文化/专名注释），或按需实机回归（Windows/macOS、PGS 兼容性样本、LLM SSE keepalive）。
 
 ## 2026-12-27 工作日志（收录 paseo/ocr 播放器与 MCP 可复用架构参考）
 

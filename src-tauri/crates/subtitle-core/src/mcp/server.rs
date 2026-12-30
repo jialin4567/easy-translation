@@ -334,9 +334,10 @@ async fn handle_mcp_post_inner(ctx: &McpHttpServerContext, request: Request) -> 
     }
 
     // 9. 分发边界复核：在同一个门锁内完成准入判定并取得与判定同源的最新快照。
+    let req_policy = req_snapshot.policy();
     let req_cancel = match ctx
         .admission
-        .admit_request_with_snapshot(req_snapshot.generation, req_snapshot.access_mode)
+        .admit_request_with_policy(req_snapshot.generation, &req_policy)
     {
         Ok(cancel) => cancel,
         Err((AdmissionReject::Stopped, _)) => {
@@ -369,13 +370,13 @@ async fn handle_mcp_post_inner(ctx: &McpHttpServerContext, request: Request) -> 
     };
 
     // 10. 构造带鉴权闸门与版本上下文的单次分发控制。
-    let control = DispatchControl::new_with_auth(
+    let control = DispatchControl::new_with_policy(
         Arc::clone(&ctx.blocking_permits),
         req_cancel,
         ctx.dispatch_timeout,
         Arc::clone(&ctx.admission),
         req_snapshot.generation,
-        req_snapshot.access_mode,
+        req_policy,
         McpProtocolVersion::from_header(protocol_version.as_deref()),
     );
 
@@ -2279,11 +2280,7 @@ mod tests {
             engine_config,
             renderer,
         ));
-        let ctx = McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths,
-            pgs,
-        };
+        let ctx = McpContext::for_test("1.0.0-test", paths, pgs);
         (dir, ctx)
     }
 

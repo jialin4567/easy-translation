@@ -3,14 +3,17 @@
 //! 便携模式（可执行文件同级存在 `portable.flag`）下会把 WebView2 用户数据目录
 //! 固定到 `<exe_dir>/data/webview2`，实现真正的绿色版；标准安装模式沿用系统默认。
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
+use subtitle_core::ai_jobs::{AiJobLimits, AiJobManager, LiveLlmExecutor};
 use subtitle_core::fonts::{list_app_fonts, read_font_bytes, FontSource, ServerFontCatalog};
-use subtitle_core::llm::{LlmClient, LlmError, LlmRequest, LlmResponse};
+use subtitle_core::llm::{
+    register_cancel, LlmCancelMap, LlmCancelRegistry, LlmClient, LlmError, LlmRequest,
+    LlmResponse, RegisterOutcome,
+};
 use subtitle_core::mcp::{
     McpConfig, McpContext, McpManager, McpStatusCallback, McpStatusDto, McpTokenDto,
     NetworkInterfaceDto,
@@ -21,9 +24,12 @@ use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
     PgsJobManager, PgsJobSnapshot, SupReadResult,
 };
+use subtitle_core::vault::{
+    AppPresetsStore, LlmVaultStore, PresetsSyncPayload, VaultError, VaultLlmConfig,
+    VaultLlmProfile, VaultLoadHealth, VaultMigrationPayload, VaultScope, VaultState,
+};
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
-use tokio::sync::oneshot;
 
 mod media_ipc;
 
@@ -31,172 +37,192 @@ use media_ipc::{
     PrepareVideoPlaybackRequest, PrepareVideoPlaybackResponse, StopVideoPlaybackRequest,
 };
 
-const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
-const EARLY_CANCEL_MAX: usize = 256;
-
-pub struct ActiveCancelEntry {
-    token: u64,
-    tx: Option<oneshot::Sender<()>>,
-}
-
-pub struct LlmCancelRegistry {
-    next_token: u64,
-    active: HashMap<String, ActiveCancelEntry>,
-    /// 提前到达（尚未 register）的取消标记 -> 到达时刻。
-    early_cancels: HashMap<String, Instant>,
-}
-
-impl LlmCancelRegistry {
-    fn new() -> Self {
-        Self {
-            next_token: 0,
-            active: HashMap::new(),
-            early_cancels: HashMap::new(),
-        }
-    }
-
-    fn cleanup_expired(&mut self, now: Instant) {
-        self.early_cancels
-            .retain(|_, arrived| now.saturating_duration_since(*arrived) < EARLY_CANCEL_TTL);
-    }
-
-    fn record_early_cancel(&mut self, request_id: String, now: Instant) {
-        self.cleanup_expired(now);
-        if !self.early_cancels.contains_key(&request_id)
-            && self.early_cancels.len() >= EARLY_CANCEL_MAX
-        {
-            if let Some(oldest) = self
-                .early_cancels
-                .iter()
-                .min_by_key(|(_, arrived)| **arrived)
-                .map(|(id, _)| id.clone())
-            {
-                self.early_cancels.remove(&oldest);
-            }
-        }
-        self.early_cancels.insert(request_id, now);
-    }
-
-    /// 登记在途请求；提前取消优先于重复检查。
-    fn register(
-        &mut self,
-        request_id: &str,
-        now: Instant,
-    ) -> Result<(u64, oneshot::Receiver<()>), RegisterRejection> {
-        self.cleanup_expired(now);
-        if self.early_cancels.remove(request_id).is_some() {
-            return Err(RegisterRejection::AlreadyCancelled);
-        }
-        if self.active.contains_key(request_id) {
-            return Err(RegisterRejection::Duplicate);
-        }
-        self.next_token = self.next_token.wrapping_add(1).max(1);
-        let token = self.next_token;
-        let (tx, rx) = oneshot::channel();
-        self.active.insert(
-            request_id.to_string(),
-            ActiveCancelEntry {
-                token,
-                tx: Some(tx),
-            },
-        );
-        Ok((token, rx))
-    }
-
-    /// 取消请求：命中在途条目则发送取消信号（重复调用幂等返回 `true`），
-    /// 条目与 token 保留到 guard drop 才释放；未命中则记录提前取消标记并返回 `true`，
-    /// 确保 `cancel -> register` 不丢失。
-    fn cancel(&mut self, request_id: &str, now: Instant) -> bool {
-        self.cleanup_expired(now);
-        if let Some(entry) = self.active.get_mut(request_id) {
-            if let Some(tx) = entry.tx.take() {
-                let _ = tx.send(());
-            }
-            return true;
-        }
-        self.record_early_cancel(request_id.to_string(), now);
-        true
-    }
-
-    fn remove_if_token(&mut self, request_id: &str, token: u64) {
-        if self
-            .active
-            .get(request_id)
-            .is_some_and(|entry| entry.token == token)
-        {
-            self.active.remove(request_id);
-        }
-    }
-
-    #[cfg(test)]
-    fn active_len(&self) -> usize {
-        self.active.len()
-    }
-
-    #[cfg(test)]
-    fn early_cancel_len(&self) -> usize {
-        self.early_cancels.len()
-    }
-}
-
-pub type LlmCancelMap = Arc<Mutex<LlmCancelRegistry>>;
-
 pub struct AppState {
     pub paths: AppPaths,
     pub pgs: Arc<PgsJobManager>,
-    pub llm: LlmClient,
+    pub llm: Arc<LlmClient>,
     pub llm_cancels: LlmCancelMap,
     pub mcp: Arc<McpManager>,
+    pub vault: Arc<LlmVaultStore>,
+    pub presets: Arc<AppPresetsStore>,
+    pub ai_jobs: Arc<AiJobManager>,
     pub media_server: Arc<tokio::sync::OnceCell<MediaServer>>,
     pub playback_session: Arc<Mutex<media_ipc::PlaybackSessionState>>,
     shutdown_once: OnceLock<()>,
 }
 
-enum RegisterRejection {
-    AlreadyCancelled,
-    Duplicate,
+/// 桌面端 Vault/预设 IPC 错误。`currentRevision` 仅用于 revision 冲突协调，绝不含任何凭据。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VaultIpcError {
+    code: &'static str,
+    message: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    current_revision: Option<u64>,
 }
 
-enum RegisterOutcome {
-    Registered(LlmCancelGuard, oneshot::Receiver<()>),
-    AlreadyCancelled,
-    Duplicate,
-}
-
-/// RAII 清理：无论请求正常返回、出错还是被取消，都从取消表移除 `request_id`。
-/// 仅在 token 匹配时移除，避免旧 guard 误删同 ID 的新注册。
-struct LlmCancelGuard {
-    cancels: LlmCancelMap,
-    request_id: String,
-    token: u64,
-}
-
-impl Drop for LlmCancelGuard {
-    fn drop(&mut self) {
-        let mut cancels = self
-            .cancels
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        cancels.remove_if_token(&self.request_id, self.token);
+impl VaultIpcError {
+    fn from_vault(error: VaultError) -> Self {
+        // 固定静态文案 + 白名单 code，绝不透传 VaultError 内部字符串（可能包含路径、输入或凭据）。
+        let (code, message, current_revision) = match error {
+            VaultError::Io(_) => ("io", "桌面端 Vault 读写失败", None),
+            VaultError::Serialization(_) => ("serialization", "桌面端 Vault 数据序列化失败", None),
+            VaultError::Corrupt(_) => ("corrupt", "桌面端 Vault 数据已损坏", None),
+            VaultError::NotMigrated => ("notMigrated", "桌面端 Vault 尚未完成迁移", None),
+            VaultError::RevisionConflict { current } => (
+                "revisionConflict",
+                "桌面端 Vault 版本冲突，请重试",
+                Some(current),
+            ),
+            VaultError::ProfileNotFound(_) => ("profileNotFound", "指定的模型方案不存在", None),
+            VaultError::MissingApiKey { .. } => {
+                ("missingApiKey", "指定方案缺少 API Key", None)
+            }
+            VaultError::InvalidInput(_) => ("invalidInput", "提交的桌面端 Vault 配置无效", None),
+            VaultError::DurabilityUnconfirmed(_) => (
+                "durabilityUnconfirmed",
+                "桌面端 Vault 写入持久化尚未确认",
+                None,
+            ),
+        };
+        Self {
+            code,
+            message,
+            current_revision,
+        }
     }
 }
 
-fn register_cancel(cancels: &LlmCancelMap, request_id: String, now: Instant) -> RegisterOutcome {
-    let mut registry = cancels
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    match registry.register(&request_id, now) {
-        Ok((token, rx)) => RegisterOutcome::Registered(
-            LlmCancelGuard {
-                cancels: Arc::clone(cancels),
-                request_id,
-                token,
-            },
-            rx,
-        ),
-        Err(RegisterRejection::AlreadyCancelled) => RegisterOutcome::AlreadyCancelled,
-        Err(RegisterRejection::Duplicate) => RegisterOutcome::Duplicate,
+/// 桌面端权威 Vault 快照（仅供本地 Tauri UI 使用，绝不输出日志）。
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct DesktopVaultSnapshot {
+    health: &'static str,
+    migrated: bool,
+    revision: u64,
+    active_translation_profile_id: String,
+    translation_profiles: Vec<VaultLlmProfile>,
+    cleaner_config: VaultLlmConfig,
+}
+
+impl DesktopVaultSnapshot {
+    fn from_state(health: &'static str, state: VaultState) -> Self {
+        Self {
+            health,
+            migrated: state.migrated,
+            revision: state.revision,
+            active_translation_profile_id: state.active_translation_profile_id,
+            translation_profiles: state.translation_profiles,
+            cleaner_config: state.cleaner_config,
+        }
     }
+
+    fn corrupt() -> Self {
+        Self {
+            health: "corrupt",
+            migrated: false,
+            revision: 0,
+            active_translation_profile_id: String::new(),
+            translation_profiles: Vec::new(),
+            cleaner_config: VaultLlmConfig::default(),
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppPresetsSyncResult {
+    revision: u64,
+}
+
+#[tauri::command]
+fn llm_vault_load_desktop(state: State<'_, AppState>) -> DesktopVaultSnapshot {
+    match state.vault.load_health() {
+        VaultLoadHealth::Corrupt(_) => DesktopVaultSnapshot::corrupt(),
+        VaultLoadHealth::Missing => match state.vault.load_desktop_snapshot() {
+            Ok(vault_state) => DesktopVaultSnapshot::from_state("unmigrated", vault_state),
+            Err(_) => DesktopVaultSnapshot::corrupt(),
+        },
+        VaultLoadHealth::Ready => match state.vault.load_desktop_snapshot() {
+            Ok(vault_state) if vault_state.migrated => {
+                DesktopVaultSnapshot::from_state("ready", vault_state)
+            }
+            Ok(vault_state) => DesktopVaultSnapshot::from_state("unmigrated", vault_state),
+            Err(_) => DesktopVaultSnapshot::corrupt(),
+        },
+    }
+}
+
+#[tauri::command]
+fn llm_vault_migrate(
+    state: State<'_, AppState>,
+    payload: VaultMigrationPayload,
+) -> Result<DesktopVaultSnapshot, VaultIpcError> {
+    let confirmed = state
+        .vault
+        .migrate_from_frontend(payload)
+        .map_err(VaultIpcError::from_vault)?;
+    Ok(DesktopVaultSnapshot::from_state("ready", confirmed))
+}
+
+#[tauri::command]
+fn llm_vault_save_translation_store(
+    state: State<'_, AppState>,
+    active_translation_profile_id: String,
+    translation_profiles: Vec<VaultLlmProfile>,
+    expected_revision: u64,
+) -> Result<DesktopVaultSnapshot, VaultIpcError> {
+    let confirmed = state
+        .vault
+        .save_translation_store(
+            &active_translation_profile_id,
+            translation_profiles,
+            expected_revision,
+        )
+        .map_err(VaultIpcError::from_vault)?;
+    Ok(DesktopVaultSnapshot::from_state("ready", confirmed))
+}
+
+#[tauri::command]
+fn llm_vault_save_cleaner_config(
+    state: State<'_, AppState>,
+    config: VaultLlmConfig,
+    expected_revision: u64,
+) -> Result<DesktopVaultSnapshot, VaultIpcError> {
+    let confirmed = state
+        .vault
+        .save_cleaner_config(config, expected_revision)
+        .map_err(VaultIpcError::from_vault)?;
+    Ok(DesktopVaultSnapshot::from_state("ready", confirmed))
+}
+
+#[tauri::command]
+fn llm_vault_clear_api_key(
+    state: State<'_, AppState>,
+    scope: VaultScope,
+    profile_id: Option<String>,
+    expected_revision: u64,
+) -> Result<DesktopVaultSnapshot, VaultIpcError> {
+    let confirmed = state
+        .vault
+        .clear_api_key(scope, profile_id.as_deref(), expected_revision)
+        .map_err(VaultIpcError::from_vault)?;
+    Ok(DesktopVaultSnapshot::from_state("ready", confirmed))
+}
+
+#[tauri::command]
+fn app_presets_sync(
+    state: State<'_, AppState>,
+    payload: PresetsSyncPayload,
+    expected_revision: u64,
+) -> Result<AppPresetsSyncResult, VaultIpcError> {
+    let confirmed = state
+        .presets
+        .replace_payload(payload, expected_revision)
+        .map_err(VaultIpcError::from_vault)?;
+    Ok(AppPresetsSyncResult {
+        revision: confirmed.revision,
+    })
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -277,7 +303,7 @@ async fn llm_request(
         return state.llm.request(request).await;
     };
 
-    let (_guard, mut cancel_rx) =
+    let (_guard, cancel_rx) =
         match register_cancel(&state.llm_cancels, request_id, Instant::now()) {
             RegisterOutcome::Registered(guard, rx) => (guard, rx),
             RegisterOutcome::AlreadyCancelled => {
@@ -288,20 +314,7 @@ async fn llm_request(
             }
         };
 
-    let request_fut = state.llm.request(request);
-    tokio::pin!(request_fut);
-
-    tokio::select! {
-        biased;
-        cancel = &mut cancel_rx => match cancel {
-            Ok(()) => Err(LlmError::new(499, "ABORTED", "请求已取消")),
-            Err(_) => {
-                // 发送端意外关闭不应被误判为显式取消；继续等待上游结果。
-                request_fut.await
-            }
-        },
-        result = &mut request_fut => result,
-    }
+    state.llm.send_request_with_cancel(request, cancel_rx).await
 }
 
 #[tauri::command]
@@ -486,6 +499,7 @@ fn shutdown_app_services(state: &AppState) {
         media_ipc::mark_shutting_down(&state.playback_session);
         tauri::async_runtime::block_on(async {
             state.mcp.shutdown_for_app_exit().await;
+            state.ai_jobs.shutdown_and_wait(Duration::from_secs(3)).await;
             if let Some(server) = state.media_server.get() {
                 server.shutdown_and_wait(Duration::from_secs(3)).await;
             }
@@ -508,18 +522,27 @@ pub fn run() {
                 .unwrap_or_else(|| PathBuf::from("."));
             let pgs = Arc::new(PgsJobManager::for_app(paths.clone(), exe_dir));
             let llm_timeout = subtitle_core::llm::timeout_from_env();
-            let llm = LlmClient::with_paths(paths.clone(), llm_timeout);
+            let llm = Arc::new(LlmClient::with_paths(paths.clone(), llm_timeout));
             let app_version = app.package_info().version.to_string();
+            let vault = Arc::new(LlmVaultStore::with_paths(&paths));
+            let presets = Arc::new(AppPresetsStore::with_paths(&paths));
+            let ai_jobs = Arc::new(AiJobManager::new(
+                Arc::new(LiveLlmExecutor::new(Arc::clone(&llm))),
+                AiJobLimits::default(),
+            ));
             let app_handle = app.handle().clone();
             let on_mcp_status: McpStatusCallback = Arc::new(move |status| {
                 let _ = app_handle.emit("mcp://status", status);
             });
             let mcp = Arc::new(McpManager::new(
-                McpContext {
+                McpContext::new(
                     app_version,
-                    paths: paths.clone(),
-                    pgs: Arc::clone(&pgs),
-                },
+                    paths.clone(),
+                    Arc::clone(&pgs),
+                    Arc::clone(&vault),
+                    Arc::clone(&presets),
+                    Arc::clone(&ai_jobs),
+                ),
                 on_mcp_status,
             ));
             app.manage(AppState {
@@ -528,6 +551,9 @@ pub fn run() {
                 llm,
                 llm_cancels: Arc::new(Mutex::new(LlmCancelRegistry::new())),
                 mcp: Arc::clone(&mcp),
+                vault,
+                presets,
+                ai_jobs,
                 media_server: Arc::new(tokio::sync::OnceCell::new()),
                 playback_session: Arc::new(Mutex::new(media_ipc::PlaybackSessionState::default())),
                 shutdown_once: OnceLock::new(),
@@ -568,6 +594,12 @@ pub fn run() {
             llm_cancel,
             llm_get_proxy_settings,
             llm_update_proxy_settings,
+            llm_vault_load_desktop,
+            llm_vault_migrate,
+            llm_vault_save_translation_store,
+            llm_vault_save_cleaner_config,
+            llm_vault_clear_api_key,
+            app_presets_sync,
             pgs_capabilities,
             pgs_check_fonts,
             pgs_create_job,
@@ -598,6 +630,7 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     fn new_cancels() -> LlmCancelMap {
         Arc::new(Mutex::new(LlmCancelRegistry::new()))
@@ -609,117 +642,115 @@ mod tests {
     }
 
     #[test]
-    fn cancel_before_register_returns_already_cancelled_once() {
-        let cancels = new_cancels();
-        let now = Instant::now();
-        {
-            let mut registry = cancels.lock().unwrap();
-            assert!(registry.cancel("req-early", now));
-            assert_eq!(registry.early_cancel_len(), 1);
-        }
-
-        let outcome = register_cancel(&cancels, "req-early".to_string(), now);
-        assert!(matches!(outcome, RegisterOutcome::AlreadyCancelled));
-        assert_eq!(cancels.lock().unwrap().active_len(), 0);
-
-        // 取消标记已被消费，同 ID 再次注册不会永久卡死。
-        let outcome = register_cancel(&cancels, "req-early".to_string(), now);
-        match outcome {
-            RegisterOutcome::Registered(guard, _rx) => drop(guard),
-            other => panic!(
-                "expected Registered, got {}",
-                match other {
-                    RegisterOutcome::AlreadyCancelled => "AlreadyCancelled",
-                    RegisterOutcome::Duplicate => "Duplicate",
-                    RegisterOutcome::Registered(..) => unreachable!(),
-                }
-            ),
-        }
-        assert_eq!(cancels.lock().unwrap().active_len(), 0);
-    }
-
-    #[test]
-    fn duplicate_in_flight_request_is_rejected_and_old_guard_keeps_new_entry() {
-        let cancels = new_cancels();
-        let now = Instant::now();
-        let (old_guard, mut old_rx) = match register_cancel(&cancels, "req-dup".to_string(), now) {
-            RegisterOutcome::Registered(guard, rx) => (guard, rx),
-            _ => panic!("expected first register to succeed"),
-        };
-
-        let duplicate = register_cancel(&cancels, "req-dup".to_string(), now);
-        assert!(matches!(duplicate, RegisterOutcome::Duplicate));
-        assert_eq!(cancels.lock().unwrap().active_len(), 1);
-
-        // 取消后条目仍保留到 guard drop：取消幂等，guard 释放前同 ID 仍返回 Duplicate。
-        {
-            let mut registry = cancels.lock().unwrap();
-            assert!(registry.cancel("req-dup", now));
-            assert_eq!(registry.active_len(), 1);
-            assert!(registry.cancel("req-dup", now));
-            assert_eq!(registry.active_len(), 1);
-        }
-        assert_eq!(old_rx.try_recv(), Ok(()));
-        let duplicate = register_cancel(&cancels, "req-dup".to_string(), now);
-        assert!(matches!(duplicate, RegisterOutcome::Duplicate));
-        assert_eq!(cancels.lock().unwrap().active_len(), 1);
-
-        // guard 释放后才允许同 ID 重新登记。
-        drop(old_guard);
-        assert_eq!(cancels.lock().unwrap().active_len(), 0);
-        let (new_guard, mut new_rx) = match register_cancel(&cancels, "req-dup".to_string(), now) {
-            RegisterOutcome::Registered(guard, rx) => (guard, rx),
-            _ => panic!("expected re-register to succeed"),
-        };
-        assert_eq!(cancels.lock().unwrap().active_len(), 1);
-
-        assert!(cancels.lock().unwrap().cancel("req-dup", now));
-        assert_eq!(new_rx.try_recv(), Ok(()));
-        drop(new_guard);
-        assert_eq!(cancels.lock().unwrap().active_len(), 0);
-    }
-
-    #[test]
-    fn register_then_cancel_sends_signal() {
-        let cancels = new_cancels();
-        let now = Instant::now();
-        let (guard, mut rx) = match register_cancel(&cancels, "req-normal".to_string(), now) {
-            RegisterOutcome::Registered(guard, rx) => (guard, rx),
-            _ => panic!("expected register to succeed"),
-        };
-        {
-            let mut registry = cancels.lock().unwrap();
-            assert!(registry.cancel("req-normal", now));
-            assert_eq!(registry.active_len(), 1);
-        }
-        assert_eq!(rx.try_recv(), Ok(()));
-        drop(guard);
-        assert_eq!(cancels.lock().unwrap().active_len(), 0);
-    }
-
-    #[test]
-    fn early_cancels_expire_and_evict_oldest_above_capacity() {
-        let mut registry = LlmCancelRegistry::new();
-        let start = Instant::now();
-        for index in 0..(EARLY_CANCEL_MAX + 10) {
-            registry.cancel(
-                &format!("req-{index}"),
-                start + Duration::from_millis(index as u64),
+    fn vault_ipc_error_serializes_fixed_allowlisted_messages_without_raw_vault_text() {
+        let secret = "vendor-token-42";
+        let variants = vec![
+            VaultError::Io(format!("io failed with {secret}")),
+            VaultError::Serialization(format!("serialize failed with {secret}")),
+            VaultError::Corrupt(format!("corrupt with {secret}")),
+            VaultError::NotMigrated,
+            VaultError::RevisionConflict { current: 7 },
+            VaultError::ProfileNotFound(format!("profile {secret}")),
+            VaultError::MissingApiKey {
+                profile_id: format!("pid-{secret}"),
+                provider_id: format!("provider-{secret}"),
+            },
+            VaultError::InvalidInput(format!("invalid payload {secret}")),
+            VaultError::DurabilityUnconfirmed(format!("durability {secret}")),
+        ];
+        for error in variants {
+            let json = serde_json::to_string(&VaultIpcError::from_vault(error))
+                .expect("serialize vault ipc error");
+            assert!(
+                !json.contains(secret),
+                "VaultIpcError 不得透传 VaultError 内部字符串：{json}"
             );
         }
-        assert_eq!(registry.early_cancel_len(), EARLY_CANCEL_MAX);
-        // 最早的 10 个条目已被淘汰。
-        assert!(!registry.early_cancels.contains_key("req-0"));
-        assert!(registry.early_cancels.contains_key("req-10"));
 
-        // TTL 30s 后全部过期并清理。
-        let later = start + Duration::from_secs(1) + EARLY_CANCEL_TTL;
-        registry.cancel("req-fresh", later);
-        assert_eq!(registry.early_cancel_len(), 1);
+        let conflict_js = serde_json::to_string(&VaultIpcError::from_vault(
+            VaultError::RevisionConflict { current: 42 },
+        ))
+        .expect("serialize conflict");
+        assert!(conflict_js.contains("\"code\":\"revisionConflict\""));
+        assert!(conflict_js.contains("\"currentRevision\":42"));
+
+        let invalid_json = serde_json::to_string(&VaultIpcError::from_vault(
+            VaultError::InvalidInput(format!("bad input {secret}")),
+        ))
+        .expect("serialize invalid input");
+        assert!(invalid_json.contains("\"code\":\"invalidInput\""));
+        assert!(!invalid_json.contains("currentRevision"));
+        assert!(!invalid_json.contains(secret));
+    }
+
+    #[test]
+    fn vault_ipc_round_trip_preserves_empty_api_keys_for_translation_and_cleaner() {
+        let dir = TestDir::new();
+        let paths = AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+
+        let vault = LlmVaultStore::with_paths(&paths);
+        let translation_config = VaultLlmConfig {
+            provider_id: "deepseek".to_string(),
+            api_url: "https://api.deepseek.com/v1/chat/completions".to_string(),
+            api_key: "sk-old-translation-key".to_string(),
+            model: "deepseek-chat".to_string(),
+            ..VaultLlmConfig::default()
+        };
+        let cleaner_config = VaultLlmConfig {
+            provider_id: "openai".to_string(),
+            api_url: "https://api.openai.com/v1/chat/completions".to_string(),
+            api_key: "sk-old-cleaner-key".to_string(),
+            model: "gpt-4o-mini".to_string(),
+            ..VaultLlmConfig::default()
+        };
+
+        let migrated = vault
+            .migrate_from_frontend(VaultMigrationPayload {
+                active_translation_profile_id: "p1".to_string(),
+                translation_profiles: vec![VaultLlmProfile {
+                    id: "p1".to_string(),
+                    name: "主方案".to_string(),
+                    config: translation_config,
+                }],
+                cleaner_config,
+            })
+            .expect("migrate vault");
+
+        let mut empty_translation_config = migrated.translation_profiles[0].config.clone();
+        empty_translation_config.api_key = String::new();
+        let saved_translation = vault
+            .save_translation_store(
+                "p1",
+                vec![VaultLlmProfile {
+                    id: "p1".to_string(),
+                    name: "主方案".to_string(),
+                    config: empty_translation_config,
+                }],
+                migrated.revision,
+            )
+            .expect("save translation store with empty api key");
+        assert_eq!(saved_translation.translation_profiles[0].config.api_key, "");
+
+        let mut empty_cleaner_config = saved_translation.cleaner_config.clone();
+        empty_cleaner_config.api_key = String::new();
+        let saved_cleaner = vault
+            .save_cleaner_config(empty_cleaner_config, saved_translation.revision)
+            .expect("save cleaner config with empty api key");
+        assert_eq!(saved_cleaner.cleaner_config.api_key, "");
+
+        let reloaded = LlmVaultStore::with_paths(&paths)
+            .load_desktop_snapshot()
+            .expect("reload vault snapshot");
+        assert!(reloaded.migrated);
+        assert_eq!(reloaded.translation_profiles[0].config.api_key, "");
+        assert_eq!(reloaded.cleaner_config.api_key, "");
     }
 
     use subtitle_core::mcp::token_store::token_file_path;
-    use subtitle_core::mcp::{McpAccessMode, McpBindMode, McpServerState, MCP_SETTINGS_FILE};
+    use subtitle_core::mcp::{
+        McpAccessMode, McpBindMode, McpPermissions, McpServerState, MCP_SETTINGS_FILE,
+    };
     use subtitle_core::pgs::{
         EngineRenderResult, PgsEngineConfig, PgsEngineError, PgsEngineId, PgsFps, PgsJobInput,
         PgsLimits, PgsRenderContext, PgsRenderer, PgsResolution, RenderFuture,
@@ -778,12 +809,22 @@ mod tests {
 
     fn test_mcp_manager(paths: &AppPaths, pgs: &Arc<PgsJobManager>) -> Arc<McpManager> {
         let callback: McpStatusCallback = Arc::new(|_| {});
+        let vault = Arc::new(LlmVaultStore::with_paths(paths));
+        let presets = Arc::new(AppPresetsStore::with_paths(paths));
+        let llm = Arc::new(LlmClient::from_env());
+        let ai_jobs = Arc::new(AiJobManager::new(
+            Arc::new(LiveLlmExecutor::new(llm)),
+            AiJobLimits::default(),
+        ));
         Arc::new(McpManager::new(
-            McpContext {
-                app_version: "1.0.0-test".to_string(),
-                paths: paths.clone(),
-                pgs: Arc::clone(pgs),
-            },
+            McpContext::new(
+                "1.0.0-test".to_string(),
+                paths.clone(),
+                Arc::clone(pgs),
+                vault,
+                presets,
+                ai_jobs,
+            ),
             callback,
         ))
     }
@@ -793,17 +834,28 @@ mod tests {
             enabled: true,
             bind_mode: McpBindMode::LocalOnly,
             port,
-            access_mode: McpAccessMode::ReadWrite,
+            permissions: McpPermissions::from_legacy_access_mode(McpAccessMode::ReadWrite),
+            allowed_directories: Vec::new(),
         }
     }
 
     fn test_app_state(paths: AppPaths, pgs: Arc<PgsJobManager>, mcp: Arc<McpManager>) -> AppState {
+        let vault = Arc::new(LlmVaultStore::with_paths(&paths));
+        let presets = Arc::new(AppPresetsStore::with_paths(&paths));
+        let llm = Arc::new(LlmClient::from_env());
+        let ai_jobs = Arc::new(AiJobManager::new(
+            Arc::new(LiveLlmExecutor::new(Arc::clone(&llm))),
+            AiJobLimits::default(),
+        ));
         AppState {
             paths,
             pgs,
-            llm: LlmClient::from_env(),
+            llm,
             llm_cancels: new_cancels(),
             mcp,
+            vault,
+            presets,
+            ai_jobs,
             media_server: Arc::new(tokio::sync::OnceCell::new()),
             playback_session: Arc::new(Mutex::new(media_ipc::PlaybackSessionState::default())),
             shutdown_once: OnceLock::new(),
@@ -929,7 +981,8 @@ mod tests {
             enabled: true,
             bind_mode: McpBindMode::LocalOnly,
             port,
-            access_mode: McpAccessMode::ReadOnly,
+            permissions: McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly),
+            allowed_directories: Vec::new(),
         }));
         assert!(late_update.is_err());
         assert_ne!(mcp.get_status().state, McpServerState::Running);

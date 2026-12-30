@@ -7,6 +7,7 @@
 //! - `auth` / `network` / `token_store` / `types`：鉴权、网卡枚举、Token 存储与共享类型。
 
 pub mod auth;
+pub mod fs_policy;
 pub mod manager;
 pub mod network;
 pub mod protocol;
@@ -16,18 +17,26 @@ pub mod types;
 
 use std::sync::Arc;
 
+use crate::ai_jobs::AiJobManager;
 use crate::paths::AppPaths;
 use crate::pgs::PgsJobManager;
+use crate::vault::{AppPresetsStore, LlmVaultStore};
 
 pub const MCP_SETTINGS_FILE: &str = "mcp-settings.json";
 pub const DEFAULT_MCP_PORT: u16 = 8901;
 pub const MIN_MCP_PORT: u16 = 1024;
 
-pub use manager::{McpManager, McpStatusCallback};
+pub use manager::{
+    load_revocation_guard, revocation_guard_path, save_revocation_guard,
+    validate_and_normalize_allowed_directories, McpManager, McpRevocationGuard, McpStatusCallback,
+    MCP_REVOCATION_GUARD_FILE,
+};
 pub use network::list_network_interfaces;
 pub use types::{
-    McpAccessMode, McpBindMode, McpConfig, McpServerState, McpStatusDto, McpTokenDto,
-    McpToolCatalogItem, NetworkInterfaceDto, NetworkInterfaceKind,
+    AuthorizationRequirements, McpAccessMode, McpAuthSnapshot, McpBindMode, McpConfig,
+    McpPermissionTier, McpPermissions, McpPolicySnapshot, McpServerState, McpStatusDto,
+    McpTokenDto, McpToolCatalogItem, NetworkInterfaceDto, NetworkInterfaceKind,
+    MCP_SETTINGS_SCHEMA_VERSION,
 };
 
 /// 管理器持有的共享业务上下文（不包含任意 URL 代理客户端）。
@@ -36,6 +45,45 @@ pub struct McpContext {
     pub app_version: String,
     pub paths: AppPaths,
     pub pgs: Arc<PgsJobManager>,
+    pub vault: Arc<LlmVaultStore>,
+    pub presets: Arc<AppPresetsStore>,
+    pub ai_jobs: Arc<AiJobManager>,
+}
+
+impl McpContext {
+    /// 构造完整业务上下文（生产与测试共用）。
+    pub fn new(
+        app_version: impl Into<String>,
+        paths: AppPaths,
+        pgs: Arc<PgsJobManager>,
+        vault: Arc<LlmVaultStore>,
+        presets: Arc<AppPresetsStore>,
+        ai_jobs: Arc<AiJobManager>,
+    ) -> Self {
+        Self {
+            app_version: app_version.into(),
+            paths,
+            pgs,
+            vault,
+            presets,
+            ai_jobs,
+        }
+    }
+
+    /// 使用临时路径的 Vault/预设存储与离线测试用 AI 任务管理器构造测试上下文。
+    #[cfg(test)]
+    pub(crate) fn for_test(app_version: &str, paths: AppPaths, pgs: Arc<PgsJobManager>) -> Self {
+        use crate::ai_jobs::{AiJobLimits, LiveLlmExecutor};
+        use crate::llm::LlmClient;
+
+        let vault = Arc::new(LlmVaultStore::with_paths(&paths));
+        let presets = Arc::new(AppPresetsStore::with_paths(&paths));
+        let ai_jobs = Arc::new(AiJobManager::new(
+            Arc::new(LiveLlmExecutor::new(Arc::new(LlmClient::from_env()))),
+            AiJobLimits::default(),
+        ));
+        Self::new(app_version, paths, pgs, vault, presets, ai_jobs)
+    }
 }
 
 #[cfg(test)]
@@ -87,11 +135,7 @@ mod tests {
             engine_config,
             renderer,
         ));
-        let ctx = McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths,
-            pgs,
-        };
+        let ctx = McpContext::for_test("1.0.0-test", paths, pgs);
         (dir, ctx)
     }
 
@@ -217,7 +261,8 @@ mod tests {
                 enabled: true,
                 bind_mode: McpBindMode::LocalOnly,
                 port,
-                access_mode,
+                permissions: crate::mcp::McpPermissions::from_legacy_access_mode(access_mode),
+                allowed_directories: Vec::new(),
             })
             .await
             .expect("apply mcp config");

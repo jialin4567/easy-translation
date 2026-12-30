@@ -11,6 +11,10 @@ import {
 } from '@/components/LlmProxySettingsSection';
 import { CONFIG_IMPORTED_EVENT } from '@/lib/configExportImport';
 import { decodeSubtitleBytes, subtitleEncodingLabel } from '@/lib/encoding';
+import {
+  createHydrationPersistGuard,
+  HydrationPersistGuard,
+} from '@/lib/llm/hydrationPersistGuard';
 import { createId } from '@/lib/id';
 import {
   acknowledgeRelayFiles,
@@ -212,6 +216,11 @@ function hasFilePayload(dataTransfer: DataTransfer): boolean {
   return Array.from(dataTransfer.types).includes('Files');
 }
 
+function useHydrationPersistGuard<T>(): HydrationPersistGuard<T> {
+  const [guard] = useState<HydrationPersistGuard<T>>(() => createHydrationPersistGuard<T>());
+  return guard;
+}
+
 export function TranslatorWorkspace() {
   const { toasts, pushToast: showToast, dismissToast } = useToast();
   const { markStepStatus, setHeaderActions, clearHeaderActions } = usePipelineUi();
@@ -233,6 +242,11 @@ export function TranslatorWorkspace() {
   // 配置状态与历史任务状态必须分开，避免异步 IndexedDB 回调覆盖刚导入的配置/中转任务。
   const [configHydrated, setConfigHydrated] = useState(false);
   const [jobsHydrated, setJobsHydrated] = useState(false);
+  // 初始化与配置导入/桌面 Vault 水合只刷新状态，不触发出保存副作用把旧快照写回权威存储。
+  const profileHydrationGuard = useHydrationPersistGuard<LlmProfileStore>();
+  const promptHydrationGuard = useHydrationPersistGuard<PromptTemplateStore>();
+  const glossaryHydrationGuard = useHydrationPersistGuard<GlossaryStore>();
+  const prefsHydrationGuard = useHydrationPersistGuard<TranslatorPreferences>();
 
   // 设置中心弹窗与侧栏高级折叠
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -317,6 +331,10 @@ export function TranslatorWorkspace() {
     const loadedPrefs = loadTranslatorPreferences(DEFAULT_PREFS);
     const loadedPrompts = loadPromptTemplateStore();
     const loadedGlossaries = loadGlossaryStore(loadedPrefs.glossary ?? '');
+    profileHydrationGuard.markHydrated(loadedProfiles);
+    prefsHydrationGuard.markHydrated(loadedPrefs);
+    promptHydrationGuard.markHydrated(loadedPrompts);
+    glossaryHydrationGuard.markHydrated(loadedGlossaries);
 
     queueMicrotask(() => {
       if (!active) return;
@@ -355,27 +373,37 @@ export function TranslatorWorkspace() {
     return () => {
       active = false;
     };
-  }, []);
+  }, [
+    glossaryHydrationGuard,
+    prefsHydrationGuard,
+    profileHydrationGuard,
+    promptHydrationGuard,
+  ]);
 
+  // 仅在真实用户编辑（状态对象与最近载入值不同）时持久化，避免挂载/水合/导入回写旧快照。
   useEffect(() => {
     if (!configHydrated) return;
+    if (!profileHydrationGuard.shouldPersist(profileStore)) return;
     saveLlmProfileStore(profileStore);
-  }, [profileStore, configHydrated]);
+  }, [profileStore, configHydrated, profileHydrationGuard]);
 
   useEffect(() => {
     if (!configHydrated) return;
+    if (!promptHydrationGuard.shouldPersist(promptStore)) return;
     savePromptTemplateStore(promptStore);
-  }, [promptStore, configHydrated]);
+  }, [promptStore, configHydrated, promptHydrationGuard]);
 
   useEffect(() => {
     if (!configHydrated) return;
+    if (!glossaryHydrationGuard.shouldPersist(glossaryStore)) return;
     saveGlossaryStore(glossaryStore);
-  }, [glossaryStore, configHydrated]);
+  }, [glossaryStore, configHydrated, glossaryHydrationGuard]);
 
   useEffect(() => {
     if (!configHydrated) return;
+    if (!prefsHydrationGuard.shouldPersist(prefs)) return;
     saveTranslatorPreferences(prefs);
-  }, [prefs, configHydrated]);
+  }, [prefs, configHydrated, prefsHydrationGuard]);
 
   // 预热跨页中转队列
   useEffect(() => {
@@ -389,6 +417,10 @@ export function TranslatorWorkspace() {
       const loadedPrefs = loadTranslatorPreferences(DEFAULT_PREFS);
       const loadedPrompts = loadPromptTemplateStore();
       const loadedGlossaries = loadGlossaryStore(loadedPrefs.glossary ?? '');
+      profileHydrationGuard.markHydrated(loadedProfiles);
+      prefsHydrationGuard.markHydrated(loadedPrefs);
+      promptHydrationGuard.markHydrated(loadedPrompts);
+      glossaryHydrationGuard.markHydrated(loadedGlossaries);
       queueMicrotask(() => {
         setProfileStore(loadedProfiles);
         setPrefs(loadedPrefs);
@@ -399,18 +431,19 @@ export function TranslatorWorkspace() {
     };
     window.addEventListener(CONFIG_IMPORTED_EVENT, onConfigImported);
     return () => window.removeEventListener(CONFIG_IMPORTED_EVENT, onConfigImported);
-  }, []);
+  }, [profileHydrationGuard, prefsHydrationGuard, promptHydrationGuard, glossaryHydrationGuard]);
 
   // 清理页「套用中转站/Key 到翻译页」后，已挂载的翻译工作区立即热刷新连接信息。
   useEffect(() => {
     const onExternalProfileUpdate = () => {
       const loadedProfiles = loadLlmProfileStore();
+      profileHydrationGuard.markHydrated(loadedProfiles);
       queueMicrotask(() => setProfileStore(loadedProfiles));
     };
     window.addEventListener(LLM_PROFILES_EXTERNAL_UPDATE_EVENT, onExternalProfileUpdate);
     return () =>
       window.removeEventListener(LLM_PROFILES_EXTERNAL_UPDATE_EVENT, onExternalProfileUpdate);
-  }, []);
+  }, [profileHydrationGuard]);
 
   const activeProfile = useMemo(() => getActiveLlmProfile(profileStore), [profileStore]);
   const llmConfig = activeProfile.config;

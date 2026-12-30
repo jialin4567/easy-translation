@@ -16,17 +16,29 @@ export interface AppInfo {
 /** 与 `subtitle_core::mcp::McpAccessMode`（snake_case）保持一致。 */
 export type McpAccessMode = 'read_only' | 'read_write';
 
+/** 与 `subtitle_core::mcp::McpPermissionTier`（snake_case）保持一致。 */
+export type McpPermissionTier = 'read_info' | 'local_process' | 'ai_tools' | 'file_access';
+
+/** 与 `subtitle_core::mcp::McpPermissions`（camelCase）保持一致。 */
+export interface McpPermissions {
+  readInfo: boolean;
+  localProcess: boolean;
+  aiTools: boolean;
+  fileAccess: boolean;
+}
+
 /** 与 `subtitle_core::mcp::McpBindMode`（serde tag = kind, snake_case）保持一致。 */
 export type McpBindMode =
   | { kind: 'local_only' }
   | { kind: 'interface_ip'; ip: string };
 
-/** 与 `subtitle_core::mcp::McpConfig`（camelCase）保持一致。 */
+/** 与 `subtitle_core::mcp::McpConfig` v3（camelCase）保持一致。 */
 export interface McpConfig {
   enabled: boolean;
   bindMode: McpBindMode;
   port: number;
-  accessMode: McpAccessMode;
+  permissions: McpPermissions;
+  allowedDirectories: string[];
 }
 
 /** 与 `subtitle_core::mcp::McpServerState`（snake_case）保持一致。 */
@@ -37,6 +49,7 @@ export interface McpToolCatalogItem {
   name: string;
   description: string;
   access: McpAccessMode;
+  tier: McpPermissionTier;
 }
 
 /** 与 `subtitle_core::mcp::McpStatusDto`（camelCase）保持一致。 */
@@ -45,7 +58,10 @@ export interface McpStatusDto {
   desiredConfig: McpConfig;
   effectiveConfig: McpConfig | null;
   effectiveListenAddr: string | null;
+  /** 兼容字段：由 `permissions.localProcess` 派生。 */
   accessMode: McpAccessMode;
+  permissions: McpPermissions;
+  allowedDirectories: string[];
   lastError: string | null;
   tokenConfigured: boolean;
   toolCount: number;
@@ -88,6 +104,106 @@ export type LlmProxyCustomUrlAction =
 export interface LlmProxySettingsUpdate {
   mode: LlmProxyMode;
   customUrlAction?: LlmProxyCustomUrlAction;
+}
+
+/** 与 `subtitle_core::vault::VaultLlmConfig`（camelCase）保持一致。 */
+export interface DesktopVaultLlmConfig {
+  providerId: string;
+  apiUrl: string;
+  apiKey: string;
+  model: string;
+  temperature: number;
+  maxTokens: number;
+  sendSystemPrompt: boolean;
+  lowLatencyMode?: boolean;
+}
+
+/** 与 `subtitle_core::vault::VaultLlmProfile`（camelCase）保持一致。 */
+export interface DesktopVaultLlmProfile {
+  id: string;
+  name: string;
+  config: DesktopVaultLlmConfig;
+}
+
+export type DesktopVaultHealth = 'ready' | 'unmigrated' | 'corrupt';
+
+/** 与 `src-tauri/src/lib.rs` 中 `DesktopVaultSnapshot`（camelCase）保持一致。 */
+export interface DesktopVaultSnapshot {
+  health: DesktopVaultHealth;
+  migrated: boolean;
+  revision: number;
+  activeTranslationProfileId: string;
+  translationProfiles: DesktopVaultLlmProfile[];
+  cleanerConfig: DesktopVaultLlmConfig;
+}
+
+/** 与 `subtitle_core::vault::VaultMigrationPayload`（camelCase）保持一致。 */
+export interface VaultMigrationPayload {
+  activeTranslationProfileId: string;
+  translationProfiles: DesktopVaultLlmProfile[];
+  cleanerConfig: DesktopVaultLlmConfig;
+}
+
+/** 与 `subtitle_core::vault::VaultScope`（camelCase）保持一致。 */
+export type VaultScope = 'translation' | 'cleaner';
+
+/** 与 `subtitle_core::presets::AssLineStyle`（camelCase）保持一致。 */
+export interface DesktopAssLineStyle {
+  font: string;
+  fontSize: number;
+  color: string;
+  outlineColor: string;
+  outlineWidth: number;
+  shadow: number;
+  bold: boolean;
+  italic: boolean;
+}
+
+/** 与 `subtitle_core::presets::AssStylePreset`（camelCase）保持一致。 */
+export interface DesktopAssStylePreset {
+  align: number;
+  marginV: number;
+  marginL: number;
+  marginR: number;
+  gap: number;
+  resX: number;
+  resY: number;
+  encoding: number;
+  zh: DesktopAssLineStyle;
+  other: DesktopAssLineStyle;
+}
+
+export interface SyncedPromptTemplate {
+  id: string;
+  name: string;
+  description: string;
+  content: string;
+}
+
+export interface SyncedGlossaryItem {
+  id: string;
+  name: string;
+  content: string;
+}
+
+/** 与 `subtitle_core::vault::PresetsSyncPayload`（camelCase）保持一致。 */
+export interface AppPresetsSyncPayload {
+  customPromptTemplates: SyncedPromptTemplate[];
+  glossaries: SyncedGlossaryItem[];
+  cleanerCustomPrompt: string | null;
+  customAssStyle: DesktopAssStylePreset | null;
+}
+
+/** 与 `src-tauri/src/lib.rs` 中 `AppPresetsSyncResult`（camelCase）保持一致。 */
+export interface AppPresetsSyncResult {
+  revision: number;
+}
+
+/** 与 Rust `VaultIpcError`（camelCase）保持一致。 */
+export interface VaultIpcErrorPayload {
+  code: string;
+  message: string;
+  currentRevision?: number;
 }
 
 /**
@@ -200,6 +316,78 @@ export function updateLlmProxySettings(
     return Promise.reject(new Error('全局 LLM 代理设置仅在桌面端可用'));
   }
   return invokeTauri<LlmProxySettingsView>('llm_update_proxy_settings', { patch });
+}
+
+const VAULT_DESKTOP_ONLY_ERROR = 'LLM Vault 与预设同步仅在桌面端可用';
+
+export function llmVaultLoadDesktop(): Promise<DesktopVaultSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<DesktopVaultSnapshot>('llm_vault_load_desktop');
+}
+
+export function llmVaultMigrate(payload: VaultMigrationPayload): Promise<DesktopVaultSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<DesktopVaultSnapshot>('llm_vault_migrate', { payload });
+}
+
+export function llmVaultSaveTranslationStore(
+  activeTranslationProfileId: string,
+  translationProfiles: DesktopVaultLlmProfile[],
+  expectedRevision: number,
+): Promise<DesktopVaultSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<DesktopVaultSnapshot>('llm_vault_save_translation_store', {
+    activeTranslationProfileId,
+    translationProfiles,
+    expectedRevision,
+  });
+}
+
+export function llmVaultSaveCleanerConfig(
+  config: DesktopVaultLlmConfig,
+  expectedRevision: number,
+): Promise<DesktopVaultSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<DesktopVaultSnapshot>('llm_vault_save_cleaner_config', {
+    config,
+    expectedRevision,
+  });
+}
+
+export function llmVaultClearApiKey(
+  scope: VaultScope,
+  profileId: string | null,
+  expectedRevision: number,
+): Promise<DesktopVaultSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<DesktopVaultSnapshot>('llm_vault_clear_api_key', {
+    scope,
+    profileId,
+    expectedRevision,
+  });
+}
+
+export function appPresetsSync(
+  payload: AppPresetsSyncPayload,
+  expectedRevision: number,
+): Promise<AppPresetsSyncResult> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<AppPresetsSyncResult>('app_presets_sync', {
+    payload,
+    expectedRevision,
+  });
 }
 
 const typedArrayToStringTagGetter = Object.getOwnPropertyDescriptor(

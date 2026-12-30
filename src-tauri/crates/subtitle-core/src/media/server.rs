@@ -1223,6 +1223,10 @@ mod tests {
             audio_codec: audio.map(str::to_string),
             audio_stream_index: audio.map(|_| 0),
             probed_by_ffprobe: true,
+            fps: None,
+            fps_num: None,
+            fps_den: None,
+            fps_rational: None,
         }
     }
 

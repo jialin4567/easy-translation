@@ -2,27 +2,39 @@ import { act, createElement } from 'react';
 import type { Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  DEFAULT_MCP_PERMISSIONS,
   DEFAULT_MCP_PORT,
+  MCP_PERMISSION_TIERS,
   MAX_MCP_PORT,
   MCP_CLIENT_TOKEN_PLACEHOLDER,
   MIN_MCP_PORT,
   McpSettingsModal,
   McpSingleFlightGate,
+  addAllowedDirectory,
   attemptMcpDialogClose,
   buildMcpClientConfig,
   buildMcpListenUrl,
   buildNetworkInterfaceOptions,
   canCloseMcpDialog,
+  cloneMcpConfig,
   createDraftRaceController,
   createStatusPushSequencer,
   createTokenOpRaceController,
+  groupMcpToolsByTier,
+  isMcpConfigEqual,
+  normalizeAllowedDirectories,
+  pickAllowedDirectory,
+  removeAllowedDirectory,
   shouldShowEffectivePlaintextWarning,
+  shouldShowLegacyReadOnlyHint,
   shouldShowPlaintextLanWarning,
   validateMcpPort,
 } from '@/components/McpSettingsModal';
 import type {
   McpConfig,
+  McpPermissions,
   McpStatusDto,
+  McpToolCatalogItem,
   NetworkInterfaceDto,
 } from '@/lib/tauri';
 
@@ -35,6 +47,10 @@ const eventMocks = vi.hoisted(() => ({
   listen: vi.fn(),
 }));
 
+const dialogMocks = vi.hoisted(() => ({
+  open: vi.fn(),
+}));
+
 vi.mock('@tauri-apps/api/core', () => ({
   invoke: coreMocks.invoke,
   isTauri: coreMocks.isTauri,
@@ -44,12 +60,27 @@ vi.mock('@tauri-apps/api/event', () => ({
   listen: eventMocks.listen,
 }));
 
+vi.mock('@tauri-apps/plugin-dialog', () => ({
+  open: dialogMocks.open,
+}));
+
+function makePermissions(overrides: Partial<McpPermissions> = {}): McpPermissions {
+  return {
+    readInfo: true,
+    localProcess: true,
+    aiTools: false,
+    fileAccess: false,
+    ...overrides,
+  };
+}
+
 function makeConfig(overrides: Partial<McpConfig> = {}): McpConfig {
   return {
     enabled: true,
     bindMode: { kind: 'local_only' },
     port: 8901,
-    accessMode: 'read_only',
+    permissions: makePermissions(),
+    allowedDirectories: [],
     ...overrides,
   };
 }
@@ -60,11 +91,13 @@ function makeStatus(overrides: Partial<McpStatusDto> = {}): McpStatusDto {
     desiredConfig: makeConfig(),
     effectiveConfig: makeConfig(),
     effectiveListenAddr: '127.0.0.1:8901',
-    accessMode: 'read_only',
+    accessMode: 'read_write',
+    permissions: makePermissions(),
+    allowedDirectories: [],
     lastError: null,
     tokenConfigured: true,
     toolCount: 1,
-    tools: [{ name: 'ping', description: '健康检查', access: 'read_only' }],
+    tools: [{ name: 'ping', description: '健康检查', access: 'read_only', tier: 'read_info' }],
     ...overrides,
   };
 }
@@ -81,6 +114,7 @@ function makeInterfaces(): NetworkInterfaceDto[] {
 
 beforeEach(() => {
   vi.clearAllMocks();
+  dialogMocks.open.mockReset();
   coreMocks.isTauri.mockReturnValue(false);
 });
 
@@ -281,6 +315,161 @@ describe('buildMcpClientConfig', () => {
   });
 });
 
+describe('v3 permissions and whitelist config helpers', () => {
+  it('normalizes whitelist directories, trims blanks and deduplicates in order', () => {
+    expect(normalizeAllowedDirectories(null)).toEqual([]);
+    expect(normalizeAllowedDirectories('not-an-array')).toEqual([]);
+    expect(
+      normalizeAllowedDirectories([' /tmp/a ', '/tmp/a', '', '   ', 42, '/tmp/b', '/tmp/b']),
+    ).toEqual(['/tmp/a', '/tmp/b']);
+  });
+
+  it('adds and removes whitelisted directories immutably with deduplication', () => {
+    const initial = ['/tmp/a'];
+    expect(addAllowedDirectory(initial, ' /tmp/a ')).toEqual(['/tmp/a']);
+    const added = addAllowedDirectory(initial, ' /tmp/b ');
+    expect(added).toEqual(['/tmp/a', '/tmp/b']);
+    expect(initial).toEqual(['/tmp/a']);
+    expect(addAllowedDirectory(added, '')).toEqual(['/tmp/a', '/tmp/b']);
+
+    expect(removeAllowedDirectory(added, ' /tmp/a ')).toEqual(['/tmp/b']);
+    expect(removeAllowedDirectory(added, '/tmp/missing')).toEqual(['/tmp/a', '/tmp/b']);
+  });
+
+  it('clones v3 config with default permissions and normalized directories', () => {
+    expect(cloneMcpConfig(null)).toEqual({
+      enabled: false,
+      bindMode: { kind: 'local_only' },
+      port: DEFAULT_MCP_PORT,
+      permissions: DEFAULT_MCP_PERMISSIONS,
+      allowedDirectories: [],
+    });
+    const partial = {
+      enabled: true,
+      bindMode: { kind: 'interface_ip', ip: '100.64.0.2' },
+      port: 9000,
+      permissions: { readInfo: true, aiTools: true },
+      allowedDirectories: [' /tmp/a ', '/tmp/a', ''],
+    } as unknown as McpConfig;
+    expect(cloneMcpConfig(partial)).toEqual({
+      enabled: true,
+      bindMode: { kind: 'interface_ip', ip: '100.64.0.2' },
+      port: 9000,
+      permissions: {
+        readInfo: true,
+        localProcess: true,
+        aiTools: true,
+        fileAccess: false,
+      },
+      allowedDirectories: ['/tmp/a'],
+    });
+  });
+
+  it('detects draft changes across all 4 permission bits and allowedDirectories', () => {
+    const base = makeConfig({ allowedDirectories: ['/tmp/a'] });
+    expect(isMcpConfigEqual(base, cloneMcpConfig(base))).toBe(true);
+
+    const permissionKeys: Array<keyof McpPermissions> = [
+      'readInfo',
+      'localProcess',
+      'aiTools',
+      'fileAccess',
+    ];
+    for (const key of permissionKeys) {
+      const changed = {
+        ...base,
+        permissions: { ...base.permissions, [key]: !base.permissions[key] },
+      };
+      expect(isMcpConfigEqual(base, changed), `permission ${key} should mark dirty`).toBe(false);
+    }
+
+    expect(
+      isMcpConfigEqual(base, { ...base, allowedDirectories: ['/tmp/a', '/tmp/b'] }),
+    ).toBe(false);
+    expect(isMcpConfigEqual(base, { ...base, allowedDirectories: [] })).toBe(false);
+    expect(
+      isMcpConfigEqual(
+        { ...base, allowedDirectories: ['/tmp/a', '/tmp/b'] },
+        { ...base, allowedDirectories: ['/tmp/b', '/tmp/a'] },
+      ),
+    ).toBe(false);
+    expect(isMcpConfigEqual(base, { ...base, port: 9000 })).toBe(false);
+    expect(isMcpConfigEqual(base, { ...base, enabled: false })).toBe(false);
+    expect(
+      isMcpConfigEqual(base, { ...base, bindMode: { kind: 'interface_ip', ip: '100.64.0.2' } }),
+    ).toBe(false);
+  });
+
+  it('flags legacy read-only effective configs for the conservative upgrade hint', () => {
+    expect(shouldShowLegacyReadOnlyHint(null)).toBe(false);
+    expect(
+      shouldShowLegacyReadOnlyHint(
+        makeConfig({ permissions: makePermissions({ localProcess: false }) }),
+      ),
+    ).toBe(true);
+    expect(shouldShowLegacyReadOnlyHint(makeConfig())).toBe(false);
+    expect(
+      shouldShowLegacyReadOnlyHint(
+        makeConfig({ permissions: makePermissions({ readInfo: false, localProcess: false }) }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowLegacyReadOnlyHint(
+        makeConfig({
+          permissions: makePermissions({ localProcess: false, aiTools: true }),
+        }),
+      ),
+    ).toBe(false);
+    expect(
+      shouldShowLegacyReadOnlyHint(
+        makeConfig({
+          permissions: makePermissions({ localProcess: false, fileAccess: true }),
+        }),
+      ),
+    ).toBe(false);
+  });
+});
+
+describe('v3 tiered tool catalog grouping', () => {
+  const tools: McpToolCatalogItem[] = [
+    { name: 'app_info', description: '应用信息', access: 'read_only', tier: 'read_info' },
+    { name: 'clean_srt', description: '清理字幕', access: 'read_write', tier: 'local_process' },
+    { name: 'translate', description: '翻译字幕', access: 'read_write', tier: 'ai_tools' },
+    { name: 'read_subtitle', description: '读取字幕', access: 'read_only', tier: 'file_access' },
+    { name: 'probe_video', description: '探测视频', access: 'read_only', tier: 'read_info' },
+  ];
+
+  it('groups tools by 4 tiers in fixed order with counts and effective enabled state', () => {
+    const groups = groupMcpToolsByTier(
+      tools,
+      makePermissions({
+        readInfo: true,
+        localProcess: false,
+        aiTools: true,
+        fileAccess: false,
+      }),
+    );
+    expect(groups.map((group) => group.tier)).toEqual([
+      'read_info',
+      'local_process',
+      'ai_tools',
+      'file_access',
+    ]);
+    expect(groups.map((group) => group.label)).toEqual(
+      MCP_PERMISSION_TIERS.map((meta) => meta.label),
+    );
+    expect(groups.map((group) => group.tools.length)).toEqual([2, 1, 1, 1]);
+    expect(groups.map((group) => group.enabled)).toEqual([true, false, true, false]);
+    expect(groups[0].tools.map((tool) => tool.name)).toEqual(['app_info', 'probe_video']);
+  });
+
+  it('handles missing tools or permissions without throwing', () => {
+    const groups = groupMcpToolsByTier(null, null);
+    expect(groups).toHaveLength(4);
+    expect(groups.every((group) => group.tools.length === 0 && !group.enabled)).toBe(true);
+  });
+});
+
 describe('race controllers', () => {
   it('keeps draft edits made during apply dirty instead of being clobbered', () => {
     const controller = createDraftRaceController();
@@ -333,7 +522,11 @@ describe('race controllers', () => {
     const status = makeStatus();
     const snapshot = JSON.parse(JSON.stringify(status)) as McpStatusDto;
     expect(snapshot.desiredConfig.bindMode).toEqual({ kind: 'local_only' });
+    expect(snapshot.desiredConfig.permissions).toEqual(DEFAULT_MCP_PERMISSIONS);
+    expect(snapshot.desiredConfig.allowedDirectories).toEqual([]);
+    expect(snapshot.effectiveConfig?.permissions.aiTools).toBe(false);
     expect(snapshot.tools[0].access).toBe('read_only');
+    expect(snapshot.tools[0].tier).toBe('read_info');
   });
 });
 
@@ -363,7 +556,7 @@ describe('single-flight gate and close guard', () => {
   });
 });
 
-describe('tauri v2 MCP IPC contract', () => {
+describe('tauri v3 MCP IPC contract', () => {
   it('rejects IPC calls cleanly outside a Tauri runtime', async () => {
     const tauri = await import('@/lib/tauri');
     await expect(tauri.getMcpStatus()).rejects.toThrow('MCP 服务仅在桌面端可用');
@@ -378,18 +571,27 @@ describe('tauri v2 MCP IPC contract', () => {
     expect(eventMocks.listen).not.toHaveBeenCalled();
   });
 
-  it('invokes the 5 v2 commands with exact names and arguments', async () => {
+  it('invokes the 5 v3 commands with exact camelCase arguments', async () => {
     coreMocks.isTauri.mockReturnValue(true);
     vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
     const tauri = await import('@/lib/tauri');
+    const permissions = makePermissions({ aiTools: true, fileAccess: true });
     const config = makeConfig({
       bindMode: { kind: 'interface_ip', ip: '100.64.0.2' },
-      accessMode: 'read_write',
+      permissions,
+      allowedDirectories: ['/tmp/allowed'],
     });
 
     coreMocks.invoke
       .mockResolvedValueOnce(makeStatus())
-      .mockResolvedValueOnce(makeStatus({ desiredConfig: config }))
+      .mockResolvedValueOnce(
+        makeStatus({
+          desiredConfig: config,
+          effectiveConfig: config,
+          permissions,
+          allowedDirectories: ['/tmp/allowed'],
+        }),
+      )
       .mockResolvedValueOnce({ token: 'secret' })
       .mockResolvedValueOnce({ token: 'rotated' })
       .mockResolvedValueOnce([{ name: 'eth0', ip: '192.168.1.20', kind: 'lan', recommended: false }]);
@@ -397,8 +599,16 @@ describe('tauri v2 MCP IPC contract', () => {
     await expect(tauri.getMcpStatus()).resolves.toEqual(makeStatus());
     expect(coreMocks.invoke).toHaveBeenNthCalledWith(1, 'get_mcp_status', undefined);
 
-    await tauri.applyMcpConfig(config);
+    const applied = await tauri.applyMcpConfig(config);
     expect(coreMocks.invoke).toHaveBeenNthCalledWith(2, 'apply_mcp_config', { config });
+    expect(applied.permissions).toEqual(permissions);
+    expect(applied.allowedDirectories).toEqual(['/tmp/allowed']);
+    expect(config.permissions).toEqual({
+      readInfo: true,
+      localProcess: true,
+      aiTools: true,
+      fileAccess: true,
+    });
 
     await expect(tauri.getMcpToken()).resolves.toEqual({ token: 'secret' });
     expect(coreMocks.invoke).toHaveBeenNthCalledWith(3, 'get_mcp_token', undefined);
@@ -886,6 +1096,20 @@ async function mountMcpModal(onClose = vi.fn()) {
       if (matches.length === 0) throw new Error(`Button not found: ${label}`);
       return matches[0];
     },
+    findButtons(label: string): FakeElement[] {
+      return collectElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.trim() === label,
+      );
+    },
+    findButtonContaining(label: string): FakeElement {
+      const matches = collectElements(
+        container,
+        (el) => el.tagName === 'BUTTON' && el.textContent.includes(label),
+      );
+      if (matches.length === 0) throw new Error(`Button containing text not found: ${label}`);
+      return matches[0];
+    },
     findInputById(id: string): FakeElement {
       const matches = collectElements(
         container,
@@ -924,8 +1148,410 @@ async function mountMcpModal(onClose = vi.fn()) {
         el.dispatchEvent(new FakeDomEvent('change', { bubbles: true, cancelable: true }));
       });
     },
+    async setChecked(el: FakeElement, nextChecked: boolean) {
+      const descriptor = Object.getOwnPropertyDescriptor(FakeElement.prototype, 'checked');
+      await act(async () => {
+        descriptor?.set?.call(el, nextChecked);
+        el.dispatchEvent(new FakeDomEvent('click', { bubbles: true, cancelable: true }));
+        el.dispatchEvent(new FakeDomEvent('change', { bubbles: true, cancelable: true }));
+      });
+    },
   };
 }
+
+describe('v3 permissions UI and whitelist directory management', () => {
+  function enableTauriWithStatus(
+    initial: McpStatusDto,
+    applyImpl?: (config: McpConfig) => Promise<McpStatusDto>,
+  ) {
+    coreMocks.isTauri.mockReturnValue(true);
+    vi.stubGlobal('__TAURI_INTERNALS__', { invoke: vi.fn() });
+    let pushListener: ((event: { payload: McpStatusDto }) => void) | undefined;
+    eventMocks.listen.mockImplementation(
+      async (_name: string, callback: (event: { payload: McpStatusDto }) => void) => {
+        pushListener = callback;
+        return () => {};
+      },
+    );
+    coreMocks.invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+      if (command === 'get_mcp_status') return Promise.resolve(initial);
+      if (command === 'list_network_interfaces') return Promise.resolve(makeInterfaces());
+      if (command === 'apply_mcp_config') {
+        const config = (args as { config?: McpConfig } | undefined)?.config;
+        if (applyImpl && config) return applyImpl(config);
+        return Promise.reject(new Error(`unexpected apply config: ${JSON.stringify(config)}`));
+      }
+      return Promise.reject(new Error(`unexpected command: ${command}`));
+    });
+    return {
+      async push(next: McpStatusDto) {
+        await act(async () => {
+          pushListener?.({ payload: next });
+          await Promise.resolve();
+        });
+      },
+    };
+  }
+
+  it('renders 4 independent permission switches with defaults, warnings and empty whitelist hint', async () => {
+    enableTauriWithStatus(makeStatus());
+    const dom = await mountMcpModal();
+    try {
+      const readInfo = dom.findInputById('mcp-permission-read-info');
+      const localProcess = dom.findInputById('mcp-permission-local-process');
+      const aiTools = dom.findInputById('mcp-permission-ai-tools');
+      const fileAccess = dom.findInputById('mcp-permission-file-access');
+      expect(readInfo.checked).toBe(true);
+      expect(localProcess.checked).toBe(true);
+      expect(aiTools.checked).toBe(false);
+      expect(fileAccess.checked).toBe(false);
+
+      const text = dom.text();
+      for (const label of [
+        '只读信息',
+        '本地处理与渲染',
+        '调用付费 AI 接口',
+        '指定目录文件读写',
+      ]) {
+        expect(text).toContain(label);
+      }
+      expect(text).toContain('将消耗已配置模型接口额度');
+      expect(text).toContain('关闭后立即停止未发出请求并封存历史结果');
+      expect(text).toContain('已发出的上游请求无法保证撤销计费');
+      expect(text).toContain('取消接口在本地处理开启时仍可终止运行中任务');
+      expect(text).toContain('默认禁止覆盖已有文件');
+      expect(text).toContain('<data_dir>/exports/');
+      expect(text).toContain('尚未添加白名单目录');
+
+      await dom.setChecked(fileAccess, true);
+      expect(dom.text()).toContain('已开启「指定目录文件读写」，但白名单目录为空');
+      expect(dom.text()).toContain('选择文件夹');
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('marks draft dirty when toggling any of the 4 permission bits', async () => {
+    const ids = [
+      'mcp-permission-read-info',
+      'mcp-permission-local-process',
+      'mcp-permission-ai-tools',
+      'mcp-permission-file-access',
+    ];
+    for (const id of ids) {
+      enableTauriWithStatus(makeStatus());
+      const dom = await mountMcpModal();
+      try {
+        expect(dom.text()).not.toContain('有未应用的更改');
+        const input = dom.findInputById(id);
+        await dom.setChecked(input, !input.checked);
+        expect(dom.text()).toContain('有未应用的更改');
+      } finally {
+        await dom.unmount();
+      }
+    }
+  });
+
+  it('picks, deduplicates and removes whitelisted directories and surfaces backend validation errors', async () => {
+    const appliedConfigs: McpConfig[] = [];
+    const backendError = 'MCP 允许访问路径不是目录：/tmp/other';
+    enableTauriWithStatus(makeStatus(), (config) => {
+      appliedConfigs.push(config);
+      return Promise.reject(backendError);
+    });
+    dialogMocks.open
+      .mockResolvedValueOnce('/tmp/allowed')
+      .mockResolvedValueOnce('/tmp/allowed')
+      .mockResolvedValueOnce('/tmp/other');
+
+    const dom = await mountMcpModal();
+    try {
+      const pickButton = dom.findButton('选择文件夹');
+      await dom.click(pickButton);
+      expect(dialogMocks.open).toHaveBeenCalledWith({
+        directory: true,
+        multiple: false,
+        title: '选择允许 MCP 访问的文件夹',
+      });
+      expect(dom.text()).toContain('/tmp/allowed');
+      expect(dom.text()).toContain('有未应用的更改');
+      expect(dom.findButtons('移除')).toHaveLength(1);
+
+      await dom.click(dom.findButton('选择文件夹'));
+      expect(dom.findButtons('移除')).toHaveLength(1);
+
+      await dom.click(dom.findButton('选择文件夹'));
+      expect(dom.findButtons('移除')).toHaveLength(2);
+      expect(dom.text()).toContain('/tmp/other');
+
+      await dom.click(dom.findButtons('移除')[0]);
+      expect(dom.text()).not.toContain('/tmp/allowed');
+      expect(dom.text()).toContain('/tmp/other');
+      expect(dom.findButtons('移除')).toHaveLength(1);
+
+      await dom.click(dom.findButton('应用配置'));
+      expect(appliedConfigs).toHaveLength(1);
+      expect(appliedConfigs[0]).toMatchObject({
+        enabled: true,
+        bindMode: { kind: 'local_only' },
+        port: 8901,
+        permissions: {
+          readInfo: true,
+          localProcess: true,
+          aiTools: false,
+          fileAccess: false,
+        },
+        allowedDirectories: ['/tmp/other'],
+      });
+      expect(dom.text()).toContain(`应用 MCP 配置失败：${backendError}`);
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('re-adds a directory removed while the picker was open and marks draft dirty', async () => {
+    const pick = deferred<string | null>();
+    enableTauriWithStatus(
+      makeStatus({
+        desiredConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+        effectiveConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+        allowedDirectories: ['/tmp/a'],
+      }),
+    );
+    dialogMocks.open.mockReturnValueOnce(pick.promise);
+    const dom = await mountMcpModal();
+    try {
+      expect(dom.text()).toContain('/tmp/a');
+      await dom.click(dom.findButton('选择文件夹'));
+      await dom.click(dom.findButtons('移除')[0]);
+      expect(dom.text()).not.toContain('/tmp/a');
+
+      await act(async () => {
+        pick.resolve('/tmp/a');
+        await pick.promise;
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).toContain('有未应用的更改');
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('allows only one directory picker dialog at a time and disables the button while pending', async () => {
+    const pick = deferred<string | null>();
+    enableTauriWithStatus(makeStatus());
+    dialogMocks.open.mockReturnValueOnce(pick.promise);
+    const dom = await mountMcpModal();
+    try {
+      await act(async () => {
+        const pickButton = dom.findButton('选择文件夹');
+        expect(pickButton.disabled).toBe(false);
+        pickButton.dispatchEvent(new FakeDomEvent('click', { bubbles: true, cancelable: true }));
+        pickButton.dispatchEvent(new FakeDomEvent('click', { bubbles: true, cancelable: true }));
+      });
+      expect(dialogMocks.open).toHaveBeenCalledTimes(1);
+      expect(dom.findButton('选择文件夹').disabled).toBe(true);
+
+      await act(async () => {
+        pick.resolve(null);
+        await pick.promise;
+        await Promise.resolve();
+      });
+      expect(dom.findButton('选择文件夹').disabled).toBe(false);
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('does not mark dirty when a status push already added the picked directory', async () => {
+    const pick = deferred<string | null>();
+    const tauri = enableTauriWithStatus(
+      makeStatus({
+        desiredConfig: makeConfig({ allowedDirectories: [] }),
+        effectiveConfig: makeConfig({ allowedDirectories: [] }),
+        allowedDirectories: [],
+      }),
+    );
+    dialogMocks.open.mockReturnValueOnce(pick.promise);
+    const dom = await mountMcpModal();
+    try {
+      expect(dom.text()).not.toContain('有未应用的更改');
+      await dom.click(dom.findButton('选择文件夹'));
+      await tauri.push(
+        makeStatus({
+          desiredConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+          effectiveConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+          allowedDirectories: ['/tmp/a'],
+        }),
+      );
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).not.toContain('有未应用的更改');
+
+      await act(async () => {
+        pick.resolve('/tmp/a');
+        await pick.promise;
+        await Promise.resolve();
+      });
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).not.toContain('有未应用的更改');
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('keeps draft clean and whitelist intact when picker cancels, returns whitespace or rejects', async () => {
+    enableTauriWithStatus(
+      makeStatus({
+        desiredConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+        effectiveConfig: makeConfig({ allowedDirectories: ['/tmp/a'] }),
+        allowedDirectories: ['/tmp/a'],
+      }),
+    );
+    dialogMocks.open
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce('   ')
+      .mockRejectedValueOnce(new Error('dialog exploded'));
+    const dom = await mountMcpModal();
+    try {
+      await dom.click(dom.findButton('选择文件夹'));
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).not.toContain('有未应用的更改');
+      expect(dom.text()).not.toContain('选择文件夹失败');
+
+      await dom.click(dom.findButton('选择文件夹'));
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).not.toContain('有未应用的更改');
+      expect(dom.text()).not.toContain('选择文件夹失败');
+
+      await dom.click(dom.findButton('选择文件夹'));
+      expect(dom.text()).toContain('/tmp/a');
+      expect(dom.text()).not.toContain('有未应用的更改');
+      expect(dom.text()).toContain('选择文件夹失败：dialog exploded');
+    } finally {
+      await dom.unmount();
+    }
+  });
+
+  it('rejects the directory picker cleanly outside a Tauri runtime', async () => {
+    await expect(pickAllowedDirectory()).rejects.toThrow('选择文件夹仅在桌面端可用');
+    expect(dialogMocks.open).not.toHaveBeenCalled();
+  });
+
+  it('shows conservative legacy read-only hint only for effective readInfo without localProcess', async () => {
+    const legacy = makeStatus({
+      desiredConfig: makeConfig({
+        permissions: makePermissions({ localProcess: false }),
+      }),
+      effectiveConfig: makeConfig({
+        permissions: makePermissions({ localProcess: false }),
+      }),
+      permissions: makePermissions({ localProcess: false }),
+      accessMode: 'read_only',
+    });
+    enableTauriWithStatus(legacy);
+    const legacyDom = await mountMcpModal();
+    try {
+      expect(legacyDom.text()).toContain('检测到旧版只读配置');
+      expect(legacyDom.text()).toContain('保守保留「本地处理与渲染」为关闭状态');
+    } finally {
+      await legacyDom.unmount();
+    }
+
+    const disabledLegacy = makeStatus({
+      state: 'disabled',
+      desiredConfig: makeConfig({
+        permissions: makePermissions({ localProcess: false }),
+      }),
+      effectiveConfig: null,
+      effectiveListenAddr: null,
+      permissions: makePermissions({ localProcess: false }),
+      accessMode: 'read_only',
+    });
+    enableTauriWithStatus(disabledLegacy);
+    const disabledDom = await mountMcpModal();
+    try {
+      expect(disabledDom.text()).toContain('检测到旧版只读配置');
+      expect(disabledDom.text()).toContain('保守保留「本地处理与渲染」为关闭状态');
+    } finally {
+      await disabledDom.unmount();
+    }
+
+    for (const customPermissions of [
+      makePermissions({ readInfo: true, localProcess: false, aiTools: true, fileAccess: false }),
+      makePermissions({ readInfo: true, localProcess: false, aiTools: false, fileAccess: true }),
+    ]) {
+      enableTauriWithStatus(
+        makeStatus({
+          desiredConfig: makeConfig({ permissions: customPermissions }),
+          effectiveConfig: makeConfig({ permissions: customPermissions }),
+          permissions: customPermissions,
+          accessMode: 'read_only',
+        }),
+      );
+      const customDom = await mountMcpModal();
+      try {
+        expect(customDom.text()).not.toContain('检测到旧版只读配置');
+      } finally {
+        await customDom.unmount();
+      }
+    }
+
+    enableTauriWithStatus(makeStatus());
+    const modernDom = await mountMcpModal();
+    try {
+      expect(modernDom.text()).not.toContain('检测到旧版只读配置');
+    } finally {
+      await modernDom.unmount();
+    }
+  });
+
+  it('groups tool catalog by 4 tiers with counts and effective enabled state', async () => {
+    const tools: McpToolCatalogItem[] = [
+      { name: 'app_info', description: '查看应用信息', access: 'read_only', tier: 'read_info' },
+      { name: 'probe_video', description: '探测视频规格', access: 'read_only', tier: 'read_info' },
+      { name: 'clean_srt', description: '清理 SRT', access: 'read_write', tier: 'local_process' },
+      { name: 'translate_subtitle', description: '翻译字幕', access: 'read_write', tier: 'ai_tools' },
+      { name: 'read_subtitle_file', description: '读取字幕文件', access: 'read_only', tier: 'file_access' },
+    ];
+    const effectivePermissions = makePermissions({
+      readInfo: true,
+      localProcess: false,
+      aiTools: true,
+      fileAccess: false,
+    });
+    enableTauriWithStatus(
+      makeStatus({
+        desiredConfig: makeConfig({ permissions: effectivePermissions }),
+        effectiveConfig: makeConfig({ permissions: effectivePermissions }),
+        permissions: effectivePermissions,
+        accessMode: 'read_only',
+        toolCount: tools.length,
+        tools,
+      }),
+    );
+
+    const dom = await mountMcpModal();
+    try {
+      await dom.click(dom.findButtonContaining('展开查看'));
+      const text = dom.text();
+      expect(text).toContain('app_info');
+      expect(text).toContain('probe_video');
+      expect(text).toContain('translate_subtitle');
+      expect(text).toContain('read_subtitle_file');
+      expect(text).toContain('只读信息');
+      expect(text).toContain('本地处理与渲染');
+      expect(text).toContain('调用付费 AI 接口');
+      expect(text).toContain('指定目录文件读写');
+      expect(text).toContain('2 个工具');
+      expect((text.match(/1 个工具/g) ?? []).length).toBe(3);
+      expect((text.match(/已启用/g) ?? []).length).toBe(2);
+      expect((text.match(/未启用/g) ?? []).length).toBe(2);
+    } finally {
+      await dom.unmount();
+    }
+  });
+});
 
 describe('apply status ordering', () => {
   it('keeps newer failed status push and disabled copy buttons when apply resolves later', async () => {
@@ -980,7 +1606,7 @@ describe('apply status ordering', () => {
         await Promise.resolve();
       });
       expect(dom.text()).toContain('异常');
-      expect(dom.text()).not.toContain('运行中');
+      expect(dom.text()).not.toContain('http://127.0.0.1:8901/mcp');
       expect(dom.text()).toContain('未监听（请先启用并应用服务）');
       expect(dom.findButton('复制连接配置（不含密钥）').disabled).toBe(true);
       expect(dom.findButton('复制含 Token 配置').disabled).toBe(true);

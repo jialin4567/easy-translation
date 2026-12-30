@@ -1,3 +1,6 @@
+import builtinPresets from '../../../shared/builtin-presets.json';
+import { syncAppPresetsToBackend } from '@/lib/llm/desktopVaultBridge';
+
 export interface AssLineStyle {
   font: string;
   fontSize: number;
@@ -56,128 +59,8 @@ export interface ResolutionFontHint {
   other: number;
 }
 
-export const ASS_PRESETS: Record<Exclude<AssPresetId, 'custom'>, AssStyleConfig> = {
-  default: {
-    align: 2,
-    marginV: 22,
-    marginL: 20,
-    marginR: 20,
-    gap: 6,
-    resX: 384,
-    resY: 288,
-    encoding: 1,
-    zh: {
-      font: DEFAULT_ZH_FONT,
-      fontSize: 20,
-      color: '#FFFFFF',
-      outlineColor: '#000000',
-      outlineWidth: 2,
-      shadow: 1,
-      bold: false,
-      italic: false,
-    },
-    other: {
-      font: DEFAULT_OTHER_FONT,
-      fontSize: 15,
-      color: '#FFD166',
-      outlineColor: '#000000',
-      outlineWidth: 1.5,
-      shadow: 1,
-      bold: false,
-      italic: false,
-    },
-  },
-  cinematic: {
-    align: 2,
-    marginV: 30,
-    marginL: 20,
-    marginR: 20,
-    gap: 8,
-    resX: 1920,
-    resY: 1080,
-    encoding: 1,
-    zh: {
-      font: DEFAULT_ZH_FONT,
-      fontSize: 28,
-      color: '#FFFFFF',
-      outlineColor: '#000000',
-      outlineWidth: 3,
-      shadow: 2,
-      bold: false,
-      italic: false,
-    },
-    other: {
-      font: DEFAULT_OTHER_FONT,
-      fontSize: 20,
-      color: '#CCCCCC',
-      outlineColor: '#000000',
-      outlineWidth: 2.5,
-      shadow: 2,
-      bold: false,
-      italic: false,
-    },
-  },
-  large: {
-    align: 2,
-    marginV: 18,
-    marginL: 20,
-    marginR: 20,
-    gap: 6,
-    resX: 1920,
-    resY: 1080,
-    encoding: 1,
-    zh: {
-      font: DEFAULT_ZH_FONT,
-      fontSize: 38,
-      color: '#FFFFFF',
-      outlineColor: '#000000',
-      outlineWidth: 2.5,
-      shadow: 1,
-      bold: false,
-      italic: false,
-    },
-    other: {
-      font: DEFAULT_OTHER_FONT,
-      fontSize: 28,
-      color: '#FFD166',
-      outlineColor: '#000000',
-      outlineWidth: 2,
-      shadow: 1,
-      bold: false,
-      italic: false,
-    },
-  },
-  box: {
-    align: 2,
-    marginV: 20,
-    marginL: 20,
-    marginR: 20,
-    gap: 4,
-    resX: 1920,
-    resY: 1080,
-    encoding: 1,
-    zh: {
-      font: DEFAULT_ZH_FONT,
-      fontSize: 24,
-      color: '#FFFFFF',
-      outlineColor: '#1A1A1A',
-      outlineWidth: 4,
-      shadow: 0,
-      bold: false,
-      italic: false,
-    },
-    other: {
-      font: DEFAULT_OTHER_FONT,
-      fontSize: 18,
-      color: '#FFE89A',
-      outlineColor: '#1A1A1A',
-      outlineWidth: 3.5,
-      shadow: 0,
-      bold: false,
-      italic: false,
-    },
-  },
-};
+export const ASS_PRESETS: Record<Exclude<AssPresetId, 'custom'>, AssStyleConfig> =
+  builtinPresets.assStylePresets;
 
 export const RES_FONT_HINTS: readonly ResolutionFontHint[] = [
   { resX: 384, resY: 288, zh: 20, other: 15 },
@@ -459,4 +342,16 @@ export function loadAssSettingsSnapshot(): AssSettingsSnapshot | null {
   } catch {
     return null;
   }
+}
+
+/** 持久化 ASS 样式与预设快照，并在桌面端同步自定义样式到 Rust 预设存储。 */
+export function saveAssSettingsSnapshot(snapshot: AssSettingsSnapshot): void {
+  if (typeof window === 'undefined') return;
+  try {
+    window.localStorage.setItem(ASS_SETTINGS_STORAGE_KEY, JSON.stringify(snapshot));
+  } catch {
+    // ignore quota errors
+  }
+  // 桌面端非阻塞串行同步用户预设到 Rust；浏览器模式下为空操作。
+  void syncAppPresetsToBackend();
 }

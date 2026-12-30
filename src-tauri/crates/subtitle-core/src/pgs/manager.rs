@@ -184,20 +184,39 @@ impl PgsJobManager {
 
     /// 队列满时返回 `QUEUE_FULL`（503）；应用退出中返回 `SERVICE_SHUTTING_DOWN`（503）。
     pub fn create_job(self: &Arc<Self>, input: PgsJobInput) -> Result<PgsJobSnapshot, PgsApiError> {
+        let (result, cleanup_dirs) = self.create_job_deferred_cleanup(input);
+        for dir in cleanup_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        result
+    }
+
+    /// 创建任务并返回需要在调用方释放锁/闸门后再清理的过期任务目录列表。
+    /// 供需要在授权闸门锁内仅做纯内存状态变更的调用方使用。
+    pub fn create_job_deferred_cleanup(
+        self: &Arc<Self>,
+        input: PgsJobInput,
+    ) -> (Result<PgsJobSnapshot, PgsApiError>, Vec<PathBuf>) {
         let mut inner = self.lock();
         if self.is_shutting_down() {
-            return Err(PgsApiError::unavailable(
-                "SERVICE_SHUTTING_DOWN",
-                "应用正在退出，无法创建渲染任务",
-            ));
+            return (
+                Err(PgsApiError::unavailable(
+                    "SERVICE_SHUTTING_DOWN",
+                    "应用正在退出，无法创建渲染任务",
+                )),
+                Vec::new(),
+            );
         }
-        self.prune_locked(&mut inner);
+        let cleanup_dirs = self.prune_deferred_locked(&mut inner);
 
         if inner.queue.len() >= self.limits.max_queue_size {
-            return Err(PgsApiError::unavailable(
-                "QUEUE_FULL",
-                "渲染队列已满，请稍后重试",
-            ));
+            return (
+                Err(PgsApiError::unavailable(
+                    "QUEUE_FULL",
+                    "渲染队列已满，请稍后重试",
+                )),
+                cleanup_dirs,
+            );
         }
 
         let id = uuid::Uuid::new_v4().to_string();
@@ -235,12 +254,12 @@ impl PgsJobManager {
         inner.queue.push_back(id.clone());
         self.pump_locked(&mut inner);
 
-        let snapshot = inner
+        let result = inner
             .jobs
             .get(&id)
             .map(|job| snapshot_of(job, &inner.queue, now))
-            .ok_or_else(|| PgsApiError::with_code(500, "JOB_CREATE_FAILED", "创建渲染任务失败"))?;
-        Ok(snapshot)
+            .ok_or_else(|| PgsApiError::with_code(500, "JOB_CREATE_FAILED", "创建渲染任务失败"));
+        (result, cleanup_dirs)
     }
 
     /// 纯只读查看任务快照：仅在内存锁内读取当前记录，不触发过期淘汰、产物清理或磁盘 I/O。
@@ -308,16 +327,33 @@ impl PgsJobManager {
     }
 
     pub fn cancel_job(self: &Arc<Self>, id: &str) -> PgsCancelResult {
+        let (result, cleanup_dirs) = self.cancel_job_deferred_cleanup(id);
+        for dir in cleanup_dirs {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+        result
+    }
+
+    /// 执行取消状态转换并返回需要在调用方释放锁/闸门后再清理的临时目录列表
+    /// （包含已取消排队任务目录以及因终态上限被淘汰的历史任务目录）。
+    /// 供需要在授权闸门锁内仅做纯内存状态变更的调用方使用。
+    pub fn cancel_job_deferred_cleanup(
+        self: &Arc<Self>,
+        id: &str,
+    ) -> (PgsCancelResult, Vec<PathBuf>) {
         let now = now_ms();
         let mut inner = self.lock();
         let Some(job) = inner.jobs.get(id) else {
-            return PgsCancelResult::NotFound;
+            return (PgsCancelResult::NotFound, Vec::new());
         };
         if matches!(
             job.status,
             PgsJobStatus::Done | PgsJobStatus::Failed | PgsJobStatus::Cancelled
         ) {
-            return PgsCancelResult::Terminal(snapshot_of(job, &inner.queue, now));
+            return (
+                PgsCancelResult::Terminal(snapshot_of(job, &inner.queue, now)),
+                Vec::new(),
+            );
         }
 
         let not_started = job.started_at.is_none();
@@ -336,25 +372,20 @@ impl PgsJobManager {
         if not_started {
             inner.queue.retain(|queued| queued != id);
         }
-        self.enforce_terminal_limit_locked(&mut inner);
+        let mut cleanup_dirs = self.enforce_terminal_limit_deferred_locked(&mut inner);
         self.schedule_cleanup_locked(&mut inner, id);
 
-        let dir = if not_started {
-            inner.jobs.get(id).map(|job| job.temp_dir.clone())
-        } else {
-            None
-        };
+        if not_started {
+            if let Some(job) = inner.jobs.get(id) {
+                cleanup_dirs.push(job.temp_dir.clone());
+            }
+        }
         let result = inner
             .jobs
             .get(id)
             .map(|job| PgsCancelResult::Ok(snapshot_of(job, &inner.queue, now)))
             .unwrap_or(PgsCancelResult::NotFound);
-        drop(inner);
-
-        if let Some(dir) = dir {
-            let _ = std::fs::remove_dir_all(dir);
-        }
-        result
+        (result, cleanup_dirs)
     }
 
     pub fn read_job_sup(&self, id: &str) -> SupReadResult {
@@ -650,7 +681,7 @@ impl PgsJobManager {
 
         let result = Self::render_job(&manager, &id, &init, cancel).await;
 
-        let mut remove_dir: Option<PathBuf> = None;
+        let mut cleanup_dirs = Vec::new();
         {
             let mut inner = manager.lock();
             let cancelled = inner
@@ -685,10 +716,10 @@ impl PgsJobManager {
                     job.metadata_expires_at = Some(now + manager.limits.metadata_ttl_ms);
                     if job.status != PgsJobStatus::Done {
                         job.artifact_released = true;
-                        remove_dir = Some(job.temp_dir.clone());
+                        cleanup_dirs.push(job.temp_dir.clone());
                     }
                 }
-                manager.enforce_terminal_limit_locked(&mut inner);
+                cleanup_dirs.extend(manager.enforce_terminal_limit_deferred_locked(&mut inner));
                 manager.schedule_cleanup_locked(&mut inner, &id);
             } else if let Some(job) = inner.jobs.get_mut(&id) {
                 job.run_handle = None;
@@ -697,7 +728,7 @@ impl PgsJobManager {
             manager.pump_locked(&mut inner);
         }
 
-        if let Some(dir) = remove_dir {
+        for dir in cleanup_dirs {
             let _ = std::fs::remove_dir_all(dir);
         }
     }
@@ -845,7 +876,7 @@ impl PgsJobManager {
         }
     }
 
-    fn prune_locked(&self, inner: &mut Inner) {
+    fn prune_deferred_locked(&self, inner: &mut Inner) -> Vec<PathBuf> {
         let now = now_ms();
         let expired: Vec<String> = inner
             .jobs
@@ -857,9 +888,13 @@ impl PgsJobManager {
             })
             .map(|(id, _)| id.clone())
             .collect();
+        let mut dirs = Vec::new();
         for id in expired {
-            self.remove_record_locked(inner, &id);
+            if let Some(dir) = self.detach_record_locked(inner, &id) {
+                dirs.push(dir);
+            }
         }
+        dirs
     }
 
     fn expire_artifact_locked(&self, inner: &mut Inner, id: &str) {
@@ -897,29 +932,37 @@ impl PgsJobManager {
         }
     }
 
-    fn enforce_terminal_limit_locked(&self, inner: &mut Inner) {
+    fn enforce_terminal_limit_deferred_locked(&self, inner: &mut Inner) -> Vec<PathBuf> {
         let cap = self.limits.max_terminal_jobs;
-        let mut terminal: Vec<(String, u64)> = inner
+        let mut terminal: Vec<(String, u64, u64)> = inner
             .jobs
             .iter()
             .filter(|(_, job)| job.metadata_expires_at.is_some())
-            .map(|(id, job)| (id.clone(), job.finished_at.unwrap_or(job.created_at)))
+            .map(|(id, job)| {
+                (
+                    id.clone(),
+                    job.finished_at.unwrap_or(job.created_at),
+                    job.created_at,
+                )
+            })
             .collect();
         if terminal.len() <= cap {
-            return;
+            return Vec::new();
         }
-        terminal.sort_by_key(|(_, finished)| *finished);
+        terminal.sort_by_key(|(_, finished, created)| (*finished, *created));
         let remove_count = terminal.len() - cap;
-        for (id, _) in terminal.into_iter().take(remove_count) {
-            self.remove_record_locked(inner, &id);
+        let mut dirs = Vec::with_capacity(remove_count);
+        for (id, _, _) in terminal.into_iter().take(remove_count) {
+            if let Some(dir) = self.detach_record_locked(inner, &id) {
+                dirs.push(dir);
+            }
         }
+        dirs
     }
 
-    fn remove_record_locked(&self, inner: &mut Inner, id: &str) {
+    fn detach_record_locked(&self, inner: &mut Inner, id: &str) -> Option<PathBuf> {
         let dir = {
-            let Some(job) = inner.jobs.remove(id) else {
-                return;
-            };
+            let job = inner.jobs.remove(id)?;
             if let Some(handle) = &job.run_handle {
                 handle.abort();
             }
@@ -929,7 +972,13 @@ impl PgsJobManager {
             job.temp_dir
         };
         inner.queue.retain(|queued| queued != id);
-        let _ = std::fs::remove_dir_all(dir);
+        Some(dir)
+    }
+
+    fn remove_record_locked(&self, inner: &mut Inner, id: &str) {
+        if let Some(dir) = self.detach_record_locked(inner, id) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
     }
 }
 
@@ -1767,6 +1816,91 @@ mod tests {
             Some("last meaningful hint")
         );
         assert_eq!(summarize_engine_detail(None), None);
+    }
+
+    #[tokio::test]
+    async fn deferred_cleanup_returns_evicted_and_expired_dirs_without_deleting_under_lock() {
+        let (_dir, paths) = test_paths();
+        let limits = PgsLimits {
+            max_terminal_jobs: 1,
+            ..test_limits()
+        };
+        let counter = Arc::new(AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+        let root_for_renderer = paths.pgs_tmp_dir.clone();
+        let renderer: PgsRenderer = Arc::new(move |context: PgsRenderContext| {
+            let idx = counter_clone.fetch_add(1, Ordering::SeqCst);
+            let root = root_for_renderer.clone();
+            Box::pin(async move {
+                let _ = root;
+                std::fs::create_dir_all(&context.work_dir).unwrap();
+                if idx == 0 {
+                    let output_path = context.work_dir.join("out.sup");
+                    std::fs::write(&output_path, b"PG").unwrap();
+                    Ok(EngineRenderResult {
+                        output_path,
+                        size_bytes: 2,
+                    })
+                } else {
+                    let mut cancel = context.cancel.clone();
+                    let _ = cancel.changed().await;
+                    Err(PgsEngineError::new(
+                        PgsEngineErrorCode::EngineCancelled,
+                        "渲染任务已取消",
+                    ))
+                }
+            })
+        });
+        let manager = test_manager(&paths, limits, renderer);
+
+        let expired_job = manager.create_job(input()).unwrap();
+        wait_until(
+            || manager.get_job(&expired_job.id).map(|job| job.status) == Some(PgsJobStatus::Done),
+            Duration::from_secs(2),
+        )
+        .await;
+        let expired_dir = manager.root_dir().join(&expired_job.id);
+        assert!(expired_dir.exists());
+        manager.expire_job_timestamps_for_test(&expired_job.id, true, true);
+
+        // create_job_deferred_cleanup 仅摘除内存记录并返回待删目录，不在锁内删除磁盘目录。
+        let (created, create_cleanup_dirs) = manager.create_job_deferred_cleanup(input());
+        let running = created.expect("create running job");
+        assert_eq!(create_cleanup_dirs, vec![expired_dir.clone()]);
+        assert!(expired_dir.exists());
+        assert!(manager.peek_job_readonly(&expired_job.id).is_none());
+        for dir in create_cleanup_dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        assert!(!expired_dir.exists());
+
+        wait_until(
+            || {
+                manager
+                    .peek_job_readonly(&running.id)
+                    .map(|job| job.status)
+                    == Some(PgsJobStatus::Rendering)
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        let queued = manager.create_job(input()).unwrap();
+        let queued_dir = manager.root_dir().join(&queued.id);
+        std::fs::create_dir_all(&queued_dir).unwrap();
+        std::fs::write(queued_dir.join("staged.ass"), b"staged").unwrap();
+
+        let (res, cancel_cleanup_dirs) = manager.cancel_job_deferred_cleanup(&queued.id);
+        assert!(matches!(res, PgsCancelResult::Ok(_)));
+        assert_eq!(cancel_cleanup_dirs, vec![queued_dir.clone()]);
+        assert!(queued_dir.exists());
+        for dir in cancel_cleanup_dirs {
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+        assert!(!queued_dir.exists());
+        assert!(matches!(
+            manager.cancel_job(&running.id),
+            PgsCancelResult::Ok(_)
+        ));
     }
 
     impl PgsCancelResult {

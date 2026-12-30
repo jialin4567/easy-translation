@@ -10,7 +10,7 @@ use std::fs::{self, File, OpenOptions};
 use std::future::Future;
 use std::io::{Read, Write};
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 #[cfg(test)]
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,8 +26,9 @@ use super::protocol;
 use super::server::{McpHttpServerContext, McpServerControlHandle, RunningMcpHttpServer};
 use super::token_store;
 use super::types::{
-    self, McpAccessMode, McpAuthHandle, McpAuthSnapshot, McpBindMode, McpConfig, McpServerState,
-    McpStatusDto, McpTokenDto, DEFAULT_MCP_PORT_V2, MCP_PORT_MIN, MCP_SETTINGS_SCHEMA_VERSION,
+    self, McpAccessMode, McpAuthHandle, McpAuthSnapshot, McpBindMode, McpConfig, McpPermissions,
+    McpServerState, McpStatusDto, McpTokenDto, DEFAULT_MCP_PORT_V2, MCP_PORT_MIN,
+    MCP_SETTINGS_SCHEMA_VERSION,
 };
 use super::{McpContext, MCP_SETTINGS_FILE};
 
@@ -44,28 +45,141 @@ static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 /// GUI 无关的状态变更回调；只在内部锁释放后调用。
 pub type McpStatusCallback = Arc<dyn Fn(McpStatusDto) + Send + Sync>;
 
-/// 跨重启撤权守护记录：任何写盘失败都保守阻断旧权限/旧 Token 恢复。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+/// 跨重启撤权守护记录（v3）：任何写盘失败都保守阻断旧权限/旧 Token/旧目录白名单恢复。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpRevocationGuard {
-    pub disable_on_startup: bool,
-    pub force_read_only: bool,
+    /// 为 false 时禁止下次启动自动启用 MCP。
+    pub enabled: bool,
+    /// 允许的权限位上限（与配置按位 AND）。
+    pub permissions: McpPermissions,
+    /// 允许目录白名单上限；`None` 表示不限制，`Some([])` 表示全部禁止。
+    pub allowed_directories: Option<Vec<String>>,
     pub token_revoked_unpersisted: bool,
+}
+
+impl Default for McpRevocationGuard {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            permissions: McpPermissions::all(),
+            allowed_directories: None,
+            token_revoked_unpersisted: false,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for McpRevocationGuard {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        Ok(Self::from_value(&value))
+    }
 }
 
 impl McpRevocationGuard {
     pub fn conservative() -> Self {
         Self {
-            disable_on_startup: true,
-            force_read_only: true,
+            enabled: false,
+            permissions: McpPermissions::deny_all(),
+            allowed_directories: Some(Vec::new()),
             token_revoked_unpersisted: true,
         }
     }
 
+    /// 读取 v3 或旧版 v2 守护文件内容；任何缺字段/类型错误均按最保守值处理。
+    fn from_value(value: &serde_json::Value) -> Self {
+        let Some(map) = value.as_object() else {
+            return Self::conservative();
+        };
+        let has_v3_key = map.contains_key("enabled")
+            || map.contains_key("permissions")
+            || map.contains_key("allowedDirectories");
+        let has_v2_key =
+            map.contains_key("disableOnStartup") || map.contains_key("forceReadOnly");
+        if has_v2_key && has_v3_key {
+            // 混合格式无法判定真实意图，按损坏记录保守 fail-closed。
+            return Self::conservative();
+        }
+        if has_v2_key && !has_v3_key {
+            let Some(disable_on_startup) = map.get("disableOnStartup").and_then(|v| v.as_bool())
+            else {
+                return Self::conservative();
+            };
+            let Some(_force_read_only) = map.get("forceReadOnly").and_then(|v| v.as_bool()) else {
+                return Self::conservative();
+            };
+            let Some(token_revoked) = map
+                .get("tokenRevokedUnpersisted")
+                .and_then(|v| v.as_bool())
+            else {
+                return Self::conservative();
+            };
+            // v2 守护文件无法表达细粒度权限：只保留 read_info，其余档位一律 fail-closed。
+            return Self {
+                enabled: !disable_on_startup,
+                permissions: McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly),
+                allowed_directories: Some(Vec::new()),
+                token_revoked_unpersisted: token_revoked,
+            };
+        }
+        if !has_v3_key {
+            return Self::conservative();
+        }
+        let Some(enabled) = map.get("enabled").and_then(|v| v.as_bool()) else {
+            return Self::conservative();
+        };
+        let Some(permissions_value) = map.get("permissions") else {
+            return Self::conservative();
+        };
+        let Ok(permissions) = serde_json::from_value::<McpPermissions>(permissions_value.clone())
+        else {
+            return Self::conservative();
+        };
+        let allowed_directories = match map.get("allowedDirectories") {
+            Some(serde_json::Value::Null) => None,
+            Some(serde_json::Value::Array(items)) => {
+                let mut dirs = Vec::with_capacity(items.len());
+                for item in items {
+                    let Some(dir) = item.as_str() else {
+                        return Self::conservative();
+                    };
+                    dirs.push(dir.to_string());
+                }
+                Some(dirs)
+            }
+            _ => return Self::conservative(),
+        };
+        let Some(token_revoked_unpersisted) = map
+            .get("tokenRevokedUnpersisted")
+            .and_then(|v| v.as_bool())
+        else {
+            return Self::conservative();
+        };
+        Self {
+            enabled,
+            permissions,
+            allowed_directories,
+            token_revoked_unpersisted,
+        }
+    }
+
     pub fn merge(&mut self, other: &Self) {
-        self.disable_on_startup |= other.disable_on_startup;
-        self.force_read_only |= other.force_read_only;
+        self.enabled &= other.enabled;
+        self.permissions = self.permissions.intersect(other.permissions);
+        self.allowed_directories = match (self.allowed_directories.take(), &other.allowed_directories) {
+            (Some(left), Some(right)) => Some(intersect_strings(&left, right)),
+            (Some(left), None) => Some(left),
+            (None, Some(right)) => Some(right.clone()),
+            (None, None) => None,
+        };
         self.token_revoked_unpersisted |= other.token_revoked_unpersisted;
+    }
+
+    fn is_identity(&self) -> bool {
+        *self == Self::default()
     }
 }
 
@@ -138,7 +252,7 @@ fn atomic_write_private_file(dir: &Path, file_name: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
-/// 读取撤权守护记录；缺失视为空记录，损坏/不可读/符号链接按最保守全开处理。
+/// 读取撤权守护记录；缺失视为无额外限制，损坏/不可读/符号链接/旧版不完整按最保守全开处理。
 pub fn load_revocation_guard(data_dir: &Path) -> McpRevocationGuard {
     let path = revocation_guard_path(data_dir);
     match read_regular_file_no_follow(&path) {
@@ -158,10 +272,28 @@ pub fn save_revocation_guard(data_dir: &Path, guard: &McpRevocationGuard) -> Res
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct PersistedSettingsV2 {
+struct PersistedSettingsV3 {
     schema_version: u32,
     #[serde(flatten)]
     config: McpConfig,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PersistedSettingsV2 {
+    #[allow(dead_code)]
+    schema_version: u32,
+    #[serde(default)]
+    enabled: bool,
+    #[serde(default)]
+    bind_mode: McpBindMode,
+    #[serde(default = "default_mcp_port")]
+    port: u16,
+    access_mode: McpAccessMode,
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT_V2
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,13 +323,141 @@ struct LoadedSettings {
     load_error: Option<String>,
 }
 
-fn apply_guard_clamps(config: &mut McpConfig, guard: &McpRevocationGuard) {
-    if guard.disable_on_startup {
-        config.enabled = false;
-        config.access_mode = McpAccessMode::ReadOnly;
+fn is_symlink_or_reparse_point(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
     }
-    if guard.force_read_only {
-        config.access_mode = McpAccessMode::ReadOnly;
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if (meta.file_attributes() & token_store::FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+/// 校验并规范化允许访问的目录白名单：必须为绝对路径、存在、是目录、非符号链接且不能是文件系统根。
+/// 原始路径不得包含 `..` 上级目录段；逐级检查所有前缀分量（不跟随符号链接），
+/// 以防中间符号链接或尾随分隔符伪装绕过。输出使用 canonicalize 后的路径并按原顺序去重。
+pub fn validate_and_normalize_allowed_directories(
+    directories: &[String],
+) -> Result<Vec<String>, String> {
+    let mut normalized: Vec<String> = Vec::new();
+    for raw in directories {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err("MCP 允许访问目录不能为空".to_string());
+        }
+        let path = PathBuf::from(trimmed);
+        if !path.is_absolute() {
+            return Err(format!("MCP 允许访问目录必须为绝对路径：{raw}"));
+        }
+        if path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+        {
+            return Err(format!(
+                "MCP 允许访问目录不能包含上级目录段（..）：{raw}"
+            ));
+        }
+
+        let mut prefix = PathBuf::new();
+        let mut has_normal_component = false;
+        for component in path.components() {
+            match component {
+                Component::Prefix(_) | Component::RootDir => {
+                    prefix.push(component.as_os_str());
+                }
+                Component::CurDir => {}
+                Component::ParentDir => unreachable!("已提前拒绝 .. 分量"),
+                Component::Normal(part) => {
+                    has_normal_component = true;
+                    prefix.push(part);
+                    let meta = fs::symlink_metadata(&prefix).map_err(|err| {
+                        format!("MCP 允许访问目录不存在或无法访问（{raw}）：{err}")
+                    })?;
+                    if is_symlink_or_reparse_point(&meta) {
+                        return Err(format!("MCP 允许访问目录不能是符号链接：{raw}"));
+                    }
+                    if !meta.is_dir() {
+                        return Err(format!("MCP 允许访问路径不是目录：{raw}"));
+                    }
+                }
+            }
+        }
+        if !has_normal_component {
+            return Err(format!("不允许将文件系统根目录加入 MCP 允许访问目录：{raw}"));
+        }
+
+        let canonical = fs::canonicalize(&path)
+            .map_err(|err| format!("解析 MCP 允许访问目录失败（{raw}）：{err}"))?;
+        if canonical.parent().is_none() {
+            return Err(format!("不允许将文件系统根目录加入 MCP 允许访问目录：{raw}"));
+        }
+        let normalized_dir = canonical.to_string_lossy().into_owned();
+        if !normalized.iter().any(|existing| existing == &normalized_dir) {
+            normalized.push(normalized_dir);
+        }
+    }
+    Ok(normalized)
+}
+
+fn intersect_strings(left: &[String], right: &[String]) -> Vec<String> {
+    left.iter()
+        .filter(|item| right.iter().any(|other| other == *item))
+        .cloned()
+        .collect()
+}
+
+fn has_removed_directory(old: &[String], next: &[String]) -> bool {
+    old.iter().any(|dir| !next.iter().any(|next_dir| next_dir == dir))
+}
+
+fn apply_guard_clamps(config: &mut McpConfig, guard: &McpRevocationGuard) {
+    if !guard.enabled {
+        config.enabled = false;
+    }
+    config.permissions = config.permissions.intersect(guard.permissions);
+    if let Some(allowed) = guard.allowed_directories.as_ref() {
+        config
+            .allowed_directories
+            .retain(|dir| allowed.iter().any(|allowed_dir| allowed_dir == dir));
+    }
+}
+
+fn tighten_guard(
+    guard: &mut McpRevocationGuard,
+    baseline: &McpConfig,
+    next: &McpConfig,
+    force_disable: bool,
+) {
+    let permissions_reduced = baseline.permissions.has_reduction_from(next.permissions);
+    let directories_reduced =
+        has_removed_directory(&baseline.allowed_directories, &next.allowed_directories);
+    let disabled = force_disable || (baseline.enabled && !next.enabled);
+    if !(permissions_reduced || directories_reduced || disabled) {
+        return;
+    }
+    if disabled {
+        guard.enabled = false;
+    }
+    let tight_permissions = baseline.permissions.intersect(next.permissions);
+    guard.permissions = guard.permissions.intersect(tight_permissions);
+    let tight_directories = intersect_strings(&baseline.allowed_directories, &next.allowed_directories);
+    guard.allowed_directories = Some(match guard.allowed_directories.take() {
+        Some(existing) => intersect_strings(&existing, &tight_directories),
+        None => tight_directories,
+    });
+}
+
+fn tight_config(old: &McpConfig, next: &McpConfig) -> McpConfig {
+    McpConfig {
+        enabled: old.enabled && next.enabled,
+        bind_mode: old.bind_mode.clone(),
+        port: old.port,
+        permissions: old.permissions.intersect(next.permissions),
+        allowed_directories: intersect_strings(&old.allowed_directories, &next.allowed_directories),
     }
 }
 
@@ -216,28 +476,86 @@ fn load_desired_settings(data_dir: &Path, guard: &McpRevocationGuard) -> LoadedS
             Ok(serde_json::Value::Object(map)) => {
                 if map.contains_key("schemaVersion") {
                     let schema_version = map.get("schemaVersion").and_then(|value| value.as_u64());
-                    if schema_version == Some(u64::from(MCP_SETTINGS_SCHEMA_VERSION)) {
-                        match serde_json::from_value::<PersistedSettingsV2>(
-                            serde_json::Value::Object(map),
-                        ) {
-                            Ok(persisted)
-                                if persisted.schema_version == MCP_SETTINGS_SCHEMA_VERSION
-                                    && persisted.config.validate().is_ok() =>
-                            {
-                                loaded.config = persisted.config;
-                            }
-                            Ok(_) => {
-                                loaded.load_error =
-                                    Some("MCP v2 配置校验失败，已回退禁用默认值".to_string());
-                            }
-                            Err(_) => {
-                                loaded.load_error =
-                                    Some("MCP v2 配置解析失败，已回退禁用默认值".to_string());
+                    match schema_version {
+                        Some(version) if version == u64::from(MCP_SETTINGS_SCHEMA_VERSION) => {
+                            if !map.get("permissions").is_some_and(|value| value.is_object()) {
+                                loaded.config = types::fail_closed_mcp_config();
+                                loaded.load_error = Some(
+                                    "MCP v3 配置缺少 permissions 字段，已按最保守策略禁用".to_string(),
+                                );
+                            } else {
+                                match serde_json::from_value::<PersistedSettingsV3>(
+                                    serde_json::Value::Object(map),
+                                ) {
+                                    Ok(persisted)
+                                        if persisted.schema_version == MCP_SETTINGS_SCHEMA_VERSION
+                                            && persisted.config.validate().is_ok() =>
+                                    {
+                                        match validate_and_normalize_allowed_directories(
+                                            &persisted.config.allowed_directories,
+                                        ) {
+                                            Ok(directories) => {
+                                                let mut config = persisted.config;
+                                                config.allowed_directories = directories;
+                                                loaded.config = config;
+                                            }
+                                            Err(err) => {
+                                                loaded.config = types::fail_closed_mcp_config();
+                                                loaded.load_error = Some(format!(
+                                                    "MCP v3 配置目录白名单校验失败，已按最保守策略禁用：{err}"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Ok(_) => {
+                                        loaded.config = types::fail_closed_mcp_config();
+                                        loaded.load_error =
+                                            Some("MCP v3 配置校验失败，已按最保守策略禁用".to_string());
+                                    }
+                                    Err(_) => {
+                                        loaded.config = types::fail_closed_mcp_config();
+                                        loaded.load_error =
+                                            Some("MCP v3 配置解析失败，已按最保守策略禁用".to_string());
+                                    }
+                                }
                             }
                         }
-                    } else {
-                        loaded.load_error =
-                            Some("不支持的 MCP 配置版本，已回退禁用默认值".to_string());
+                        Some(2) => {
+                            match serde_json::from_value::<PersistedSettingsV2>(
+                                serde_json::Value::Object(map),
+                            ) {
+                                Ok(persisted) if persisted.port >= MCP_PORT_MIN
+                                    && persisted.bind_mode.resolve_ip().is_ok() =>
+                                {
+                                    loaded.config = McpConfig {
+                                        enabled: persisted.enabled,
+                                        bind_mode: persisted.bind_mode,
+                                        port: persisted.port,
+                                        permissions: McpPermissions::from_legacy_access_mode(
+                                            persisted.access_mode,
+                                        ),
+                                        allowed_directories: Vec::new(),
+                                    };
+                                }
+                                Ok(_) => {
+                                    loaded.config = types::fail_closed_mcp_config();
+                                    loaded.load_error = Some(
+                                        "MCP v2 配置校验失败，已按最保守策略禁用".to_string(),
+                                    );
+                                }
+                                Err(_) => {
+                                    loaded.config = types::fail_closed_mcp_config();
+                                    loaded.load_error = Some(
+                                        "MCP v2 配置解析失败，已按最保守策略禁用".to_string(),
+                                    );
+                                }
+                            }
+                        }
+                        _ => {
+                            loaded.config = types::fail_closed_mcp_config();
+                            loaded.load_error =
+                                Some("不支持的 MCP 配置版本，已按最保守策略禁用".to_string());
+                        }
                     }
                 } else {
                     match serde_json::from_value::<LegacyMcpSettings>(serde_json::Value::Object(
@@ -255,26 +573,33 @@ fn load_desired_settings(data_dir: &Path, guard: &McpRevocationGuard) -> LoadedS
                                 enabled: legacy.enabled && legacy.auto_start,
                                 bind_mode: McpBindMode::LocalOnly,
                                 port,
-                                access_mode: McpAccessMode::ReadOnly,
+                                permissions: McpPermissions::from_legacy_access_mode(
+                                    McpAccessMode::ReadOnly,
+                                ),
+                                allowed_directories: Vec::new(),
                             };
                         }
                         Err(_) => {
+                            loaded.config = types::fail_closed_mcp_config();
                             loaded.load_error =
-                                Some("旧版 MCP 配置解析失败，已回退禁用默认值".to_string());
+                                Some("旧版 MCP 配置解析失败，已按最保守策略禁用".to_string());
                         }
                     }
                 }
             }
             Ok(_) => {
-                loaded.load_error = Some("MCP 配置文件格式非法，已回退禁用默认值".to_string());
+                loaded.config = types::fail_closed_mcp_config();
+                loaded.load_error = Some("MCP 配置文件格式非法，已按最保守策略禁用".to_string());
             }
             Err(_) => {
-                loaded.load_error = Some("MCP 配置文件不是合法 JSON，已回退禁用默认值".to_string());
+                loaded.config = types::fail_closed_mcp_config();
+                loaded.load_error = Some("MCP 配置文件不是合法 JSON，已按最保守策略禁用".to_string());
             }
         },
         Err(_) => {
+            loaded.config = types::fail_closed_mcp_config();
             loaded.load_error =
-                Some("MCP 配置文件不可读或不是普通文件，已回退禁用默认值".to_string());
+                Some("MCP 配置文件不可读或不是普通文件，已按最保守策略禁用".to_string());
         }
     }
 
@@ -291,6 +616,24 @@ fn push_unique(secrets: &mut Vec<String>, secret: String) {
 fn redact_with_list(input: &str, secrets: &[String]) -> String {
     let refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     types::redact_secrets(input, &refs)
+}
+
+fn set_status_policy_fields(
+    status: &mut McpStatusDto,
+    permissions: McpPermissions,
+    allowed_directories: Vec<String>,
+) {
+    status.permissions = permissions;
+    status.allowed_directories = allowed_directories;
+    status.access_mode = permissions.to_access_mode();
+}
+
+fn set_status_policy_from_config(status: &mut McpStatusDto, config: &McpConfig) {
+    set_status_policy_fields(
+        status,
+        config.permissions,
+        config.allowed_directories.clone(),
+    );
 }
 
 #[cfg(test)]
@@ -385,6 +728,8 @@ pub struct McpManager {
     before_open_acceptance_hook: StdMutex<Option<AsyncIoHook>>,
     #[cfg(test)]
     clear_guard_hook: StdMutex<Option<AsyncIoHook>>,
+    #[cfg(test)]
+    before_shutdown_seal_hook: StdMutex<Option<AsyncIoHook>>,
 }
 
 impl McpManager {
@@ -486,7 +831,7 @@ impl McpManager {
         }
 
         if token.is_some() && loaded.is_legacy {
-            let persisted = PersistedSettingsV2 {
+            let persisted = PersistedSettingsV3 {
                 schema_version: MCP_SETTINGS_SCHEMA_VERSION,
                 config: loaded.config.clone(),
             };
@@ -527,7 +872,9 @@ impl McpManager {
             desired_config: loaded.config.clone(),
             effective_config: None,
             effective_listen_addr: None,
-            access_mode: loaded.config.access_mode,
+            access_mode: loaded.config.permissions.to_access_mode(),
+            permissions: loaded.config.permissions,
+            allowed_directories: loaded.config.allowed_directories.clone(),
             last_error,
             token_configured: token.is_some(),
             tool_count: tools.len(),
@@ -563,6 +910,8 @@ impl McpManager {
             before_open_acceptance_hook: StdMutex::new(None),
             #[cfg(test)]
             clear_guard_hook: StdMutex::new(None),
+            #[cfg(test)]
+            before_shutdown_seal_hook: StdMutex::new(None),
         }
     }
 
@@ -819,9 +1168,10 @@ impl McpManager {
         config: &McpConfig,
         token: &str,
     ) -> PreparedInstance {
-        let snapshot = McpAuthSnapshot::new(
+        let snapshot = McpAuthSnapshot::new_with_permissions(
             token.to_string(),
-            config.access_mode,
+            config.permissions,
+            config.allowed_directory_paths(),
             default_allowed_hosts(listen_addr),
         );
         let auth_handle: McpAuthHandle = Arc::new(RwLock::new(Arc::new(snapshot)));
@@ -934,6 +1284,11 @@ impl McpManager {
     }
 
     #[cfg(test)]
+    async fn run_before_shutdown_seal_hook(&self) -> Result<(), String> {
+        Self::run_async_hook(&self.before_shutdown_seal_hook).await
+    }
+
+    #[cfg(test)]
     pub fn try_lock_op_for_test(
         &self,
     ) -> Result<tokio::sync::MutexGuard<'_, ()>, tokio::sync::TryLockError> {
@@ -993,7 +1348,7 @@ impl McpManager {
     async fn persist_settings(&self, config: &McpConfig) -> Result<(), String> {
         #[cfg(test)]
         self.run_persist_settings_hook().await?;
-        let persisted = PersistedSettingsV2 {
+        let persisted = PersistedSettingsV3 {
             schema_version: MCP_SETTINGS_SCHEMA_VERSION,
             config: config.clone(),
         };
@@ -1027,32 +1382,67 @@ impl McpManager {
             .map_err(|err| format!("保存 MCP 撤权守护任务失败：{err}"))?
     }
 
-    async fn clear_config_guard_flags(&self, clear_disable: bool, clear_force_read_only: bool) {
-        if !clear_disable && !clear_force_read_only {
-            return;
-        }
-        #[cfg(test)]
-        let _ = self.run_clear_guard_hook().await;
+    fn cancel_active_ai_jobs_after_revocation(&self) {
+        self.ctx
+            .ai_jobs
+            .cancel_all_active_jobs(crate::ai_jobs::AiCancelReason::PermissionRevoked);
+    }
+
+    async fn clear_policy_guard_for_enabled(&self) {
+        self.mutate_policy_guard_and_save(|guard| {
+            guard.enabled = true;
+            guard.permissions = McpPermissions::all();
+            guard.allowed_directories = None;
+        })
+        .await;
+    }
+
+    async fn clear_policy_guard_for_disabled(&self, next: &McpConfig) {
+        self.mutate_policy_guard_and_save(|guard| {
+            guard.enabled = true;
+            guard.permissions = McpPermissions {
+                read_info: guard.permissions.read_info || !next.permissions.read_info,
+                local_process: guard.permissions.local_process || !next.permissions.local_process,
+                ai_tools: guard.permissions.ai_tools || !next.permissions.ai_tools,
+                file_access: guard.permissions.file_access || !next.permissions.file_access,
+            };
+            if let Some(allowed) = guard.allowed_directories.as_ref() {
+                if next
+                    .allowed_directories
+                    .iter()
+                    .all(|dir| allowed.iter().any(|allowed_dir| allowed_dir == dir))
+                {
+                    guard.allowed_directories = None;
+                }
+            }
+        })
+        .await;
+    }
+
+    async fn mutate_policy_guard_and_save<F>(&self, mutate: F)
+    where
+        F: FnOnce(&mut McpRevocationGuard),
+    {
         let changed = {
             let mut guard = self
                 .guard
                 .write()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let prev = guard.clone();
-            if clear_disable {
-                guard.disable_on_startup = false;
-            }
-            if clear_force_read_only {
-                guard.force_read_only = false;
-            }
+            mutate(&mut guard);
             *guard != prev
         };
-        if changed {
-            let guard = self.guard_snapshot();
-            let data_dir = self.ctx.paths.data_dir.clone();
-            let _ =
-                tokio::task::spawn_blocking(move || save_revocation_guard(&data_dir, &guard)).await;
+        if !changed {
+            return;
         }
+        #[cfg(test)]
+        let _ = self.run_clear_guard_hook().await;
+        let guard = self.guard_snapshot();
+        if guard.is_identity() {
+            // 仍写入空记录，保持与旧版清理路径一致的磁盘持久化语义。
+        }
+        let data_dir = self.ctx.paths.data_dir.clone();
+        let _ = tokio::task::spawn_blocking(move || save_revocation_guard(&data_dir, &guard)).await;
     }
 
     async fn clear_token_revoked_guard_flag(&self) {
@@ -1101,8 +1491,12 @@ impl McpManager {
 
     async fn apply_config_locked(
         &self,
-        next: McpConfig,
+        mut next: McpConfig,
     ) -> (Result<McpStatusDto, String>, Option<(McpStatusDto, u64)>) {
+        match validate_and_normalize_allowed_directories(&next.allowed_directories) {
+            Ok(directories) => next.allowed_directories = directories,
+            Err(err) => return (Err(self.redact(&err)), None),
+        }
         if let Err(err) = next.validate() {
             return (Err(self.redact(&err)), None);
         }
@@ -1129,13 +1523,14 @@ impl McpManager {
                     "应用正在退出，已中止 MCP 配置变更",
                     |status| {
                         status.desired_config = next.clone();
+                        set_status_policy_from_config(status, &next);
                         status.last_error = Some(message.clone());
                         status.token_configured = token_ok;
                         if !has_old {
                             status.state = McpServerState::Failed;
                             status.effective_config = None;
                             status.effective_listen_addr = None;
-                            status.access_mode = next.access_mode;
+                            set_status_policy_from_config(status, &next);
                         }
                     },
                 ) {
@@ -1156,13 +1551,14 @@ impl McpManager {
                     "应用正在退出，已中止 MCP 配置变更",
                     |status| {
                         status.desired_config = next.clone();
+                        set_status_policy_from_config(status, &next);
                         status.last_error = Some(err.clone());
                         status.token_configured = token_ok;
                         if !has_old {
                             status.state = McpServerState::Failed;
                             status.effective_config = None;
                             status.effective_listen_addr = None;
-                            status.access_mode = next.access_mode;
+                            set_status_policy_from_config(status, &next);
                         }
                     },
                 ) {
@@ -1181,14 +1577,56 @@ impl McpManager {
         }
 
         let mut pre_downgraded_old: Option<McpConfig> = None;
-        if let Some((old_config, _old_addr)) = current.as_ref() {
-            if old_config.access_mode == McpAccessMode::ReadWrite
-                && next.access_mode == McpAccessMode::ReadOnly
-            {
-                // 预写撤权意图：先持久化 force_read_only 守护，再对旧实例进程内降权。
+        if current.is_none() {
+            // 无运行实例时也要先把收紧后的有效策略写入撤权守护，
+            // 保证随后主配置写盘失败并重启时不会复活被撤销的权限或目录。
+            let baseline = self.get_status().desired_config;
+            let permissions_reduced = baseline.permissions.has_reduction_from(next.permissions);
+            let directories_reduced = has_removed_directory(
+                &baseline.allowed_directories,
+                &next.allowed_directories,
+            );
+            if permissions_reduced || directories_reduced {
                 let guard_res = self
                     .mutate_guard_and_save(|guard| {
-                        guard.force_read_only = true;
+                        tighten_guard(guard, &baseline, &next, false);
+                    })
+                    .await;
+                if let Err(err) = guard_res {
+                    let message =
+                        self.redact(&format!("写入 MCP 重启撤权守护记录失败：{err}"));
+                    let token_ok = self.current_token().is_some();
+                    let pending = match self.commit_status_or_abort(
+                        "应用正在退出，已中止 MCP 配置变更",
+                        |status| {
+                            status.state = McpServerState::Failed;
+                            status.desired_config = next.clone();
+                            status.effective_config = None;
+                            status.effective_listen_addr = None;
+                            set_status_policy_from_config(status, &next);
+                            status.last_error = Some(message.clone());
+                            status.token_configured = token_ok;
+                        },
+                    ) {
+                        Ok(pending) => pending,
+                        Err(abort_err) => return (Err(abort_err), None),
+                    };
+                    return (Err(message), Some(pending));
+                }
+            }
+        }
+        if let Some((old_config, _old_addr)) = current.as_ref() {
+            let permissions_reduced = old_config.permissions.has_reduction_from(next.permissions);
+            let directories_reduced = has_removed_directory(
+                &old_config.allowed_directories,
+                &next.allowed_directories,
+            );
+            if permissions_reduced || directories_reduced {
+                let tight = tight_config(old_config, &next);
+                // 预写撤权意图：先持久化收紧后的策略守护，再对旧实例进程内降权。
+                let guard_res = self
+                    .mutate_guard_and_save(|guard| {
+                        tighten_guard(guard, old_config, &next, false);
                     })
                     .await;
 
@@ -1202,9 +1640,10 @@ impl McpManager {
                 let replace_res = match old_ctx {
                     Some(old_ctx) => {
                         let current_auth = old_ctx.current_auth();
-                        let snapshot = McpAuthSnapshot::new(
+                        let snapshot = McpAuthSnapshot::new_with_permissions(
                             token.clone(),
-                            McpAccessMode::ReadOnly,
+                            tight.permissions,
+                            tight.allowed_directory_paths(),
                             current_auth.allowed_hosts.clone(),
                         )
                         .with_allowed_origins(current_auth.allowed_origins.clone());
@@ -1216,13 +1655,10 @@ impl McpManager {
                                 .unwrap_or_else(|poisoned| poisoned.into_inner());
                             if let Some(instance) = running.as_mut() {
                                 if Arc::ptr_eq(&instance.ctx, &old_ctx) {
-                                    instance.config.access_mode = McpAccessMode::ReadOnly;
+                                    instance.config = tight.clone();
                                 }
                             }
-                            pre_downgraded_old = Some(McpConfig {
-                                access_mode: McpAccessMode::ReadOnly,
-                                ..old_config.clone()
-                            });
+                            pre_downgraded_old = Some(tight.clone());
                         } else if let Some(instance) = self.take_running() {
                             let _ = self
                                 .drain_and_unregister_instance(instance, MCP_SHUTDOWN_TIMEOUT)
@@ -1232,17 +1668,22 @@ impl McpManager {
                     }
                     None => Err("MCP 运行实例缺失".to_string()),
                 };
+                if old_config.permissions.ai_tools && !tight.permissions.ai_tools {
+                    // 鉴权快照已替换（或旧实例已停纳）后再撤销活动 AI 任务，
+                    // 捕获撤权窗口内按旧策略获准创建的任务。
+                    self.cancel_active_ai_jobs_after_revocation();
+                }
 
                 if let Err(guard_err) = guard_res {
                     let guard_err = self.redact(&guard_err);
                     let message = match replace_res {
                         Ok(()) => self.redact(&format!(
-                            "当前进程已立即撤权为只读，但重启撤权守护记录的磁盘持久性未确认（未尝试绑定新监听，重启后可能恢复旧权限）：{guard_err}"
+                            "当前进程已立即撤权，但重启撤权守护记录的磁盘持久性未确认（未尝试绑定新监听，重启后可能恢复旧权限）：{guard_err}"
                         )),
                         Err(replace_err) => {
                             let replace_err = self.redact(&replace_err);
                             self.redact(&format!(
-                                "切换 MCP 监听地址前撤销旧实例写权限失败且已停服（{replace_err}），同时重启撤权守护记录的磁盘持久性未确认：{guard_err}"
+                                "切换 MCP 监听地址前撤销旧实例权限失败且已停服（{replace_err}），同时重启撤权守护记录的磁盘持久性未确认：{guard_err}"
                             ))
                         }
                     };
@@ -1269,10 +1710,15 @@ impl McpManager {
                             } else {
                                 None
                             };
-                            status.access_mode = effective
-                                .as_ref()
-                                .map(|config| config.access_mode)
-                                .unwrap_or(McpAccessMode::ReadOnly);
+                            if let Some(config) = effective.as_ref() {
+                                set_status_policy_from_config(status, config);
+                            } else {
+                                set_status_policy_fields(
+                                    status,
+                                    McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly),
+                                    Vec::new(),
+                                );
+                            }
                             status.last_error = Some(message.clone());
                             status.token_configured = token_ok;
                         },
@@ -1286,7 +1732,7 @@ impl McpManager {
                 if let Err(err) = replace_res {
                     let err = self.redact(&err);
                     let message = self.redact(&format!(
-                        "切换 MCP 监听地址前撤销旧实例写权限失败：{err}；当前进程已停服，并已写入重启撤权守护记录。"
+                        "切换 MCP 监听地址前撤销旧实例权限失败：{err}；当前进程已停服，并已写入重启撤权守护记录。"
                     ));
                     let token_ok = self.current_token().is_some();
                     let pending = match self.commit_status_or_abort(
@@ -1296,7 +1742,7 @@ impl McpManager {
                             status.desired_config = next.clone();
                             status.effective_config = None;
                             status.effective_listen_addr = None;
-                            status.access_mode = McpAccessMode::ReadOnly;
+                            set_status_policy_fields(status, tight.permissions, tight.allowed_directories.clone());
                             status.last_error = Some(message.clone());
                             status.token_configured = token_ok;
                         },
@@ -1334,10 +1780,11 @@ impl McpManager {
                         } else {
                             None
                         };
-                        status.access_mode = effective
-                            .as_ref()
-                            .map(|config| config.access_mode)
-                            .unwrap_or(next.access_mode);
+                        if let Some(config) = effective.as_ref() {
+                            set_status_policy_from_config(status, config);
+                        } else {
+                            set_status_policy_from_config(status, &next);
+                        }
                         status.last_error = Some(bind_err.clone());
                         status.token_configured = true;
                     },
@@ -1380,10 +1827,11 @@ impl McpManager {
                         } else {
                             None
                         };
-                        status.access_mode = effective
-                            .as_ref()
-                            .map(|config| config.access_mode)
-                            .unwrap_or(next.access_mode);
+                        if let Some(config) = effective.as_ref() {
+                            set_status_policy_from_config(status, config);
+                        } else {
+                            set_status_policy_from_config(status, &next);
+                        }
                         status.last_error = Some(message.clone());
                         status.token_configured = true;
                     },
@@ -1423,10 +1871,11 @@ impl McpManager {
                     } else {
                         None
                     };
-                    status.access_mode = effective
-                        .as_ref()
-                        .map(|config| config.access_mode)
-                        .unwrap_or(next.access_mode);
+                    if let Some(config) = effective.as_ref() {
+                        set_status_policy_from_config(status, config);
+                    } else {
+                        set_status_policy_from_config(status, &next);
+                    }
                     status.last_error = Some(err.clone());
                     status.token_configured = true;
                 },
@@ -1471,10 +1920,11 @@ impl McpManager {
                         } else {
                             None
                         };
-                        status.access_mode = effective
-                            .as_ref()
-                            .map(|config| config.access_mode)
-                            .unwrap_or(next.access_mode);
+                        if let Some(config) = effective.as_ref() {
+                            set_status_policy_from_config(status, config);
+                        } else {
+                            set_status_policy_from_config(status, &next);
+                        }
                         status.last_error = Some(message.clone());
                         status.token_configured = true;
                     },
@@ -1495,7 +1945,7 @@ impl McpManager {
             self.cleanup_running_on_shutdown();
             return (Err("应用正在退出，已中止 MCP 配置变更".to_string()), None);
         }
-        self.clear_config_guard_flags(true, true).await;
+        self.clear_policy_guard_for_enabled().await;
         let token_ok = self.current_token().is_some();
         let pending = match self.commit_status_or_abort(
             "应用正在退出，已中止 MCP 配置变更",
@@ -1504,7 +1954,7 @@ impl McpManager {
                 status.desired_config = next.clone();
                 status.effective_config = Some(next.clone());
                 status.effective_listen_addr = Some(local_addr.to_string());
-                status.access_mode = next.access_mode;
+                set_status_policy_from_config(status, &next);
                 status.last_error = None;
                 status.token_configured = token_ok;
             },
@@ -1520,17 +1970,26 @@ impl McpManager {
         &self,
         next: McpConfig,
     ) -> (Result<McpStatusDto, String>, Option<(McpStatusDto, u64)>) {
-        // 预写停用意图：先持久化 disable_on_startup 守护，再停服并写主配置。
+        let baseline = self
+            .running_snapshot_info()
+            .map(|(config, _)| config)
+            .unwrap_or_else(|| self.get_status().desired_config);
+        // 预写停用意图：先持久化收紧后的策略守护，再停服并写主配置。
         let guard_res = self
             .mutate_guard_and_save(|guard| {
-                guard.disable_on_startup = true;
+                tighten_guard(guard, &baseline, &next, true);
             })
             .await;
 
         if let Some(instance) = self.take_running() {
+            // 先封口停纳再撤销活动 AI 任务，确保停用窗口内刚获准创建的任务也被取消。
+            instance.ctx.stop_accepting();
+            self.cancel_active_ai_jobs_after_revocation();
             let _ = self
                 .drain_and_unregister_instance(instance, MCP_SHUTDOWN_TIMEOUT)
                 .await;
+        } else {
+            self.cancel_active_ai_jobs_after_revocation();
         }
 
         let token_ok = self.current_token().is_some();
@@ -1546,7 +2005,7 @@ impl McpManager {
                     status.desired_config = next.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = next.access_mode;
+                    set_status_policy_from_config(status, &next);
                     status.last_error = Some(message.clone());
                     status.token_configured = token_ok;
                 },
@@ -1559,9 +2018,7 @@ impl McpManager {
 
         match self.persist_settings(&next).await {
             Ok(()) => {
-                // 停用落盘后仅清除 disable_on_startup；仅当 next 明确为 ReadOnly 时才清除 force_read_only。
-                self.clear_config_guard_flags(true, next.access_mode == McpAccessMode::ReadOnly)
-                    .await;
+                self.clear_policy_guard_for_disabled(&next).await;
                 let pending = match self.commit_status_or_abort(
                     "应用正在退出，已中止 MCP 配置变更",
                     |status| {
@@ -1569,7 +2026,7 @@ impl McpManager {
                         status.desired_config = next.clone();
                         status.effective_config = None;
                         status.effective_listen_addr = None;
-                        status.access_mode = next.access_mode;
+                        set_status_policy_from_config(status, &next);
                         status.last_error = None;
                         status.token_configured = token_ok;
                     },
@@ -1592,7 +2049,7 @@ impl McpManager {
                         status.desired_config = next.clone();
                         status.effective_config = None;
                         status.effective_listen_addr = None;
-                        status.access_mode = next.access_mode;
+                        set_status_policy_from_config(status, &next);
                         status.last_error = Some(message.clone());
                         status.token_configured = token_ok;
                     },
@@ -1621,19 +2078,28 @@ impl McpManager {
             (Arc::clone(&instance.ctx), instance.config.clone())
         };
         let current_auth = ctx.current_auth();
-        let old_access = old_config.access_mode;
+        let policy_changed = old_config.permissions != next.permissions
+            || old_config.allowed_directories != next.allowed_directories;
+        let permissions_reduced = old_config.permissions.has_reduction_from(next.permissions);
+        let directories_reduced = has_removed_directory(
+            &old_config.allowed_directories,
+            &next.allowed_directories,
+        );
+        let is_tightening = permissions_reduced || directories_reduced;
+        let tight = tight_config(&old_config, &next);
 
-        if old_access == McpAccessMode::ReadWrite && next.access_mode == McpAccessMode::ReadOnly {
-            // 降权：先预写 force_read_only 守护，再替换鉴权快照进程内撤权，最后持久化主配置。
+        if is_tightening {
+            // 降权：先预写收紧后的策略守护，再替换鉴权快照进程内撤权，最后持久化主配置。
             let guard_res = self
                 .mutate_guard_and_save(|guard| {
-                    guard.force_read_only = true;
+                    tighten_guard(guard, &old_config, &next, false);
                 })
                 .await;
 
-            let snapshot = McpAuthSnapshot::new(
-                token,
-                McpAccessMode::ReadOnly,
+            let snapshot = McpAuthSnapshot::new_with_permissions(
+                token.clone(),
+                tight.permissions,
+                tight.allowed_directory_paths(),
                 current_auth.allowed_hosts.clone(),
             )
             .with_allowed_origins(current_auth.allowed_origins.clone());
@@ -1645,13 +2111,17 @@ impl McpManager {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(instance) = running.as_mut() {
                     if Arc::ptr_eq(&instance.ctx, &ctx) {
-                        instance.config.access_mode = McpAccessMode::ReadOnly;
+                        instance.config = tight.clone();
                     }
                 }
             } else if let Some(instance) = self.take_running() {
                 let _ = self
                     .drain_and_unregister_instance(instance, MCP_SHUTDOWN_TIMEOUT)
                     .await;
+            }
+            if old_config.permissions.ai_tools && !tight.permissions.ai_tools {
+                // 先完成鉴权快照替换/停纳封口，再撤销窗口内按旧策略创建的活动任务。
+                self.cancel_active_ai_jobs_after_revocation();
             }
 
             if let Err(guard_err) = guard_res {
@@ -1660,19 +2130,15 @@ impl McpManager {
                 match replace_res {
                     Ok(()) => {
                         let message = self.redact(&format!(
-                            "当前进程已立即撤权为只读，但重启撤权守护记录的磁盘持久性未确认（重启后可能恢复旧权限）：{guard_err}"
+                            "当前进程已立即撤权，但重启撤权守护记录的磁盘持久性未确认（重启后可能恢复旧权限）：{guard_err}"
                         ));
-                        let effective = McpConfig {
-                            access_mode: McpAccessMode::ReadOnly,
-                            ..old_config.clone()
-                        };
                         let pending = match self.commit_status_or_abort(
                             "应用正在退出，已中止 MCP 配置变更",
                             |status| {
                                 status.state = McpServerState::Running;
                                 status.desired_config = next.clone();
-                                status.effective_config = Some(effective.clone());
-                                status.access_mode = McpAccessMode::ReadOnly;
+                                status.effective_config = Some(tight.clone());
+                                set_status_policy_from_config(status, &tight);
                                 status.last_error = Some(message.clone());
                                 status.token_configured = token_ok;
                             },
@@ -1694,7 +2160,7 @@ impl McpManager {
                                 status.desired_config = next.clone();
                                 status.effective_config = None;
                                 status.effective_listen_addr = None;
-                                status.access_mode = McpAccessMode::ReadOnly;
+                                set_status_policy_from_config(status, &tight);
                                 status.last_error = Some(message.clone());
                                 status.token_configured = token_ok;
                             },
@@ -1720,7 +2186,7 @@ impl McpManager {
                         status.desired_config = next.clone();
                         status.effective_config = None;
                         status.effective_listen_addr = None;
-                        status.access_mode = McpAccessMode::ReadOnly;
+                        set_status_policy_from_config(status, &tight);
                         status.last_error = Some(message.clone());
                         status.token_configured = token_ok;
                     },
@@ -1741,17 +2207,13 @@ impl McpManager {
                     "{err}；当前进程已立即撤权，并已写入重启撤权守护记录。"
                 ));
                 let token_ok = self.current_token().is_some();
-                let effective = McpConfig {
-                    access_mode: McpAccessMode::ReadOnly,
-                    ..old_config.clone()
-                };
                 let pending = match self.commit_status_or_abort(
                     "应用正在退出，已中止 MCP 配置变更",
                     |status| {
                         status.state = McpServerState::Running;
                         status.desired_config = next.clone();
-                        status.effective_config = Some(effective.clone());
-                        status.access_mode = McpAccessMode::ReadOnly;
+                        status.effective_config = Some(tight.clone());
+                        set_status_policy_from_config(status, &tight);
                         status.last_error = Some(message.clone());
                         status.token_configured = token_ok;
                     },
@@ -1766,7 +2228,63 @@ impl McpManager {
                 self.cleanup_running_on_shutdown();
                 return (Err("应用正在退出，已中止 MCP 配置变更".to_string()), None);
             }
-            self.clear_config_guard_flags(true, true).await;
+
+            // 磁盘保存成功后再开放本次新增（若有）的权限/目录。
+            if next.permissions != tight.permissions
+                || next.allowed_directories != tight.allowed_directories
+            {
+                let snapshot = McpAuthSnapshot::new_with_permissions(
+                    token,
+                    next.permissions,
+                    next.allowed_directory_paths(),
+                    current_auth.allowed_hosts.clone(),
+                )
+                .with_allowed_origins(current_auth.allowed_origins.clone());
+                if let Err(err) = ctx.replace_auth(snapshot) {
+                    let message = self
+                        .fail_with_revocation_guard(
+                            format!("热切换 MCP 权限更新失败：{err}"),
+                            |guard| {
+                                guard.permissions = guard.permissions.intersect(tight.permissions);
+                                let tight_dirs = tight.allowed_directories.clone();
+                                guard.allowed_directories = Some(match guard.allowed_directories.take()
+                                {
+                                    Some(existing) => intersect_strings(&existing, &tight_dirs),
+                                    None => tight_dirs,
+                                });
+                            },
+                        )
+                        .await;
+                    let token_ok = self.current_token().is_some();
+                    let pending = match self.commit_status_or_abort(
+                        "应用正在退出，已中止 MCP 配置变更",
+                        |status| {
+                            status.state = McpServerState::Running;
+                            status.desired_config = next.clone();
+                            status.effective_config = Some(tight.clone());
+                            set_status_policy_from_config(status, &tight);
+                            status.last_error = Some(message.clone());
+                            status.token_configured = token_ok;
+                        },
+                    ) {
+                        Ok(pending) => pending,
+                        Err(abort_err) => return (Err(abort_err), None),
+                    };
+                    return (Err(message), Some(pending));
+                }
+            }
+            {
+                let mut running = self
+                    .running
+                    .write()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if let Some(instance) = running.as_mut() {
+                    if Arc::ptr_eq(&instance.ctx, &ctx) {
+                        instance.config = next.clone();
+                    }
+                }
+            }
+            self.clear_policy_guard_for_enabled().await;
             let token_ok = self.current_token().is_some();
             let pending = match self.commit_status_or_abort(
                 "应用正在退出，已中止 MCP 配置变更",
@@ -1774,7 +2292,7 @@ impl McpManager {
                     status.state = McpServerState::Running;
                     status.desired_config = next.clone();
                     status.effective_config = Some(next.clone());
-                    status.access_mode = next.access_mode;
+                    set_status_policy_from_config(status, &next);
                     status.last_error = None;
                     status.token_configured = token_ok;
                 },
@@ -1800,7 +2318,7 @@ impl McpManager {
                     status.state = McpServerState::Running;
                     status.desired_config = next.clone();
                     status.effective_config = Some(old_config.clone());
-                    status.access_mode = old_access;
+                    set_status_policy_from_config(status, &old_config);
                     status.last_error = Some(message.clone());
                     status.token_configured = token_ok;
                 },
@@ -1816,16 +2334,26 @@ impl McpManager {
             return (Err("应用正在退出，已中止 MCP 配置变更".to_string()), None);
         }
 
-        if next.access_mode != old_access {
-            let snapshot =
-                McpAuthSnapshot::new(token, next.access_mode, current_auth.allowed_hosts.clone())
-                    .with_allowed_origins(current_auth.allowed_origins.clone());
+        if policy_changed {
+            let snapshot = McpAuthSnapshot::new_with_permissions(
+                token,
+                next.permissions,
+                next.allowed_directory_paths(),
+                current_auth.allowed_hosts.clone(),
+            )
+            .with_allowed_origins(current_auth.allowed_origins.clone());
             if let Err(err) = ctx.replace_auth(snapshot) {
+                let old_permissions = old_config.permissions;
+                let old_directories = old_config.allowed_directories.clone();
                 let message = self
                     .fail_with_revocation_guard(
                         format!("热切换 MCP 升权失败：{err}"),
                         |guard| {
-                            guard.force_read_only = true;
+                            guard.permissions = guard.permissions.intersect(old_permissions);
+                            guard.allowed_directories = Some(match guard.allowed_directories.take() {
+                                Some(existing) => intersect_strings(&existing, &old_directories),
+                                None => old_directories,
+                            });
                         },
                     )
                     .await;
@@ -1836,7 +2364,7 @@ impl McpManager {
                         status.state = McpServerState::Running;
                         status.desired_config = next.clone();
                         status.effective_config = Some(old_config.clone());
-                        status.access_mode = old_access;
+                        set_status_policy_from_config(status, &old_config);
                         status.last_error = Some(message.clone());
                         status.token_configured = token_ok;
                     },
@@ -1853,8 +2381,18 @@ impl McpManager {
                     .unwrap_or_else(|poisoned| poisoned.into_inner());
                 if let Some(instance) = running.as_mut() {
                     if Arc::ptr_eq(&instance.ctx, &ctx) {
-                        instance.config.access_mode = next.access_mode;
+                        instance.config = next.clone();
                     }
+                }
+            }
+        } else {
+            let mut running = self
+                .running
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if let Some(instance) = running.as_mut() {
+                if Arc::ptr_eq(&instance.ctx, &ctx) {
+                    instance.config = next.clone();
                 }
             }
         }
@@ -1863,7 +2401,7 @@ impl McpManager {
             self.cleanup_running_on_shutdown();
             return (Err("应用正在退出，已中止 MCP 配置变更".to_string()), None);
         }
-        self.clear_config_guard_flags(true, true).await;
+        self.clear_policy_guard_for_enabled().await;
         let token_ok = self.current_token().is_some();
         let pending = match self.commit_status_or_abort(
             "应用正在退出，已中止 MCP 配置变更",
@@ -1871,7 +2409,7 @@ impl McpManager {
                 status.state = McpServerState::Running;
                 status.desired_config = next.clone();
                 status.effective_config = Some(next.clone());
-                status.access_mode = next.access_mode;
+                set_status_policy_from_config(status, &next);
                 status.last_error = None;
                 status.token_configured = token_ok;
             },
@@ -1907,7 +2445,9 @@ impl McpManager {
         }
 
         let guard = self.guard_snapshot();
-        if guard.token_revoked_unpersisted || guard.disable_on_startup {
+        let mut guarded_desired = desired.clone();
+        apply_guard_clamps(&mut guarded_desired, &guard);
+        if guard.token_revoked_unpersisted || !guard.enabled {
             let token_ok = self.current_token().is_some();
             let diagnostic = if guard.token_revoked_unpersisted {
                 Some(self.redact(TOKEN_REVOKED_DIAGNOSTIC))
@@ -1916,12 +2456,10 @@ impl McpManager {
             };
             let Some(pending) = self.commit_status_unless_shutting_down(|status| {
                 status.state = McpServerState::Disabled;
-                status.desired_config = desired.clone();
+                status.desired_config = guarded_desired.clone();
                 status.effective_config = None;
                 status.effective_listen_addr = None;
-                if guard.force_read_only {
-                    status.access_mode = McpAccessMode::ReadOnly;
-                }
+                set_status_policy_from_config(status, &guarded_desired);
                 if diagnostic.is_some() {
                     status.last_error = diagnostic.clone();
                 }
@@ -1944,11 +2482,7 @@ impl McpManager {
                     status.desired_config = desired.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = if guard.force_read_only {
-                        McpAccessMode::ReadOnly
-                    } else {
-                        desired.access_mode
-                    };
+                    set_status_policy_from_config(status, &guarded_desired);
                     status.last_error = Some(message.clone());
                     status.token_configured = token_ok;
                 }) else {
@@ -1960,10 +2494,7 @@ impl McpManager {
             }
         };
 
-        let mut start_config = desired.clone();
-        if guard.force_read_only {
-            start_config.access_mode = McpAccessMode::ReadOnly;
-        }
+        let start_config = guarded_desired.clone();
         let bind_addr = match Self::bind_addr(&start_config) {
             Ok(addr) => addr,
             Err(err) => {
@@ -1973,7 +2504,7 @@ impl McpManager {
                     status.desired_config = desired.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = start_config.access_mode;
+                    set_status_policy_from_config(status, &start_config);
                     status.last_error = Some(message.clone());
                     status.token_configured = true;
                 }) else {
@@ -1993,7 +2524,7 @@ impl McpManager {
                     status.desired_config = desired.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = start_config.access_mode;
+                    set_status_policy_from_config(status, &start_config);
                     status.last_error = Some(message.clone());
                     status.token_configured = true;
                 }) else {
@@ -2018,7 +2549,7 @@ impl McpManager {
                     status.desired_config = desired.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = start_config.access_mode;
+                    set_status_policy_from_config(status, &start_config);
                     status.last_error = Some(message.clone());
                     status.token_configured = true;
                 }) else {
@@ -2043,7 +2574,7 @@ impl McpManager {
                     status.desired_config = desired.clone();
                     status.effective_config = None;
                     status.effective_listen_addr = None;
-                    status.access_mode = start_config.access_mode;
+                    set_status_policy_from_config(status, &start_config);
                     status.last_error = Some(message.clone());
                     status.token_configured = true;
                 }) else {
@@ -2069,7 +2600,7 @@ impl McpManager {
             status.desired_config = desired.clone();
             status.effective_config = Some(start_config.clone());
             status.effective_listen_addr = Some(local_addr.to_string());
-            status.access_mode = start_config.access_mode;
+            set_status_policy_from_config(status, &start_config);
             status.last_error = None;
             status.token_configured = true;
         }) else {
@@ -2134,12 +2665,7 @@ impl McpManager {
         };
         let replace_res = if let Some(ctx) = running_ctx {
             let current = ctx.current_auth();
-            let snapshot = McpAuthSnapshot::new(
-                new_token.clone(),
-                current.access_mode,
-                current.allowed_hosts.clone(),
-            )
-            .with_allowed_origins(current.allowed_origins.clone());
+            let snapshot = current.with_token(new_token.clone());
             let res = ctx.replace_auth(snapshot).map(|_| ());
             if res.is_err() {
                 if let Some(instance) = self.take_running() {
@@ -2281,6 +2807,8 @@ impl McpManager {
         timeout: Duration,
     ) -> (bool, Option<(McpStatusDto, u64)>) {
         let deadline = tokio::time::Instant::now() + timeout;
+        #[cfg(test)]
+        let _ = self.run_before_shutdown_seal_hook().await;
         let controls = {
             let mut seal = self
                 .seal_state
@@ -2296,6 +2824,8 @@ impl McpManager {
         for control in &controls {
             control.signal_shutdown();
         }
+        // 入口封口/停纳完成后无条件撤销活动 AI 任务，捕获封口窗口内获准创建的任务。
+        self.cancel_active_ai_jobs_after_revocation();
 
         let cancel_grace = Duration::from_millis(25).min(timeout / 4);
         let op_wait_deadline = deadline.checked_sub(cancel_grace).unwrap_or(deadline);
@@ -2324,7 +2854,8 @@ impl McpManager {
                 status.state = McpServerState::Disabled;
                 status.effective_config = None;
                 status.effective_listen_addr = None;
-                status.access_mode = status.desired_config.access_mode;
+                let desired = status.desired_config.clone();
+                set_status_policy_from_config(status, &desired);
                 status.last_error = None;
             });
             return (false, Some(pending));
@@ -2345,7 +2876,8 @@ impl McpManager {
             status.state = McpServerState::Disabled;
             status.effective_config = None;
             status.effective_listen_addr = None;
-            status.access_mode = status.desired_config.access_mode;
+            let desired = status.desired_config.clone();
+            set_status_policy_from_config(status, &desired);
             status.last_error = None;
         });
         (stopped, Some(pending))
@@ -2369,10 +2901,16 @@ impl McpManager {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ai_jobs::{
+        AiCancelReason, AiJobLimits, AiJobManager, AiJobStatus, AiLlmExecutor, AiTranslateJobInput,
+    };
+    use crate::llm::{LlmError, LlmRequest, LlmResponse};
     use crate::paths::AppPaths;
     use crate::pgs::{PgsEngineConfig, PgsJobManager, PgsLimits};
+    use crate::vault::{ResolvedLlmConfig, VaultScope};
     use serde_json::{json, Value};
     use std::collections::HashMap;
+    use tokio::sync::oneshot;
 
     fn test_context() -> (tempfile::TempDir, McpContext) {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2391,12 +2929,89 @@ mod tests {
             engine_config,
             None,
         ));
-        let ctx = McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths,
-            pgs,
-        };
+        let ctx = McpContext::for_test("1.0.0-test", paths, pgs);
         (dir, ctx)
+    }
+
+    struct PendingAiExecutor {
+        started: Arc<tokio::sync::Notify>,
+    }
+
+    impl AiLlmExecutor for PendingAiExecutor {
+        fn execute<'a>(
+            &'a self,
+            _req: LlmRequest,
+            _cancel_rx: oneshot::Receiver<()>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+            Box::pin(async move {
+                self.started.notify_one();
+                std::future::pending::<Result<LlmResponse, LlmError>>().await
+            })
+        }
+    }
+
+    fn context_with_pending_ai_jobs(
+    ) -> (
+        tempfile::TempDir,
+        McpContext,
+        Arc<AiJobManager>,
+        Arc<tokio::sync::Notify>,
+    ) {
+        let (dir, mut ctx) = test_context();
+        let started = Arc::new(tokio::sync::Notify::new());
+        let ai_jobs = Arc::new(AiJobManager::new(
+            Arc::new(PendingAiExecutor {
+                started: Arc::clone(&started),
+            }),
+            AiJobLimits {
+                max_concurrent_jobs: 1,
+                ..AiJobLimits::default()
+            },
+        ));
+        ctx.ai_jobs = Arc::clone(&ai_jobs);
+        (dir, ctx, ai_jobs, started)
+    }
+
+    fn create_pending_ai_job(ai_jobs: &Arc<AiJobManager>, srt: &str) -> String {
+        let input = AiTranslateJobInput {
+            srt: srt.to_string(),
+            ..AiTranslateJobInput::default()
+        };
+        let config = ResolvedLlmConfig {
+            scope: VaultScope::Translation,
+            profile_id: Some("profile-1".to_string()),
+            profile_name: Some("测试方案".to_string()),
+            provider_id: "custom".to_string(),
+            api_url: "https://api.example.com/v1".to_string(),
+            api_key: "sk-test-secret".to_string(),
+            model: "test-model".to_string(),
+            temperature: 0.3,
+            max_tokens: 2048,
+            send_system_prompt: true,
+            low_latency_mode: None,
+            revision: 1,
+        };
+        ai_jobs
+            .create_translate_job(input, config, None, None)
+            .expect("create ai job")
+            .job_id
+    }
+
+    async fn wait_ai_job_terminal(
+        ai_jobs: &Arc<AiJobManager>,
+        job_id: &str,
+    ) -> crate::ai_jobs::AiJobSnapshot {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            let snapshot = ai_jobs.get_job(job_id).expect("job snapshot");
+            if snapshot.status.is_terminal() {
+                return snapshot;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("等待 AI 任务终态超时：{snapshot:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
     }
 
     fn callback_recorder() -> (Arc<StdMutex<Vec<McpStatusDto>>>, McpStatusCallback) {
@@ -2444,7 +3059,8 @@ mod tests {
             enabled: true,
             bind_mode: McpBindMode::LocalOnly,
             port,
-            access_mode,
+            permissions: McpPermissions::from_legacy_access_mode(access_mode),
+            allowed_directories: Vec::new(),
         }
     }
 
@@ -2453,8 +3069,31 @@ mod tests {
             enabled: false,
             bind_mode: McpBindMode::LocalOnly,
             port,
-            access_mode,
+            permissions: McpPermissions::from_legacy_access_mode(access_mode),
+            allowed_directories: Vec::new(),
         }
+    }
+
+    fn config_with_policy(
+        port: u16,
+        enabled: bool,
+        permissions: McpPermissions,
+        allowed_directories: Vec<String>,
+    ) -> McpConfig {
+        McpConfig {
+            enabled,
+            bind_mode: McpBindMode::LocalOnly,
+            port,
+            permissions,
+            allowed_directories,
+        }
+    }
+
+    fn canonical_string(path: &Path) -> String {
+        fs::canonicalize(path)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned()
     }
 
     fn free_port() -> u16 {
@@ -2561,16 +3200,18 @@ mod tests {
         assert!(status.desired_config.enabled);
         assert_eq!(status.desired_config.bind_mode, McpBindMode::LocalOnly);
         assert_eq!(status.desired_config.port, DEFAULT_MCP_PORT_V2);
-        assert_eq!(status.desired_config.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(status.desired_config.access_mode(), McpAccessMode::ReadOnly);
         assert!(status.token_configured);
         assert_eq!(manager.get_token().unwrap().token, legacy_token);
 
         let settings = read_settings_json(&ctx);
-        assert_eq!(settings["schemaVersion"], 2);
+        assert_eq!(settings["schemaVersion"], 3);
         assert_eq!(settings["enabled"], true);
         assert_eq!(settings["bindMode"]["kind"], "local_only");
         assert_eq!(settings["port"], DEFAULT_MCP_PORT_V2);
-        assert_eq!(settings["accessMode"], "read_only");
+        assert_eq!(settings["permissions"]["localProcess"], false);
+        assert_eq!(settings["permissions"]["readInfo"], true);
+        assert_eq!(settings["allowedDirectories"], json!([]));
         assert!(settings.get("authToken").is_none());
         assert_eq!(
             std::fs::read_to_string(token_store::token_file_path(&ctx.paths.data_dir)).unwrap(),
@@ -2609,7 +3250,7 @@ mod tests {
             let status = manager.get_status();
             assert!(!status.desired_config.enabled);
             assert_eq!(status.desired_config.port, 9123);
-            assert_eq!(status.desired_config.access_mode, McpAccessMode::ReadOnly);
+            assert_eq!(status.desired_config.access_mode(), McpAccessMode::ReadOnly);
             assert!(status.token_configured);
         }
     }
@@ -2634,10 +3275,12 @@ mod tests {
         let (manager, _) = make_manager(ctx.clone());
         let status = manager.get_status();
         assert!(!status.desired_config.enabled);
-        assert_eq!(status.desired_config.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(status.desired_config.access_mode(), McpAccessMode::ReadOnly);
         let settings = read_settings_json(&ctx);
         assert_eq!(settings["enabled"], false);
-        assert_eq!(settings["accessMode"], "read_only");
+        assert_eq!(settings["permissions"]["localProcess"], false);
+        assert_eq!(settings["permissions"]["readInfo"], true);
+        assert_eq!(settings["allowedDirectories"], json!([]));
     }
 
     #[test]
@@ -2662,7 +3305,7 @@ mod tests {
             std::fs::read_to_string(token_store::token_file_path(&ctx.paths.data_dir)).unwrap(),
             existing
         );
-        assert_eq!(read_settings_json(&ctx)["schemaVersion"], 2);
+        assert_eq!(read_settings_json(&ctx)["schemaVersion"], 3);
     }
 
     #[tokio::test]
@@ -2776,6 +3419,538 @@ mod tests {
     }
 
     #[test]
+    fn fresh_install_defaults_and_v2_migration_matrix_are_conservative() {
+        // 1. 全新安装（无设置文件）：禁用、默认权限 read_info + local_process、目录为空。
+        {
+            let (_dir, ctx) = test_context();
+            let (manager, _) = make_manager(ctx);
+            let status = manager.get_status();
+            assert_eq!(status.desired_config, McpConfig::default());
+            assert!(!status.desired_config.enabled);
+            assert_eq!(
+                status.desired_config.permissions,
+                McpPermissions {
+                    read_info: true,
+                    local_process: true,
+                    ai_tools: false,
+                    file_access: false,
+                }
+            );
+            assert!(status.desired_config.allowed_directories.is_empty());
+            assert_eq!(status.allowed_directories, Vec::<String>::new());
+        }
+
+        // 2. v2 read_only 迁移：不得提升 local_process / ai_tools / file_access，目录为空。
+        {
+            let (_dir, ctx) = test_context();
+            write_legacy(
+                &ctx,
+                json!({
+                    "schemaVersion": 2,
+                    "enabled": true,
+                    "bindMode": {"kind": "local_only"},
+                    "port": 9001,
+                    "accessMode": "read_only"
+                }),
+            );
+            let (manager, _) = make_manager(ctx);
+            let status = manager.get_status();
+            assert_eq!(status.state, McpServerState::Disabled);
+            assert!(status.desired_config.enabled);
+            assert_eq!(status.desired_config.port, 9001);
+            assert_eq!(
+                status.desired_config.permissions,
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                }
+            );
+            assert!(status.desired_config.allowed_directories.is_empty());
+            assert_eq!(status.access_mode, McpAccessMode::ReadOnly);
+            assert!(status.last_error.is_none(), "{:?}", status.last_error);
+        }
+
+        // 3. v2 read_write 迁移：只开放 read_info + local_process；旧配置无法伪造 ai/file 权限或目录。
+        {
+            let (_dir, ctx) = test_context();
+            write_legacy(
+                &ctx,
+                json!({
+                    "schemaVersion": 2,
+                    "enabled": true,
+                    "bindMode": {"kind": "local_only"},
+                    "port": 9002,
+                    "accessMode": "read_write",
+                    "permissions": {
+                        "readInfo": true,
+                        "localProcess": true,
+                        "aiTools": true,
+                        "fileAccess": true
+                    },
+                    "allowedDirectories": ["/"]
+                }),
+            );
+            let (manager, _) = make_manager(ctx);
+            let status = manager.get_status();
+            assert!(status.desired_config.enabled);
+            assert_eq!(
+                status.desired_config.permissions,
+                McpPermissions {
+                    read_info: true,
+                    local_process: true,
+                    ai_tools: false,
+                    file_access: false,
+                }
+            );
+            assert!(status.desired_config.allowed_directories.is_empty());
+            assert_eq!(status.access_mode, McpAccessMode::ReadWrite);
+            assert!(status.last_error.is_none(), "{:?}", status.last_error);
+        }
+
+        // 4. 未知 schemaVersion：fail-closed（禁用 + 全部权限关闭），而非回退到宽松默认值。
+        for bad_settings in [
+            json!({
+                "schemaVersion": 99,
+                "enabled": true,
+                "port": 9003,
+                "permissions": {
+                    "readInfo": true,
+                    "localProcess": true,
+                    "aiTools": true,
+                    "fileAccess": true
+                }
+            }),
+            json!({
+                "schemaVersion": 3,
+                "enabled": true,
+                "port": 9003
+            }),
+            json!({
+                "schemaVersion": 3,
+                "enabled": true,
+                "port": 9003,
+                "permissions": {
+                    "readInfo": true,
+                    "localProcess": true,
+                    "aiTools": false,
+                    "fileAccess": false
+                },
+                "allowedDirectories": ["relative/path"]
+            }),
+        ] {
+            let (_dir, ctx) = test_context();
+            write_legacy(&ctx, bad_settings);
+            let (manager, _) = make_manager(ctx);
+            let status = manager.get_status();
+            assert_eq!(status.state, McpServerState::Failed);
+            assert!(!status.desired_config.enabled);
+            assert_eq!(status.desired_config.permissions, McpPermissions::deny_all());
+            assert!(status.desired_config.allowed_directories.is_empty());
+            assert!(status.last_error.is_some());
+        }
+
+        // 5. 损坏 JSON：同样 fail-closed。
+        {
+            let (_dir, ctx) = test_context();
+            fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+            fs::write(ctx.paths.data_dir.join(MCP_SETTINGS_FILE), b"{not-json").unwrap();
+            let (manager, _) = make_manager(ctx);
+            let status = manager.get_status();
+            assert_eq!(status.state, McpServerState::Failed);
+            assert!(!status.desired_config.enabled);
+            assert_eq!(status.desired_config.permissions, McpPermissions::deny_all());
+            assert!(status.last_error.is_some());
+        }
+    }
+
+    #[tokio::test]
+    async fn allowed_directories_validation_rejects_invalid_paths_and_normalizes_order() {
+        let (dir, ctx) = test_context();
+        let root = dir.path();
+        let alpha = root.join("allowed-alpha");
+        let beta = root.join("allowed-beta");
+        let nested = alpha.join("nested");
+        fs::create_dir_all(&nested).unwrap();
+        fs::create_dir_all(&beta).unwrap();
+        let file = root.join("not-a-dir.txt");
+        fs::write(&file, b"x").unwrap();
+
+        let alpha_canonical = canonical_string(&alpha);
+        let beta_canonical = canonical_string(&beta);
+
+        // 非法输入逐项拒绝并给出清晰原因。
+        let relative = "relative/allowed".to_string();
+        let err = validate_and_normalize_allowed_directories(&[relative]).unwrap_err();
+        assert!(err.contains("绝对路径"), "{err}");
+
+        let missing = root.join("missing-dir").to_string_lossy().into_owned();
+        let err = validate_and_normalize_allowed_directories(&[missing]).unwrap_err();
+        assert!(err.contains("不存在") || err.contains("无法访问"), "{err}");
+
+        let file_arg = file.to_string_lossy().into_owned();
+        let err = validate_and_normalize_allowed_directories(&[file_arg]).unwrap_err();
+        assert!(err.contains("不是目录"), "{err}");
+
+        #[cfg(unix)]
+        {
+            let link = root.join("allowed-link");
+            std::os::unix::fs::symlink(&alpha, &link).unwrap();
+            let err = validate_and_normalize_allowed_directories(&[
+                link.to_string_lossy().into_owned(),
+            ])
+            .unwrap_err();
+            assert!(err.contains("符号链接"), "{err}");
+
+            // 中间符号链接与尾随分隔符伪装都必须拒绝。
+            let real = root.join("real");
+            let child = real.join("child");
+            fs::create_dir_all(&child).unwrap();
+            let alias = root.join("alias");
+            std::os::unix::fs::symlink(&real, &alias).unwrap();
+
+            let alias_child = alias.join("child").to_string_lossy().into_owned();
+            let err = validate_and_normalize_allowed_directories(&[alias_child]).unwrap_err();
+            assert!(err.contains("符号链接"), "{err}");
+
+            let alias_slash = format!("{}/", alias.display());
+            let err = validate_and_normalize_allowed_directories(&[alias_slash]).unwrap_err();
+            assert!(err.contains("符号链接"), "{err}");
+
+            let accepted = validate_and_normalize_allowed_directories(&[
+                child.to_string_lossy().into_owned(),
+            ])
+            .unwrap();
+            assert_eq!(accepted, vec![canonical_string(&child)]);
+        }
+
+        let root_arg = "/".to_string();
+        let err = validate_and_normalize_allowed_directories(&[root_arg]).unwrap_err();
+        assert!(err.contains("根目录"), "{err}");
+
+        let parent_segment = nested.join("..").to_string_lossy().into_owned();
+        let err = validate_and_normalize_allowed_directories(&[parent_segment]).unwrap_err();
+        assert!(err.contains("..") || err.contains("上级目录"), "{err}");
+
+        // 规范化：canonicalize、`./` 归一、保持顺序并去重。
+        let normalized = validate_and_normalize_allowed_directories(&[
+            beta.clone().to_string_lossy().into_owned(),
+            format!("{}/", alpha.display()),
+            root.join("allowed-alpha/./").to_string_lossy().into_owned(),
+        ])
+        .unwrap();
+        assert_eq!(normalized, vec![beta_canonical.clone(), alpha_canonical.clone()]);
+
+        // apply_config 同样校验并规范化持久化。
+        let (manager, _events) = make_manager(ctx.clone());
+        let invalid = config_with_policy(
+            9123,
+            false,
+            McpPermissions::default(),
+            vec!["relative/allowed".to_string()],
+        );
+        let err = manager.apply_config(invalid).await.unwrap_err();
+        assert!(err.contains("绝对路径"), "{err}");
+
+        let accepted = config_with_policy(
+            9123,
+            false,
+            McpPermissions::default(),
+            vec![
+                beta.to_string_lossy().into_owned(),
+                alpha.to_string_lossy().into_owned(),
+                beta.to_string_lossy().into_owned(),
+            ],
+        );
+        let status = manager.apply_config(accepted).await.unwrap();
+        assert_eq!(
+            status.desired_config.allowed_directories,
+            vec![beta_canonical.clone(), alpha_canonical.clone()]
+        );
+        assert_eq!(
+            status.allowed_directories,
+            vec![beta_canonical.clone(), alpha_canonical.clone()]
+        );
+        assert_eq!(
+            read_settings_json(&ctx)["allowedDirectories"],
+            json!([beta_canonical, alpha_canonical])
+        );
+    }
+
+    #[tokio::test]
+    async fn persistent_v3_guard_captures_reduction_when_no_instance_running() {
+        let (_dir, ctx) = test_context();
+        let (manager, _events) = make_manager(ctx.clone());
+        let port = free_port();
+        *manager.persist_settings_hook.lock().unwrap() =
+            Some(fail_async_hook("模拟未运行实例降权写盘失败"));
+        let read_only = McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly);
+        let err = manager
+            .apply_config(config_with_policy(port, true, read_only, Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("模拟未运行实例降权写盘失败"), "{err}");
+
+        let guard = load_revocation_guard(&ctx.paths.data_dir);
+        assert!(guard.enabled);
+        assert_eq!(guard.permissions, read_only);
+        assert_eq!(guard.allowed_directories, Some(Vec::new()));
+        assert!(!guard.token_revoked_unpersisted);
+
+        let (restarted, _events2) = make_manager(ctx.clone());
+        let status = restarted.get_status();
+        assert!(!status.desired_config.enabled);
+        assert_eq!(status.desired_config.permissions, read_only);
+        assert_eq!(status.access_mode, McpAccessMode::ReadOnly);
+    }
+
+    #[tokio::test]
+    async fn persistent_v3_guard_captures_permission_bit_reduction_across_restart() {
+        let (_dir, ctx) = test_context();
+        let (manager, events) = make_manager(ctx.clone());
+        let token = manager.get_token().unwrap().token;
+        let port = free_port();
+        let full = McpPermissions::all();
+        let reduced = McpPermissions {
+            read_info: true,
+            local_process: true,
+            ai_tools: false,
+            file_access: true,
+        };
+        manager
+            .apply_config(config_with_policy(port, true, full, Vec::new()))
+            .await
+            .unwrap();
+
+        *manager.persist_settings_hook.lock().unwrap() =
+            Some(fail_async_hook("模拟 v3 权限位降权写盘失败"));
+        let err = manager
+            .apply_config(config_with_policy(port, true, reduced, Vec::new()))
+            .await
+            .unwrap_err();
+        assert!(err.contains("模拟 v3 权限位降权写盘失败"), "{err}");
+
+        let guard = load_revocation_guard(&ctx.paths.data_dir);
+        assert!(guard.enabled);
+        assert_eq!(guard.permissions, reduced);
+        assert_eq!(guard.allowed_directories, Some(Vec::new()));
+        assert!(!guard.token_revoked_unpersisted);
+        assert!(read_settings_json(&ctx)["permissions"]["aiTools"] == true);
+
+        assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+        let (restarted, events2) = make_manager(ctx.clone());
+        let restarted_status = restarted.get_status();
+        assert!(restarted_status.desired_config.enabled);
+        assert_eq!(restarted_status.desired_config.permissions, reduced);
+        assert!(restarted_status.desired_config.allowed_directories.is_empty());
+        let started = restarted.start_initial_if_enabled().await;
+        assert_eq!(started.state, McpServerState::Running);
+        assert_eq!(
+            started.effective_config.as_ref().unwrap().permissions,
+            reduced
+        );
+        assert!(restarted.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+        assert_statuses_do_not_leak(&events, &token);
+        assert_statuses_do_not_leak(&events2, &token);
+    }
+
+    #[tokio::test]
+    async fn persistent_v3_guard_captures_directory_removal_and_mixed_changes() {
+        for (old_dirs, new_dirs, kept) in [
+            (vec!["alpha", "beta"], vec!["alpha"], vec!["alpha"]),
+            (vec!["alpha", "beta"], vec!["alpha", "gamma"], vec!["alpha"]),
+        ] {
+            let (dir, ctx) = test_context();
+            let root = dir.path();
+            for name in ["alpha", "beta", "gamma"] {
+                fs::create_dir_all(root.join(name)).unwrap();
+            }
+            let to_strings = |names: &[&str]| {
+                names
+                    .iter()
+                    .map(|name| canonical_string(&root.join(name)))
+                    .collect::<Vec<_>>()
+            };
+            let old_paths = to_strings(&old_dirs);
+            let new_paths = to_strings(&new_dirs);
+            let kept_paths = to_strings(&kept);
+            let port = free_port();
+            let (manager, events) = make_manager(ctx.clone());
+            manager
+                .apply_config(config_with_policy(
+                    port,
+                    true,
+                    McpPermissions::all(),
+                    old_paths.clone(),
+                ))
+                .await
+                .unwrap();
+
+            *manager.persist_settings_hook.lock().unwrap() =
+                Some(fail_async_hook("模拟 v3 目录白名单写盘失败"));
+            let err = manager
+                .apply_config(config_with_policy(
+                    port,
+                    true,
+                    McpPermissions::all(),
+                    new_paths.clone(),
+                ))
+                .await
+                .unwrap_err();
+            assert!(err.contains("模拟 v3 目录白名单写盘失败"), "{err}");
+
+            let guard = load_revocation_guard(&ctx.paths.data_dir);
+            assert!(guard.enabled);
+            assert_eq!(guard.permissions, McpPermissions::all());
+            assert_eq!(guard.allowed_directories, Some(kept_paths.clone()));
+
+            let status = manager.get_status();
+            assert_eq!(status.desired_config.allowed_directories, new_paths);
+            assert_eq!(
+                status
+                    .effective_config
+                    .as_ref()
+                    .unwrap()
+                    .allowed_directories,
+                kept_paths
+            );
+
+            assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+            let (restarted, events2) = make_manager(ctx.clone());
+            let restarted_status = restarted.get_status();
+            assert_eq!(
+                restarted_status.desired_config.allowed_directories,
+                kept_paths
+            );
+            let started = restarted.start_initial_if_enabled().await;
+            assert_eq!(started.state, McpServerState::Running);
+            assert_eq!(
+                started
+                    .effective_config
+                    .as_ref()
+                    .unwrap()
+                    .allowed_directories,
+                kept_paths
+            );
+            assert!(restarted.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+            assert_statuses_do_not_leak(&events, &manager.get_token().unwrap().token);
+            assert_statuses_do_not_leak(
+                &events2,
+                &restarted.get_token().unwrap().token,
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_v2_revocation_guard_file_fails_closed_for_v3_permissions_and_dirs() {
+        for (disable_on_startup, force_read_only, token_revoked) in [
+            (false, false, false),
+            (false, true, false),
+            (true, false, true),
+        ] {
+            let (_dir, ctx) = test_context();
+            fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+            fs::write(
+                revocation_guard_path(&ctx.paths.data_dir),
+                serde_json::to_vec(&json!({
+                    "disableOnStartup": disable_on_startup,
+                    "forceReadOnly": force_read_only,
+                    "tokenRevokedUnpersisted": token_revoked
+                }))
+                .unwrap(),
+            )
+            .unwrap();
+            let guard = load_revocation_guard(&ctx.paths.data_dir);
+            assert_eq!(guard.enabled, !disable_on_startup);
+            assert_eq!(
+                guard.permissions,
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                }
+            );
+            assert_eq!(guard.allowed_directories, Some(Vec::new()));
+            assert_eq!(guard.token_revoked_unpersisted, token_revoked);
+        }
+
+        // 旧版守护文件叠加 v3 设置：只保留 read_info，目录白名单被清空。
+        let (dir, ctx) = test_context();
+        let allowed = dir.path().join("allowed");
+        fs::create_dir_all(&allowed).unwrap();
+        write_legacy(
+            &ctx,
+            json!({
+                "schemaVersion": 3,
+                "enabled": true,
+                "port": 9004,
+                "permissions": {
+                    "readInfo": true,
+                    "localProcess": true,
+                    "aiTools": true,
+                    "fileAccess": true
+                },
+                "allowedDirectories": [allowed.to_string_lossy().into_owned()]
+            }),
+        );
+        fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+        fs::write(
+            revocation_guard_path(&ctx.paths.data_dir),
+            br#"{"disableOnStartup":false,"forceReadOnly":false,"tokenRevokedUnpersisted":false}"#,
+        )
+        .unwrap();
+        let (manager, _) = make_manager(ctx);
+        let status = manager.get_status();
+        assert!(status.desired_config.enabled);
+        assert_eq!(
+            status.desired_config.permissions,
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            }
+        );
+        assert!(status.desired_config.allowed_directories.is_empty());
+    }
+
+    #[test]
+    fn mixed_revocation_guard_fails_closed() {
+        for flag in ["disableOnStartup", "forceReadOnly"] {
+            let (_dir, ctx) = test_context();
+            fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+            let mut guard_json = json!({
+                "enabled": true,
+                "permissions": {
+                    "readInfo": true,
+                    "localProcess": true,
+                    "aiTools": true,
+                    "fileAccess": true
+                },
+                "allowedDirectories": null,
+                "tokenRevokedUnpersisted": false
+            });
+            guard_json
+                .as_object_mut()
+                .unwrap()
+                .insert(flag.to_string(), json!(true));
+            fs::write(
+                revocation_guard_path(&ctx.paths.data_dir),
+                serde_json::to_vec(&guard_json).unwrap(),
+            )
+            .unwrap();
+
+            let guard = load_revocation_guard(&ctx.paths.data_dir);
+            assert_eq!(guard, McpRevocationGuard::conservative(), "flag={flag}");
+            assert!(!guard.enabled, "flag={flag}");
+            assert_eq!(guard.permissions, McpPermissions::deny_all(), "flag={flag}");
+            assert_eq!(guard.allowed_directories, Some(Vec::new()), "flag={flag}");
+        }
+    }
+
+    #[test]
     fn corrupt_or_symlink_guard_is_conservative_all_true() {
         let (_dir, ctx) = test_context();
         std::fs::create_dir_all(&ctx.paths.data_dir).unwrap();
@@ -2786,7 +3961,7 @@ mod tests {
         let (manager, _) = make_manager(ctx.clone());
         let status = manager.get_status();
         assert!(!status.desired_config.enabled);
-        assert_eq!(status.desired_config.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(status.desired_config.access_mode(), McpAccessMode::ReadOnly);
         assert!(!status.token_configured);
         assert!(manager.get_token().is_err());
 
@@ -2897,10 +4072,12 @@ mod tests {
         assert!(status.token_configured);
         assert!(status.last_error.is_none());
         let settings = read_settings_json(&ctx);
-        assert_eq!(settings["schemaVersion"], 2);
+        assert_eq!(settings["schemaVersion"], 3);
         assert_eq!(settings["enabled"], true);
         assert_eq!(settings["port"], port);
-        assert_eq!(settings["accessMode"], "read_only");
+        assert_eq!(settings["permissions"]["localProcess"], false);
+        assert_eq!(settings["permissions"]["readInfo"], true);
+        assert_eq!(settings["allowedDirectories"], json!([]));
         assert!(settings.get("authToken").is_none());
 
         let client = http_client();
@@ -3018,13 +4195,13 @@ mod tests {
         assert!(!err.contains(&token), "{err}");
 
         let guard = load_revocation_guard(&ctx.paths.data_dir);
-        assert!(guard.force_read_only);
-        assert!(!guard.disable_on_startup);
+        assert!(!guard.permissions.local_process);
+        assert!(guard.enabled);
         let status = manager.get_status();
         assert_eq!(status.state, McpServerState::Running);
         assert_eq!(status.desired_config, next);
         let expected_old_ro = McpConfig {
-            access_mode: McpAccessMode::ReadOnly,
+            permissions: McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly),
             ..read_write.clone()
         };
         assert_eq!(status.effective_config, Some(expected_old_ro));
@@ -3036,7 +4213,8 @@ mod tests {
         // 预绑定失败前尚未写配置，因此磁盘仍为旧 RW，但守护已强制只读。
         let settings = read_settings_json(&ctx);
         assert_eq!(settings["port"], old_port);
-        assert_eq!(settings["accessMode"], "read_write");
+        assert_eq!(settings["permissions"]["localProcess"], true);
+        assert_eq!(settings["permissions"]["readInfo"], true);
 
         assert_eq!(
             health_request(&client, old_port).await.status(),
@@ -3052,7 +4230,7 @@ mod tests {
         let started = restarted.start_initial_if_enabled().await;
         assert_eq!(started.state, McpServerState::Running);
         assert_eq!(
-            started.effective_config.as_ref().unwrap().access_mode,
+            started.effective_config.as_ref().unwrap().access_mode(),
             McpAccessMode::ReadOnly
         );
         let restarted_token = restarted.get_token().unwrap().token;
@@ -3094,7 +4272,7 @@ mod tests {
         );
         let ctx_after = manager.running_ctx().expect("应存在运行实例");
         assert!(Arc::ptr_eq(&ctx_before, &ctx_after), "热降权不得重建实例");
-        assert_eq!(read_settings_json(&ctx)["accessMode"], "read_only");
+        assert_eq!(read_settings_json(&ctx)["permissions"]["localProcess"], false);
         assert_eq!(
             health_request(&client, port).await.status(),
             reqwest::StatusCode::OK
@@ -3122,8 +4300,8 @@ mod tests {
         assert!(err.contains("模拟同地址降权写盘失败"), "{err}");
         assert!(!err.contains(&token), "{err}");
         let guard = load_revocation_guard(&ctx.paths.data_dir);
-        assert!(guard.force_read_only);
-        assert!(!guard.disable_on_startup);
+        assert!(!guard.permissions.local_process);
+        assert!(guard.enabled);
 
         let status = manager.get_status();
         assert_eq!(status.state, McpServerState::Running);
@@ -3131,21 +4309,21 @@ mod tests {
         assert_eq!(status.access_mode, McpAccessMode::ReadOnly);
         let effective = status.effective_config.as_ref().unwrap();
         assert_eq!(effective.port, port);
-        assert_eq!(effective.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(effective.access_mode(), McpAccessMode::ReadOnly);
         let ctx_after = manager.running_ctx().expect("应存在运行实例");
         assert!(Arc::ptr_eq(&ctx_before, &ctx_after));
         let client = http_client();
         let blocked = call_tool(&client, port, &token, "subtitle_pgs_create_job").await;
         assert_readonly_denied(&blocked);
         // 配置写盘失败保留旧磁盘内容，但守护记录阻止重启后恢复写权限。
-        assert_eq!(read_settings_json(&ctx)["accessMode"], "read_write");
+        assert_eq!(read_settings_json(&ctx)["permissions"]["localProcess"], true);
 
         assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
         let (restarted, events2) = make_manager(ctx.clone());
         let started = restarted.start_initial_if_enabled().await;
         assert_eq!(started.state, McpServerState::Running);
         assert_eq!(
-            started.effective_config.as_ref().unwrap().access_mode,
+            started.effective_config.as_ref().unwrap().access_mode(),
             McpAccessMode::ReadOnly
         );
         let restarted_token = restarted.get_token().unwrap().token;
@@ -3313,7 +4491,7 @@ mod tests {
         assert!(err.contains("模拟停用配置写盘失败"), "{err}");
         assert!(!err.contains(&token), "{err}");
         let guard = load_revocation_guard(&ctx.paths.data_dir);
-        assert!(guard.disable_on_startup);
+        assert!(!guard.enabled);
         let status = manager.get_status();
         assert_eq!(status.state, McpServerState::Disabled);
         assert_eq!(status.desired_config, disabled);
@@ -3515,21 +4693,21 @@ mod tests {
         apply_task.abort();
         let _ = apply_task.await;
 
-        assert_eq!(read_settings_json(&ctx)["accessMode"], "read_write");
-        assert!(load_revocation_guard(&ctx.paths.data_dir).force_read_only);
+        assert_eq!(read_settings_json(&ctx)["permissions"]["localProcess"], true);
+        assert!(!load_revocation_guard(&ctx.paths.data_dir).permissions.local_process);
         assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
 
         let (restarted, events2) = make_manager(ctx.clone());
         let restarted_status = restarted.get_status();
         assert_eq!(
-            restarted_status.desired_config.access_mode,
+            restarted_status.desired_config.access_mode(),
             McpAccessMode::ReadOnly
         );
         assert_eq!(restarted_status.access_mode, McpAccessMode::ReadOnly);
         let started = restarted.start_initial_if_enabled().await;
         assert_eq!(started.state, McpServerState::Running);
         assert_eq!(
-            started.effective_config.as_ref().unwrap().access_mode,
+            started.effective_config.as_ref().unwrap().access_mode(),
             McpAccessMode::ReadOnly
         );
         let client = http_client();
@@ -3616,7 +4794,7 @@ mod tests {
         let valid_disk_token = valid_token("valid-disk-token-0000000000000");
         token_store::write_token_atomic(&ctx2.paths.data_dir, &valid_disk_token).unwrap();
         let port = free_port();
-        let persisted_v2 = PersistedSettingsV2 {
+        let persisted_v2 = PersistedSettingsV3 {
             schema_version: MCP_SETTINGS_SCHEMA_VERSION,
             config: enabled_config(port, McpAccessMode::ReadWrite),
         };
@@ -3909,7 +5087,7 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.contains("模拟降权落盘失败"), "{err}");
-        assert!(load_revocation_guard(&ctx.paths.data_dir).force_read_only);
+        assert!(!load_revocation_guard(&ctx.paths.data_dir).permissions.local_process);
 
         // 2. 再保存 enabled=false, access_mode=ReadWrite 成功 ->
         //    disable_on_startup 应清除为 false，但未提交的 force_read_only 必须保持为 true！
@@ -3917,8 +5095,8 @@ mod tests {
         let status = manager.apply_config(disabled_rw.clone()).await.unwrap();
         assert_eq!(status.state, McpServerState::Disabled);
         let guard = load_revocation_guard(&ctx.paths.data_dir);
-        assert!(!guard.disable_on_startup);
-        assert!(guard.force_read_only);
+        assert!(guard.enabled);
+        assert!(!guard.permissions.local_process);
         assert!(!guard.token_revoked_unpersisted);
 
         assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
@@ -3928,7 +5106,7 @@ mod tests {
         let restarted_status = restarted.get_status();
         assert!(!restarted_status.desired_config.enabled);
         assert_eq!(
-            restarted_status.desired_config.access_mode,
+            restarted_status.desired_config.access_mode(),
             McpAccessMode::ReadOnly
         );
         assert_eq!(restarted_status.access_mode, McpAccessMode::ReadOnly);
@@ -3950,8 +5128,9 @@ mod tests {
         save_revocation_guard(
             &ctx.paths.data_dir,
             &McpRevocationGuard {
-                disable_on_startup: true,
-                force_read_only: false,
+                enabled: false,
+                permissions: McpPermissions::all(),
+                allowed_directories: None,
                 token_revoked_unpersisted: false,
             },
         )
@@ -4182,5 +5361,371 @@ mod tests {
                 assert_eq!(std::fs::read(&outside_guard).unwrap(), sentinel);
             }
         }
+    }
+    #[tokio::test]
+    async fn apply_config_revoking_ai_tools_cancels_active_ai_jobs() {
+        let (_dir, ctx, ai_jobs, started) = context_with_pending_ai_jobs();
+        let (manager, _events) = make_manager(ctx);
+        let port = free_port();
+        manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        let job_id = create_pending_ai_job(
+            &ai_jobs,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("AI 任务应开始执行");
+        assert_eq!(
+            ai_jobs.get_job(&job_id).unwrap().status,
+            AiJobStatus::Running
+        );
+
+        let mut next_permissions = McpPermissions::all();
+        next_permissions.ai_tools = false;
+        let status = manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                next_permissions,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.state, McpServerState::Running);
+
+        let cancelled = wait_ai_job_terminal(&ai_jobs, &job_id).await;
+        assert_eq!(cancelled.status, AiJobStatus::Cancelled);
+        assert_eq!(
+            cancelled.error.as_deref(),
+            Some(AiCancelReason::PermissionRevoked.public_message())
+        );
+        assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+    }
+
+    #[tokio::test]
+    async fn disabling_mcp_cancels_active_ai_jobs_even_when_ai_tools_stays_enabled() {
+        let (_dir, ctx, ai_jobs, started) = context_with_pending_ai_jobs();
+        let (manager, _events) = make_manager(ctx);
+        let port = free_port();
+        manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        let job_id = create_pending_ai_job(
+            &ai_jobs,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("AI 任务应开始执行");
+        assert_eq!(
+            ai_jobs.get_job(&job_id).unwrap().status,
+            AiJobStatus::Running
+        );
+
+        // 停用 MCP，但保留 ai_tools 权限位：仍必须撤销活动 AI 任务。
+        let status = manager
+            .apply_config(config_with_policy(
+                port,
+                false,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(status.state, McpServerState::Disabled);
+
+        let cancelled = wait_ai_job_terminal(&ai_jobs, &job_id).await;
+        assert_eq!(cancelled.status, AiJobStatus::Cancelled);
+        assert_eq!(
+            cancelled.error.as_deref(),
+            Some(AiCancelReason::PermissionRevoked.public_message())
+        );
+    }
+
+    #[tokio::test]
+    async fn guard_write_window_ai_jobs_are_cancelled_after_auth_snapshot_seal() {
+        let (_dir, ctx, ai_jobs, started) = context_with_pending_ai_jobs();
+        let (manager, _events) = make_manager(ctx);
+        let manager = Arc::new(manager);
+        let port = free_port();
+        manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        let first_job = create_pending_ai_job(
+            &ai_jobs,
+            "1\n00:00:01,000 --> 00:00:02,000\nFirst\n",
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("首个 AI 任务应开始执行");
+        assert_eq!(
+            ai_jobs.get_job(&first_job).unwrap().status,
+            AiJobStatus::Running
+        );
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *manager.guard_write_hook.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+        }));
+
+        let mut next_permissions = McpPermissions::all();
+        next_permissions.ai_tools = false;
+        let manager_task = Arc::clone(&manager);
+        let apply = tokio::spawn(async move {
+            manager_task
+                .apply_config(config_with_policy(
+                    port,
+                    true,
+                    next_permissions,
+                    Vec::new(),
+                ))
+                .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("应进入守护记录写盘窗口")
+            .expect("entered");
+        // 写盘窗口内旧鉴权快照仍为 ai_tools=true，此时再创建的任务也必须被最终撤销。
+        let second_job = create_pending_ai_job(&ai_jobs, "1\n00:00:03,000 --> 00:00:04,000\nSecond\n");
+        assert_eq!(
+            ai_jobs.get_job(&first_job).unwrap().status,
+            AiJobStatus::Running,
+            "封口之前不应提前取消活动任务"
+        );
+        assert_eq!(
+            ai_jobs.get_job(&second_job).unwrap().status,
+            AiJobStatus::Queued
+        );
+
+        let _ = release_tx.send(());
+        let status = tokio::time::timeout(Duration::from_secs(3), apply)
+            .await
+            .expect("apply_config 应在释放后完成")
+            .expect("join")
+            .unwrap();
+        assert_eq!(status.state, McpServerState::Running);
+
+        for job_id in [&first_job, &second_job] {
+            let cancelled = wait_ai_job_terminal(&ai_jobs, job_id).await;
+            assert_eq!(cancelled.status, AiJobStatus::Cancelled);
+            assert_eq!(
+                cancelled.error.as_deref(),
+                Some(AiCancelReason::PermissionRevoked.public_message())
+            );
+        }
+        assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_ai_jobs_when_effective_ai_tools_enabled() {
+        let (_dir, ctx, ai_jobs, started) = context_with_pending_ai_jobs();
+        let (manager, _events) = make_manager(ctx);
+        let port = free_port();
+        manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+
+        let job_id = create_pending_ai_job(
+            &ai_jobs,
+            "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+        );
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("AI 任务应开始执行");
+
+        assert!(manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await);
+        let cancelled = wait_ai_job_terminal(&ai_jobs, &job_id).await;
+        assert_eq!(cancelled.status, AiJobStatus::Cancelled);
+        assert_eq!(
+            cancelled.error.as_deref(),
+            Some(AiCancelReason::PermissionRevoked.public_message())
+        );
+        assert!(!ai_jobs.is_shutting_down());
+    }
+
+    #[tokio::test]
+    async fn shutdown_cancels_active_ai_jobs_admitted_during_preseal_window() {
+        let (_dir, ctx, ai_jobs, started) = context_with_pending_ai_jobs();
+        ctx.vault
+            .migrate_from_frontend(crate::vault::VaultMigrationPayload {
+                active_translation_profile_id: "p1".to_string(),
+                translation_profiles: vec![crate::vault::VaultLlmProfile {
+                    id: "p1".to_string(),
+                    name: "测试方案".to_string(),
+                    config: crate::vault::VaultLlmConfig {
+                        provider_id: "custom".to_string(),
+                        api_url: "https://api.example.com/v1/chat/completions".to_string(),
+                        api_key: "sk-test".to_string(),
+                        model: "test-model".to_string(),
+                        temperature: 0.3,
+                        max_tokens: 2048,
+                        send_system_prompt: true,
+                        low_latency_mode: None,
+                    },
+                }],
+                cleaner_config: crate::vault::VaultLlmConfig::default(),
+            })
+            .expect("seed vault");
+
+        let (manager, _events) = make_manager(ctx.clone());
+        let manager = Arc::new(manager);
+        let port = free_port();
+        let mut start_permissions = McpPermissions::all();
+        start_permissions.ai_tools = false;
+        manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                start_permissions,
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        let token = manager.get_token().unwrap().token;
+
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = oneshot::channel();
+        *manager.before_shutdown_seal_hook.lock().unwrap() = Some(Box::new(move || {
+            Box::pin(async move {
+                let _ = entered_tx.send(());
+                let _ = release_rx.await;
+                Ok(())
+            })
+        }));
+
+        let shutdown_manager = Arc::clone(&manager);
+        let shutdown_task = tokio::spawn(async move {
+            shutdown_manager.shutdown_and_wait(MCP_SHUTDOWN_TIMEOUT).await
+        });
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("shutdown 应停在封口前钩子")
+            .expect("entered");
+
+        // 封口前窗口：并发放开 ai_tools 并通过 MCP 提交一个挂起的 AI 任务。
+        let enabled_status = manager
+            .apply_config(config_with_policy(
+                port,
+                true,
+                McpPermissions::all(),
+                Vec::new(),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(enabled_status.state, McpServerState::Running);
+        assert!(enabled_status.permissions.ai_tools);
+
+        let sample_srt = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let client = http_client();
+        let response = post_mcp(
+            &client,
+            port,
+            &token,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_ai_create_translate_job",
+                    "arguments": {"srt": sample_srt}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        let body: Value = response.json().await.unwrap();
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let created: Value = serde_json::from_str(
+            body["result"]["content"][0]["text"]
+                .as_str()
+                .expect("create job text"),
+        )
+        .expect("create job json");
+        let job_id = created["jobId"].as_str().expect("jobId").to_string();
+        tokio::time::timeout(Duration::from_secs(2), started.notified())
+            .await
+            .expect("AI 任务应开始执行");
+        assert_eq!(
+            ai_jobs.get_job(&job_id).unwrap().status,
+            AiJobStatus::Running
+        );
+
+        let _ = release_tx.send(());
+        let stopped = tokio::time::timeout(Duration::from_secs(3), shutdown_task)
+            .await
+            .expect("shutdown 应在释放后完成")
+            .unwrap();
+        assert!(stopped);
+
+        let cancelled = wait_ai_job_terminal(&ai_jobs, &job_id).await;
+        assert_eq!(cancelled.status, AiJobStatus::Cancelled);
+        assert_eq!(
+            cancelled.error.as_deref(),
+            Some(AiCancelReason::PermissionRevoked.public_message())
+        );
+
+        // 封口后的 MCP 再次准入必须被拒绝。
+        let post_seal = client
+            .post(format!("http://127.0.0.1:{port}/mcp"))
+            .header("content-type", "application/json")
+            .header("accept", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(
+                serde_json::to_vec(&json!({
+                    "jsonrpc": "2.0",
+                    "id": 2,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_ai_create_translate_job",
+                        "arguments": {"srt": sample_srt}
+                    }
+                }))
+                .unwrap(),
+            )
+            .send()
+            .await;
+        assert!(
+            match post_seal {
+                Ok(response) => !response.status().is_success(),
+                Err(_) => true,
+            },
+            "封口后 MCP 准入必须被拒绝"
+        );
+        assert!(!ai_jobs.is_shutting_down());
     }
 }

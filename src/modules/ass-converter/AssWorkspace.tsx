@@ -31,7 +31,6 @@ import {
 } from './assEngine';
 import {
   ASS_PRESETS,
-  ASS_SETTINGS_STORAGE_KEY,
   AssConversionConfig,
   AssLineStyle,
   AssPresetId,
@@ -39,6 +38,7 @@ import {
   createDefaultAssConfig,
   getRecommendedFontHint,
   loadAssSettingsSnapshot,
+  saveAssSettingsSnapshot,
 } from './presets';
 import {
   ensureServerFontLoadedWithResult,
@@ -86,8 +86,6 @@ interface ImportedAssFile {
   cues: AssCue[];
   error: string | null;
 }
-
-const STORAGE_KEY = ASS_SETTINGS_STORAGE_KEY;
 
 const DEMO_BILINGUAL_SRT = `1
 00:00:05,000 --> 00:00:09,000
@@ -973,18 +971,11 @@ export function AssWorkspace() {
 
   const persistConfig = useCallback(
     (nextConfig: AssConversionConfig, nextPreset: AssPresetId) => {
-      try {
-        window.localStorage.setItem(
-          STORAGE_KEY,
-          JSON.stringify({
-            activePreset: nextPreset,
-            style: nextConfig.style,
-            lyric: nextConfig.lyric,
-          }),
-        );
-      } catch {
-        // ignore
-      }
+      saveAssSettingsSnapshot({
+        activePreset: nextPreset,
+        style: nextConfig.style,
+        lyric: nextConfig.lyric,
+      });
     },
     [],
   );

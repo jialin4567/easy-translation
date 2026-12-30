@@ -1,4 +1,4 @@
-//! MCP JSON-RPC 2.0 协议与字幕大师 11 个核心工具。
+//! MCP JSON-RPC 2.0 协议与字幕大师核心工具。
 //!
 //! 服务实现 MCP Streamable HTTP `2025-06-18`，并兼容协商 `2025-03-26`。
 //! 仅依赖既有 `serde_json` / 业务模块，不引入额外 crate。
@@ -8,15 +8,19 @@ use std::fs::OpenOptions;
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant as StdInstant};
 
 use serde::Serialize;
 use serde_json::{json, Map, Value};
-use tokio::sync::{watch, Notify, Semaphore};
+use tokio::sync::{oneshot, watch, Notify, Semaphore};
 use tokio::time::Instant as TokioInstant;
 
+use crate::ai_jobs::{
+    AiCancelResult, AiJobKind, AiJobResultData, AiJobResultLookup, AiReviewJobInput,
+    AiTranslateJobInput, AiTranslateOutputMode, AiTranslateResult,
+};
 use crate::fonts::list_app_fonts;
 use crate::pgs::normalize::{
     extract_ass_fonts, find_ass_sections, normalize_style_colors, sanitize_base_name,
@@ -25,8 +29,18 @@ use crate::pgs::normalize::{
 use crate::pgs::types::{PgsEngineId, PgsFps, PgsJobInput, PgsResolution};
 use crate::pgs::{PgsCancelResult, SupReadResult};
 use crate::subtitle::{clean_srt, srt_to_ass, CleanSrtOptions, SrtToAssOptions};
+use crate::vault::VaultScope;
+use crate::subtitle_ops::{
+    adjust_srt_timeline, derive_bilingual_subtitles, validate_srt_timeline, AdjustTimelineOptions,
+    BilingualFormat, BilingualMode, BilingualOrder, BilingualVariantSpec, DeriveBilingualInput,
+    FpsRational, NegativeTimePolicy,
+};
 
-use super::types::{McpAccessMode, McpAuthSnapshot, McpToolCatalogItem};
+use super::fs_policy;
+use super::types::{
+    AuthorizationRequirements, McpAccessMode, McpAuthSnapshot, McpPermissionTier, McpPermissions,
+    McpPolicySnapshot, McpToolCatalogItem,
+};
 use super::McpContext;
 
 /// 服务默认实现并优先协商的 MCP Streamable HTTP 协议版本。
@@ -59,6 +73,8 @@ const MAX_EXPORT_FILE_NAME_BYTES: usize = 200;
 pub const MAX_JSONRPC_BATCH_ITEMS: usize = 32;
 /// 单次 HTTP 响应序列化后的字节上限（16 MiB）。
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// `subtitle_ai_get_job_result` 单次内联返回的序列化 JSON 字节上限。
+pub const MAX_AI_RESULT_INLINE_BYTES: usize = 8 * 1024 * 1024;
 /// 阻塞型同步工具与大包解析并发额度上限。
 pub const MAX_BLOCKING_TASKS: usize = 8;
 /// 超过该请求体或 ASS 字节数时，将 JSON 解析/校验卸载到有界阻塞池。
@@ -293,15 +309,33 @@ pub(crate) enum SideEffectReject {
     Commit(String),
 }
 
+pub(crate) trait IntoAuthorizationRequirements {
+    fn into_requirements(self) -> AuthorizationRequirements;
+}
+
+impl IntoAuthorizationRequirements for AuthorizationRequirements {
+    fn into_requirements(self) -> Self {
+        self
+    }
+}
+
+impl IntoAuthorizationRequirements for McpAccessMode {
+    fn into_requirements(self) -> AuthorizationRequirements {
+        match self {
+            McpAccessMode::ReadWrite => AuthorizationRequirements::local_process(),
+            McpAccessMode::ReadOnly => AuthorizationRequirements::read_info(),
+        }
+    }
+}
+
 struct AuthGateState {
     accepting: bool,
-    generation: u64,
-    access_mode: McpAccessMode,
+    policy: McpPolicySnapshot,
     snapshot: Option<Arc<McpAuthSnapshot>>,
     generation_cancel: CancelSource,
 }
 
-/// 鉴权代次/权限模式与写操作准入的原子闸门。
+/// 鉴权代次/策略权限与写操作准入的原子闸门。
 ///
 /// 所有状态判定都在同一个极短的标准库互斥锁内完成：撤销代次会切换
 /// `generation_cancel` 并取消旧代次；写操作准入则在持锁期间完成授权复核与
@@ -318,13 +352,21 @@ impl AuthAdmissionGate {
         generation: u64,
         access_mode: McpAccessMode,
     ) -> Self {
+        let policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(access_mode),
+            Vec::new(),
+            generation.max(1),
+        );
+        Self::new_with_policy(root_cancel, policy)
+    }
+
+    pub(crate) fn new_with_policy(root_cancel: CancelSource, policy: McpPolicySnapshot) -> Self {
         let generation_cancel = root_cancel.new_child();
         Self {
             root_cancel,
             state: Mutex::new(AuthGateState {
                 accepting: true,
-                generation,
-                access_mode,
+                policy,
                 snapshot: None,
                 generation_cancel,
             }),
@@ -335,13 +377,13 @@ impl AuthAdmissionGate {
         root_cancel: CancelSource,
         snapshot: Arc<McpAuthSnapshot>,
     ) -> Self {
+        let policy = snapshot.policy();
         let generation_cancel = root_cancel.new_child();
         Self {
             root_cancel,
             state: Mutex::new(AuthGateState {
                 accepting: true,
-                generation: snapshot.generation,
-                access_mode: snapshot.access_mode,
+                policy,
                 snapshot: Some(snapshot),
                 generation_cancel,
             }),
@@ -358,6 +400,10 @@ impl AuthAdmissionGate {
         self.lock_state().snapshot.clone()
     }
 
+    pub(crate) fn current_policy(&self) -> McpPolicySnapshot {
+        self.lock_state().policy.clone()
+    }
+
     pub(crate) fn replace_auth_snapshot(
         &self,
         mut next: McpAuthSnapshot,
@@ -365,13 +411,13 @@ impl AuthAdmissionGate {
         let (published, old_cancel) = {
             let mut guard = self.lock_state();
             let next_generation = guard
+                .policy
                 .generation
                 .checked_add(1)
                 .ok_or_else(|| "MCP auth generation exhausted".to_string())?;
             next.generation = next_generation;
             let published = Arc::new(next);
-            guard.generation = published.generation;
-            guard.access_mode = published.access_mode;
+            guard.policy = published.policy();
             guard.snapshot = Some(Arc::clone(&published));
             let fresh = self.root_cancel.new_child();
             let old_cancel = std::mem::replace(&mut guard.generation_cancel, fresh);
@@ -387,23 +433,44 @@ impl AuthAdmissionGate {
         fixed_generation: u64,
         fixed_access_mode: McpAccessMode,
     ) -> Result<CancelSource, AdmissionReject> {
-        self.admit_request_with_snapshot(fixed_generation, fixed_access_mode)
+        let fixed_policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(fixed_access_mode),
+            Vec::new(),
+            fixed_generation.max(1),
+        );
+        self.admit_request_with_policy(fixed_generation, &fixed_policy)
             .map_err(|(reject, _)| reject)
     }
 
+    #[allow(dead_code)]
     pub(crate) fn admit_request_with_snapshot(
         &self,
         fixed_generation: u64,
         fixed_access_mode: McpAccessMode,
     ) -> Result<CancelSource, (AdmissionReject, Option<Arc<McpAuthSnapshot>>)> {
+        let fixed_policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(fixed_access_mode),
+            Vec::new(),
+            fixed_generation.max(1),
+        );
+        self.admit_request_with_policy(fixed_generation, &fixed_policy)
+    }
+
+    pub(crate) fn admit_request_with_policy(
+        &self,
+        fixed_generation: u64,
+        fixed_policy: &McpPolicySnapshot,
+    ) -> Result<CancelSource, (AdmissionReject, Option<Arc<McpAuthSnapshot>>)> {
         let guard = self.lock_state();
         if !guard.accepting {
             return Err((AdmissionReject::Stopped, guard.snapshot.clone()));
         }
-        if guard.generation != fixed_generation {
+        if guard.policy.generation != fixed_generation {
             return Err((AdmissionReject::GenerationMismatch, guard.snapshot.clone()));
         }
-        if guard.access_mode != fixed_access_mode {
+        if guard.policy.permissions != fixed_policy.permissions
+            || guard.policy.allowed_directories != fixed_policy.allowed_directories
+        {
             return Err((AdmissionReject::AccessModeMismatch, guard.snapshot.clone()));
         }
         Ok(guard.generation_cancel.new_child())
@@ -411,10 +478,19 @@ impl AuthAdmissionGate {
 
     #[allow(dead_code)]
     pub(crate) fn advance_auth(&self, new_generation: u64, new_access_mode: McpAccessMode) {
+        let new_policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(new_access_mode),
+            Vec::new(),
+            new_generation.max(1),
+        );
+        self.advance_policy(new_policy);
+    }
+
+    #[allow(dead_code)]
+    pub(crate) fn advance_policy(&self, new_policy: McpPolicySnapshot) {
         let old_cancel = {
             let mut guard = self.lock_state();
-            guard.generation = new_generation;
-            guard.access_mode = new_access_mode;
+            guard.policy = new_policy;
             let fresh = self.root_cancel.new_child();
             std::mem::replace(&mut guard.generation_cancel, fresh)
         };
@@ -426,13 +502,16 @@ impl AuthAdmissionGate {
         guard.accepting = false;
     }
 
-    fn status_for(
+    fn status_for_policy(
         &self,
         fixed_generation: u64,
-        fixed_access_mode: McpAccessMode,
+        fixed_policy: &McpPolicySnapshot,
     ) -> AuthGateStatus {
         let guard = self.lock_state();
-        if guard.generation != fixed_generation || guard.access_mode != fixed_access_mode {
+        if guard.policy.generation != fixed_generation
+            || guard.policy.permissions != fixed_policy.permissions
+            || guard.policy.allowed_directories != fixed_policy.allowed_directories
+        {
             AuthGateStatus::Revoked
         } else if !guard.accepting {
             AuthGateStatus::ShuttingDown
@@ -441,28 +520,37 @@ impl AuthAdmissionGate {
         }
     }
 
-    pub(crate) fn try_admit_side_effect<'a>(
+    #[allow(dead_code)]
+    fn status_for(&self, fixed_generation: u64, fixed_access_mode: McpAccessMode) -> AuthGateStatus {
+        let policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(fixed_access_mode),
+            Vec::new(),
+            fixed_generation.max(1),
+        );
+        self.status_for_policy(fixed_generation, &policy)
+    }
+
+    pub(crate) fn try_admit_side_effect<'a, R: IntoAuthorizationRequirements>(
         &self,
         fixed_generation: u64,
-        required_access: McpAccessMode,
+        required: R,
         req_cancel: &CancelSource,
         deadline: TokioInstant,
         commit_gate: Option<&'a CommitGate>,
     ) -> Result<Option<CommitGuard<'a>>, SideEffectReject> {
+        let requirements = required.into_requirements();
         let guard = self.lock_state();
-        if !guard.accepting || guard.generation != fixed_generation {
+        if !guard.accepting || guard.policy.generation != fixed_generation {
             return Err(SideEffectReject::Unauthorized);
         }
-        if required_access == McpAccessMode::ReadWrite
-            && guard.access_mode != McpAccessMode::ReadWrite
-        {
+        if !guard.policy.satisfies(&requirements) {
             return Err(SideEffectReject::Unauthorized);
-        }
-        if req_cancel.is_cancelled() {
-            return Err(SideEffectReject::Cancelled);
         }
         if TokioInstant::now() >= deadline {
             return Err(SideEffectReject::Timeout);
+        }
+        if req_cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
         }
         match commit_gate {
             Some(gate) => match gate.try_begin_commit_tokio(deadline) {
@@ -474,6 +562,41 @@ impl AuthAdmissionGate {
             },
             None => Ok(None),
         }
+    }
+
+    /// 在同一闸门互斥锁内完成授权复核并执行不可逆的快速提交闭包。
+    ///
+    /// `replace_auth_snapshot` / `advance_*` 与提交闭包竞争同一把锁：撤销先持锁则
+    /// 闭包不会执行并返回未授权（暂存文件由调用方 guard 清理）；提交先持锁则完整
+    /// 执行闭包并返回真实结果。闭包内只能做极快的最终发布或内存状态变更，严禁慢 I/O。
+    pub(crate) fn execute_authorized_commit<T, F>(
+        &self,
+        fixed_generation: u64,
+        required: &AuthorizationRequirements,
+        req_cancel: &CancelSource,
+        deadline: TokioInstant,
+        commit: F,
+    ) -> Result<T, SideEffectReject>
+    where
+        F: FnOnce() -> T,
+    {
+        let guard = self.lock_state();
+        if !guard.accepting || guard.policy.generation != fixed_generation {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if !guard.policy.satisfies(required) {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if TokioInstant::now() >= deadline {
+            return Err(SideEffectReject::Timeout);
+        }
+        if req_cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
+        }
+        // `guard` 必须存活到 `commit()` 返回之后，确保授权复核与提交原子串行。
+        let result = commit();
+        drop(guard);
+        Ok(result)
     }
 }
 
@@ -617,11 +740,22 @@ pub(crate) struct DispatchControl {
     pub(crate) cancel: CancelSource,
     pub(crate) deadline: TokioInstant,
     pub(crate) auth_gate: Option<Arc<AuthAdmissionGate>>,
+    /// 直调路径（`auth_gate: None`）的提交互斥锁：最终发布 + `written` 回执记录
+    /// 与超时/中止后的进度快照共享同一把锁，保证已发布文件不会被漏报。
+    pub(crate) direct_commit_lock: Arc<Mutex<()>>,
     pub(crate) fixed_generation: u64,
-    pub(crate) fixed_access_mode: McpAccessMode,
+    pub(crate) fixed_policy: McpPolicySnapshot,
     pub(crate) protocol_version: McpProtocolVersion,
     #[cfg(test)]
     pub(crate) blocking_permits_wait_hook: Option<Arc<Notify>>,
+    #[cfg(test)]
+    pub(crate) before_commit_lock_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) after_export_publish_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_publish_receipt_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    #[cfg(test)]
+    pub(crate) before_cancel_cleanup_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
 impl DispatchControl {
@@ -635,15 +769,24 @@ impl DispatchControl {
             cancel,
             deadline: TokioInstant::now() + timeout,
             auth_gate: None,
+            direct_commit_lock: Arc::new(Mutex::new(())),
             fixed_generation: 1,
-            fixed_access_mode: McpAccessMode::ReadWrite,
+            fixed_policy: McpPolicySnapshot::new(McpPermissions::all(), Vec::new(), 1),
             protocol_version: McpProtocolVersion::V2025_03_26,
             #[cfg(test)]
             blocking_permits_wait_hook: None,
+            #[cfg(test)]
+            before_commit_lock_hook: None,
+            #[cfg(test)]
+            after_export_publish_hook: None,
+            #[cfg(test)]
+            before_publish_receipt_hook: None,
+            #[cfg(test)]
+            before_cancel_cleanup_hook: None,
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code, clippy::too_many_arguments)]
     pub(crate) fn new_with_auth(
         blocking_permits: Arc<Semaphore>,
         cancel: CancelSource,
@@ -653,19 +796,62 @@ impl DispatchControl {
         fixed_access_mode: McpAccessMode,
         protocol_version: McpProtocolVersion,
     ) -> Self {
+        let fixed_policy = McpPolicySnapshot::new(
+            McpPermissions::from_legacy_access_mode(fixed_access_mode),
+            Vec::new(),
+            fixed_generation.max(1),
+        );
+        Self::new_with_policy(
+            blocking_permits,
+            cancel,
+            timeout,
+            auth_gate,
+            fixed_generation,
+            fixed_policy,
+            protocol_version,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_policy(
+        blocking_permits: Arc<Semaphore>,
+        cancel: CancelSource,
+        timeout: Duration,
+        auth_gate: Arc<AuthAdmissionGate>,
+        fixed_generation: u64,
+        fixed_policy: McpPolicySnapshot,
+        protocol_version: McpProtocolVersion,
+    ) -> Self {
         Self {
             blocking_permits,
             cancel,
             deadline: TokioInstant::now() + timeout,
             auth_gate: Some(auth_gate),
+            direct_commit_lock: Arc::new(Mutex::new(())),
             fixed_generation,
-            fixed_access_mode,
+            fixed_policy,
             protocol_version,
             #[cfg(test)]
             blocking_permits_wait_hook: None,
+            #[cfg(test)]
+            before_commit_lock_hook: None,
+            #[cfg(test)]
+            after_export_publish_hook: None,
+            #[cfg(test)]
+            before_publish_receipt_hook: None,
+            #[cfg(test)]
+            before_cancel_cleanup_hook: None,
         }
     }
 
+    fn current_policy(&self) -> McpPolicySnapshot {
+        match &self.auth_gate {
+            Some(gate) => gate.current_policy(),
+            None => self.fixed_policy.clone(),
+        }
+    }
+
+    #[allow(dead_code)]
     pub(crate) fn with_protocol_version(mut self, protocol_version: McpProtocolVersion) -> Self {
         self.protocol_version = protocol_version;
         self
@@ -684,9 +870,9 @@ impl DispatchControl {
     }
 
     fn auth_gate_status(&self) -> Option<AuthGateStatus> {
-        self.auth_gate
-            .as_ref()
-            .map(|gate| gate.status_for(self.fixed_generation, self.fixed_access_mode))
+        self.auth_gate.as_ref().map(|gate| {
+            gate.status_for_policy(self.fixed_generation, &self.fixed_policy)
+        })
     }
 
     /// 将取消/中止统一归类：撤销代次或权限失效优先判定为未授权；
@@ -737,31 +923,30 @@ impl DispatchControl {
         }
     }
 
-    fn try_admit_side_effect<'a>(
+    fn try_admit_side_effect<'a, R: IntoAuthorizationRequirements>(
         &self,
-        required_access: McpAccessMode,
+        required: R,
         commit_gate: Option<&'a CommitGate>,
     ) -> Result<Option<CommitGuard<'a>>, SideEffectReject> {
+        let requirements = required.into_requirements();
         if let Some(gate) = &self.auth_gate {
             return gate.try_admit_side_effect(
                 self.fixed_generation,
-                required_access,
+                requirements,
                 &self.cancel,
                 self.deadline,
                 commit_gate,
             );
         }
-        if required_access == McpAccessMode::ReadWrite
-            && self.fixed_access_mode != McpAccessMode::ReadWrite
-        {
+        if !self.fixed_policy.satisfies(&requirements) {
             return Err(SideEffectReject::Unauthorized);
-        }
-        if self.cancel.is_cancelled() {
-            return Err(SideEffectReject::Cancelled);
         }
         if TokioInstant::now() >= self.deadline {
             self.cancel.cancel();
             return Err(SideEffectReject::Timeout);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
         }
         match commit_gate {
             Some(gate) => match gate.try_begin_commit_tokio(self.deadline) {
@@ -772,6 +957,90 @@ impl DispatchControl {
                 Err(ExportStepError::Message(message)) => Err(SideEffectReject::Commit(message)),
             },
             None => Ok(None),
+        }
+    }
+
+    /// 在鉴权闸门锁内完成最终策略复核并执行快速不可逆提交闭包。
+    /// 慢操作必须留在闭包外；闭包内只允许最终发布或内存队列变更。
+    fn execute_authorized_commit<T, F>(
+        &self,
+        required: impl IntoAuthorizationRequirements,
+        commit: F,
+    ) -> Result<T, SideEffectReject>
+    where
+        F: FnOnce() -> T,
+    {
+        let requirements = required.into_requirements();
+        #[cfg(test)]
+        if let Some(hook) = &self.before_commit_lock_hook {
+            hook();
+        }
+        if let Some(gate) = &self.auth_gate {
+            return gate.execute_authorized_commit(
+                self.fixed_generation,
+                &requirements,
+                &self.cancel,
+                self.deadline,
+                commit,
+            );
+        }
+        let _direct_guard = self
+            .direct_commit_lock
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if !self.fixed_policy.satisfies(&requirements) {
+            return Err(SideEffectReject::Unauthorized);
+        }
+        if TokioInstant::now() >= self.deadline {
+            self.cancel.cancel();
+            return Err(SideEffectReject::Timeout);
+        }
+        if self.cancel.is_cancelled() {
+            return Err(SideEffectReject::Cancelled);
+        }
+        Ok(commit())
+    }
+
+    /// 与最终发布提交共享同一鉴权闸门锁读取派生导出进度：任何已经完成
+    /// `publish()` 的条目，其 `written` 记录必已在释放闸门锁前写入进度向量。
+    ///
+    /// 该快照可能等待正被阻塞型导出 worker 持有的闸门锁，故卸载到阻塞线程池，
+    /// 避免在 Tokio worker 线程上同步阻塞导致 runtime 驱动饥饿。
+    async fn snapshot_derive_progress(
+        &self,
+        progress: &Arc<Mutex<Vec<DerivedExportFileReport>>>,
+    ) -> Vec<DerivedExportFileReport> {
+        let control = self.clone();
+        let progress = Arc::clone(progress);
+        match tokio::task::spawn_blocking(move || {
+            control.snapshot_derive_progress_blocking(&progress)
+        })
+        .await
+        {
+            Ok(snapshot) => snapshot,
+            Err(_) => Vec::new(),
+        }
+    }
+
+    fn snapshot_derive_progress_blocking(
+        &self,
+        progress: &Mutex<Vec<DerivedExportFileReport>>,
+    ) -> Vec<DerivedExportFileReport> {
+        let read = || {
+            progress
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone()
+        };
+        if let Some(gate) = &self.auth_gate {
+            let _guard = gate.lock_state();
+            read()
+        } else {
+            let _direct_guard = self
+                .direct_commit_lock
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            read()
         }
     }
 }
@@ -814,7 +1083,7 @@ impl RpcError {
     }
 }
 
-/// 11 个核心工具定义（顺序稳定）。
+/// 核心工具定义（顺序稳定）。
 pub fn tool_infos() -> Vec<McpToolInfo> {
     vec![
         McpToolInfo {
@@ -839,7 +1108,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
         },
         McpToolInfo {
             name: "subtitle_clean_srt",
-            description: "清理 SRT 字幕文本：移除 SDH 标注、HTML/ASS 标签，规范化空白并统计清理结果。",
+            description: "清理 SRT 字幕文本：移除 SDH 标注、HTML/ASS 标签，规范化空白并统计清理结果；支持内联 srt 或白名单 filePath。",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -847,19 +1116,22 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                         "type": "string",
                         "description": "需要清理的 SRT 字幕文本"
                     },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 srt 二选一）"
+                    },
                     "options": {
                         "type": "object",
                         "description": "可选清理选项：stripSdh、stripAllBrackets、stripHtmlTags、stripAssOverrideTags、stripSpeakerLabels、normalizeWhitespace、dropEmptyCues",
                         "additionalProperties": true
                     }
-                },
-                "required": ["srt"]
+                }
             }),
             annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
             name: "subtitle_srt_to_ass",
-            description: "将 SRT 字幕转换为 ASS 字幕，支持字体、颜色、分辨率、双语拆分等样式选项。",
+            description: "将 SRT 字幕转换为 ASS 字幕，支持样式预设、字体、颜色、分辨率、双语拆分等样式选项；支持内联 srt 或白名单 filePath。",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -867,13 +1139,20 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                         "type": "string",
                         "description": "需要转换为 ASS 的 SRT 字幕文本"
                     },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 srt 二选一）"
+                    },
+                    "preset": {
+                        "type": "string",
+                        "description": "可选 ASS 样式预设 ID 或展示名（可被 options 显式字段覆盖）"
+                    },
                     "options": {
                         "type": "object",
                         "description": "可选转换选项：title、playResX、playResY、primaryFont、primaryFontSize、secondaryFont、secondaryFontSize、primaryColor、outlineColor、backColor、outline、shadow、marginV、alignment、bilingualSplit",
                         "additionalProperties": true
                     }
-                },
-                "required": ["srt"]
+                }
             }),
             annotations: McpToolAnnotations::READ_ONLY,
         },
@@ -889,16 +1168,19 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
         },
         McpToolInfo {
             name: "subtitle_pgs_normalize_ass",
-            description: "校验并规范化 ASS 文本，返回区块、字体、颜色统计与规范化结果。",
+            description: "校验并规范化 ASS 文本，返回区块、字体、颜色统计与规范化结果；支持内联 assContent 或白名单 filePath。",
             input_schema: json!({
                 "type": "object",
                 "properties": {
                     "assContent": {
                         "type": "string",
                         "description": "需要校验并规范化的 ASS 字幕文本"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 assContent 二选一）"
                     }
-                },
-                "required": ["assContent"]
+                }
             }),
             annotations: McpToolAnnotations::READ_ONLY,
         },
@@ -926,6 +1208,10 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                     "assContent": {
                         "type": "string",
                         "description": "ASS 字幕文本"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 assContent 二选一）"
                     },
                     "fileName": {
                         "type": "string",
@@ -955,7 +1241,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                         "description": "缺失字体时的回退字体（可选）"
                     }
                 },
-                "required": ["assContent", "resolution", "fps"]
+                "required": ["resolution", "fps"]
             }),
             annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
         },
@@ -1006,6 +1292,10 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                     "overwrite": {
                         "type": "boolean",
                         "description": "目标文件已存在时是否允许覆盖（默认 false，使用原子 create_new 拒绝覆盖）"
+                    },
+                    "outputDir": {
+                        "type": "string",
+                        "description": "可选白名单目录内的导出目录；提供时需 local_process + file_access 权限，省略时沿用托管 exports 目录"
                     }
                 },
                 "required": ["id"],
@@ -1013,37 +1303,489 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
             }),
             annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
         },
+        McpToolInfo {
+            name: "subtitle_list_style_presets",
+            description: "列出内置与已同步自定义 ASS 样式预设（只读）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_validate_timeline",
+            description: "严格校验 SRT 时间轴（空块、错乱索引、时间码、重叠等），返回结构化问题列表；支持内联 srt 或白名单 filePath。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "srt": {
+                        "type": "string",
+                        "description": "需要校验的 SRT 字幕文本"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 srt 二选一）"
+                    }
+                }
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_adjust_timeline",
+            description: "按毫秒偏移与源/目标帧率换算调整 SRT 时间轴；支持内联 srt 或白名单 filePath。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "srt": {
+                        "type": "string",
+                        "description": "需要调整时间轴的 SRT 字幕文本"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与内联 srt 二选一）"
+                    },
+                    "offsetMs": {
+                        "type": "integer",
+                        "description": "时间轴整体平移毫秒数（默认 0，可为负）"
+                    },
+                    "sourceFps": {
+                        "type": "string",
+                        "description": "源帧率（如 23.976、25、30000/1001，可选）"
+                    },
+                    "targetFps": {
+                        "type": "string",
+                        "description": "目标帧率（如 23.976、25、30000/1001，可选）"
+                    },
+                    "negativePolicy": {
+                        "type": "string",
+                        "enum": ["clamp_to_zero", "drop_cue", "error"],
+                        "description": "负时间戳处理策略（默认 clamp_to_zero）"
+                    }
+                }
+            }),
+            annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_derive_bilingual",
+            description: "从双语 SRT、原文+译文 SRT 或 AI 翻译/审阅结果派生多个字幕版本并受控导出，支持逐文件部分失败报告。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "bilingualSrt": {
+                        "type": "string",
+                        "description": "双语 SRT 文本（与 filePath、originalSrt+translatedSrt、aiJobId 四选一）"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的双语 SRT 文件路径"
+                    },
+                    "originalSrt": {
+                        "type": "string",
+                        "description": "原文 SRT（需与 translatedSrt 成对提供）"
+                    },
+                    "translatedSrt": {
+                        "type": "string",
+                        "description": "译文 SRT（需与 originalSrt 成对提供）"
+                    },
+                    "aiJobId": {
+                        "type": "string",
+                        "description": "已完成的 AI 任务 ID（需 ai_tools 权限）"
+                    },
+                    "variants": {
+                        "type": "array",
+                        "items": {"type": "object"},
+                        "description": "可选派生版本配置；省略时默认输出纯中文带标点 .srt 与中英双语中文去标点 .ass"
+                    },
+                    "outputDir": {
+                        "type": "string",
+                        "description": "可选白名单内导出目录（默认 <dataDir>/exports/）"
+                    },
+                    "baseFileName": {
+                        "type": "string",
+                        "description": "可选输出基名（默认取 filePath 文件名主体或 subtitles）"
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "目标文件已存在时是否允许覆盖（默认 false）"
+                    }
+                }
+            }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_video_probe",
+            description: "探测白名单内视频文件的宽高、帧率、时长与编码信息（只读，需 file_access）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的视频文件路径"
+                    }
+                },
+                "required": ["filePath"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_export_file",
+            description: "统一原子导出 .srt/.ass/.sup：支持内联 content+format、AI 任务产物变体或 PGS 任务 .sup，可导出到托管 exports 或白名单 outputDir。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "content": {
+                        "type": "string",
+                        "description": "内联字幕文本（需同时提供 format）"
+                    },
+                    "format": {
+                        "type": "string",
+                        "enum": ["srt", "ass"],
+                        "description": "内联字幕格式"
+                    },
+                    "aiJobId": {
+                        "type": "string",
+                        "description": "AI 任务 ID（需 ai_tools 权限，并配合 variant）"
+                    },
+                    "variant": {
+                        "type": "string",
+                        "enum": ["primary", "bilingual", "target_only", "reviewed"],
+                        "description": "AI 产物变体"
+                    },
+                    "pgsJobId": {
+                        "type": "string",
+                        "description": "已完成 PGS 渲染任务 ID（导出 .sup）"
+                    },
+                    "fileName": {
+                        "type": "string",
+                        "description": "导出文件名（不含路径分隔符）"
+                    },
+                    "outputDir": {
+                        "type": "string",
+                        "description": "可选白名单内导出目录（默认 <dataDir>/exports/）"
+                    },
+                    "overwrite": {
+                        "type": "boolean",
+                        "description": "目标文件已存在时是否允许覆盖（默认 false）"
+                    }
+                },
+                "required": ["fileName"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_list_profiles",
+            description: "列出脱敏后的 AI 模型方案（绝不含 API Key/API URL）、翻译提示词预设元数据与术语表元数据（只读）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_create_review_job",
+            description: "创建 AI 字幕审阅任务并入队，返回脱敏任务快照；支持内联 srt 或白名单 filePath（需 ai_tools，filePath 额外需 file_access）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "srt": {
+                        "type": "string",
+                        "description": "需要 AI 审阅的 SRT 字幕文本（与 filePath 二选一）"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与 srt 二选一，需 ai_tools + file_access）"
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "可选清理页 AI 模型方案 ID 或名称"
+                    },
+                    "language": {
+                        "type": "string",
+                        "description": "字幕语言（可选，默认 English）"
+                    },
+                    "allCapsToNormal": {
+                        "type": "boolean",
+                        "description": "是否将全大写字幕转为常规大小写（默认 false）"
+                    },
+                    "customRules": {
+                        "type": "string",
+                        "description": "可选自定义审阅规则"
+                    },
+                    "batchSize": {
+                        "type": "integer",
+                        "description": "每批字幕条数（可选）"
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "description": "并发批次数（可选）"
+                    },
+                    "idempotencyKey": {
+                        "type": "string",
+                        "description": "可选幂等键；相同参数重复提交返回同一任务"
+                    }
+                }
+            }),
+            annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_create_translate_job",
+            description: "创建 AI 字幕翻译任务并入队，返回脱敏任务快照；支持内联 srt 或白名单 filePath（需 ai_tools，filePath 额外需 file_access）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "srt": {
+                        "type": "string",
+                        "description": "需要 AI 翻译的 SRT 字幕文本（与 filePath 二选一）"
+                    },
+                    "filePath": {
+                        "type": "string",
+                        "description": "白名单目录下的 .srt/.ass 文件路径（与 srt 二选一，需 ai_tools + file_access）"
+                    },
+                    "profile": {
+                        "type": "string",
+                        "description": "可选翻译模型方案 ID 或名称"
+                    },
+                    "promptPreset": {
+                        "type": "string",
+                        "description": "可选翻译提示词预设 ID 或名称"
+                    },
+                    "customStylePrompt": {
+                        "type": "string",
+                        "description": "可选自定义翻译风格提示词"
+                    },
+                    "glossaryName": {
+                        "type": "string",
+                        "description": "可选术语表 ID 或名称"
+                    },
+                    "inlineGlossary": {
+                        "type": "string",
+                        "description": "可选内联术语表文本"
+                    },
+                    "targetLanguage": {
+                        "type": "string",
+                        "description": "目标语言（可选，默认简体中文）"
+                    },
+                    "outputMode": {
+                        "type": "string",
+                        "enum": ["bilingual", "target_only", "both"],
+                        "description": "翻译输出模式（默认 bilingual）"
+                    },
+                    "bilingualOrder": {
+                        "type": "string",
+                        "enum": ["target_first", "original_first"],
+                        "description": "双语顺序（默认 target_first）"
+                    },
+                    "stripChinesePunctuation": {
+                        "type": "boolean",
+                        "description": "是否去除中文译文标点（默认 true）"
+                    },
+                    "stripFillerWords": {
+                        "type": "boolean",
+                        "description": "是否按提示词清理语气词（默认 false）"
+                    },
+                    "batchSize": {
+                        "type": "integer",
+                        "description": "每批字幕条数（可选）"
+                    },
+                    "concurrency": {
+                        "type": "integer",
+                        "description": "并发批次数（可选）"
+                    },
+                    "contextLines": {
+                        "type": "integer",
+                        "description": "批前上下文条数（可选）"
+                    },
+                    "contextAfterLines": {
+                        "type": "integer",
+                        "description": "批后上下文条数（可选）"
+                    },
+                    "idempotencyKey": {
+                        "type": "string",
+                        "description": "可选幂等键；相同参数重复提交返回同一任务"
+                    }
+                }
+            }),
+            annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_get_job",
+            description: "按任务 ID 查询 AI 审阅/翻译任务状态与脱敏快照（只读）。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "jobId": {
+                        "type": "string",
+                        "description": "AI 任务 ID"
+                    }
+                },
+                "required": ["jobId"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_get_job_result",
+            description: "读取 AI 审阅/翻译任务产物（需 ai_tools）；支持选择变体、按 cueOffset/cueLimit 分页返回字幕 cues，单次内联 JSON 上限 8 MiB。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "jobId": {
+                        "type": "string",
+                        "description": "已完成的 AI 任务 ID"
+                    },
+                    "variant": {
+                        "type": "string",
+                        "enum": ["all", "primary", "bilingual", "target_only", "reviewed"],
+                        "description": "产物变体（可选，默认 all）"
+                    },
+                    "includeCues": {
+                        "type": "boolean",
+                        "description": "是否返回逐条翻译字幕 cues（默认 false）"
+                    },
+                    "cueOffset": {
+                        "type": "integer",
+                        "description": "cues 分页起始偏移（默认 0）"
+                    },
+                    "cueLimit": {
+                        "type": "integer",
+                        "description": "cues 分页条数上限（可选，省略返回剩余全部）"
+                    }
+                },
+                "required": ["jobId"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::READ_ONLY,
+        },
+        McpToolInfo {
+            name: "subtitle_ai_cancel_job",
+            description: "按任务 ID 取消 AI 审阅/翻译任务（local_process 或 ai_tools 任一权限即可）；返回取消状态与脱敏快照。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "jobId": {
+                        "type": "string",
+                        "description": "AI 任务 ID"
+                    }
+                },
+                "required": ["jobId"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
+        },
     ]
 }
 
-/// 返回工具所需的访问权限级别；未知工具返回 `None`。
-pub fn tool_required_access(name: &str) -> Option<McpAccessMode> {
+/// 返回工具的 4 档授权需求；未知工具返回 `None`。
+pub fn tool_authorization_requirements(name: &str) -> Option<AuthorizationRequirements> {
     match name {
         "subtitle_app_info"
         | "subtitle_list_fonts"
-        | "subtitle_clean_srt"
-        | "subtitle_srt_to_ass"
         | "subtitle_pgs_capabilities"
-        | "subtitle_pgs_normalize_ass"
         | "subtitle_pgs_check_fonts"
-        | "subtitle_pgs_get_job" => Some(McpAccessMode::ReadOnly),
-        "subtitle_pgs_create_job" | "subtitle_pgs_cancel_job" | "subtitle_pgs_save_job_sup" => {
-            Some(McpAccessMode::ReadWrite)
-        }
+        | "subtitle_pgs_get_job"
+        | "subtitle_list_style_presets"
+        | "subtitle_validate_timeline"
+        | "subtitle_ai_list_profiles"
+        | "subtitle_ai_get_job" => Some(AuthorizationRequirements::read_info()),
+        "subtitle_ai_create_review_job"
+        | "subtitle_ai_create_translate_job"
+        | "subtitle_ai_get_job_result" => Some(requirements_with_ai_tools()),
+        "subtitle_ai_cancel_job" => Some(AuthorizationRequirements::local_process_or_ai_tools()),
+        "subtitle_video_probe" => Some(AuthorizationRequirements {
+            base_tier: McpPermissionTier::ReadInfo,
+            alternate_base_tier: None,
+            requires_file_access: true,
+            requires_output_dir: false,
+        }),
+        "subtitle_clean_srt"
+        | "subtitle_srt_to_ass"
+        | "subtitle_pgs_normalize_ass"
+        | "subtitle_pgs_create_job"
+        | "subtitle_pgs_cancel_job"
+        | "subtitle_pgs_save_job_sup"
+        | "subtitle_adjust_timeline"
+        | "subtitle_derive_bilingual"
+        | "subtitle_export_file" => Some(AuthorizationRequirements::local_process()),
         _ => None,
     }
 }
 
-/// 供状态 DTO/设置页展示的工具目录（含访问级别）。
+/// 兼容旧调用方的二值权限视图；未知工具返回 `None`。
+pub fn tool_required_access(name: &str) -> Option<McpAccessMode> {
+    tool_authorization_requirements(name).map(|requirements| match requirements.base_tier {
+        McpPermissionTier::ReadInfo => McpAccessMode::ReadOnly,
+        _ => McpAccessMode::ReadWrite,
+    })
+}
+
+/// 供状态 DTO/设置页展示的工具目录（含访问级别与 4 档权限层级）。
 pub fn tool_catalog_items() -> Vec<McpToolCatalogItem> {
     tool_infos()
         .into_iter()
-        .map(|tool| McpToolCatalogItem {
-            name: tool.name.to_string(),
-            description: tool.description.to_string(),
-            access: tool_required_access(tool.name).unwrap_or(McpAccessMode::ReadOnly),
+        .map(|tool| {
+            let requirements = tool_authorization_requirements(tool.name)
+                .unwrap_or_else(AuthorizationRequirements::read_info);
+            McpToolCatalogItem {
+                name: tool.name.to_string(),
+                description: tool.description.to_string(),
+                access: tool_required_access(tool.name).unwrap_or(McpAccessMode::ReadOnly),
+                tier: requirements.base_tier,
+            }
         })
         .collect()
+}
+
+fn permission_denied_message(
+    name: &str,
+    requirements: &AuthorizationRequirements,
+    policy: &McpPolicySnapshot,
+) -> String {
+    let base_ok = policy
+        .permissions
+        .tier_enabled(requirements.base_tier);
+    let alternate_ok = requirements
+        .alternate_base_tier
+        .is_some_and(|tier| policy.permissions.tier_enabled(tier));
+    if !base_ok && !alternate_ok {
+        if let Some(alternate) = requirements.alternate_base_tier {
+            return format!(
+                "MCP 权限不足：工具 {name} 需要 `{}`（{}）或 `{}`（{}）任一权限，当前策略已禁用对应档位（只读模式仅允许 `read_info` 工具）",
+                requirements.base_tier.as_str(),
+                requirements.base_tier.label(),
+                alternate.as_str(),
+                alternate.label(),
+            );
+        }
+        return format!(
+            "MCP 权限不足：工具 {name} 需要 `{}`（{}）权限，当前策略已禁用 `{}`（{}）档位（只读模式仅允许 `read_info` 工具）",
+            requirements.base_tier.as_str(),
+            requirements.base_tier.label(),
+            requirements.base_tier.as_str(),
+            requirements.base_tier.label(),
+        );
+    }
+    let missing_tier = if requirements.requires_file_access
+        && !policy.permissions.file_access
+    {
+        McpPermissionTier::FileAccess
+    } else if requirements.requires_output_dir
+        && !policy.permissions.file_access
+    {
+        McpPermissionTier::FileAccess
+    } else {
+        McpPermissionTier::FileAccess
+    };
+    format!(
+        "MCP 权限不足：工具 {name} 需要 `{}`（{}）权限，当前策略已禁用 `{}`（{}）档位（只读模式仅允许 `read_info` 工具）",
+        requirements.base_tier.as_str(),
+        requirements.base_tier.label(),
+        missing_tier.as_str(),
+        missing_tier.label(),
+    )
 }
 
 /// 入口：解析请求体并执行 JSON-RPC 2.0 分发（支持单请求与 batch 数组），
@@ -1217,6 +1959,8 @@ impl Write for JsonEscapingWriter<'_> {
 #[derive(Debug)]
 enum ToolOutcome {
     SuccessJson(Value),
+    /// 结构化工具错误：`text` 字段仍是合法 JSON，同时外层 `result.isError` 为 `true`。
+    ErrorJson(Value),
     Error(String),
 }
 
@@ -1256,6 +2000,14 @@ fn serialize_rpc_item_into(writer: &mut BoundedJsonWriter, item: &RpcItem) -> st
                         serde_json::to_writer(&mut esc, val).map_err(serde_error_to_io)?;
                     }
                     writer.write_all(br#""}],"isError":false}"#)?;
+                }
+                DispatchOutcome::Tool(ToolOutcome::ErrorJson(val)) => {
+                    writer.write_all(br#"{"content":[{"type":"text","text":""#)?;
+                    {
+                        let mut esc = JsonEscapingWriter { inner: writer };
+                        serde_json::to_writer(&mut esc, val).map_err(serde_error_to_io)?;
+                    }
+                    writer.write_all(br#""}],"isError":true}"#)?;
                 }
                 DispatchOutcome::Tool(ToolOutcome::Error(message)) => {
                     writer.write_all(br#"{"content":[{"type":"text","text":"#)?;
@@ -1505,8 +2257,53 @@ fn write_tool_response_bound(ctx: &McpContext, value: &Value) -> Option<usize> {
             job_id
                 .map_or(0, str::len)
                 .saturating_add(request_arg_string_len(args, "fileName"))
+                .saturating_add(request_arg_string_len(args, "outputDir"))
                 .saturating_add(snapshot_bytes)
                 .saturating_add(data_dir_source)
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_derive_bilingual" => {
+            let variant_count = args
+                .and_then(|args| args.get("variants"))
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(2)
+                .max(1);
+            let data_dir_source = ctx.paths.data_dir.to_string_lossy().len();
+            let output_dir_len = request_arg_string_len(args, "outputDir");
+            let per_variant = data_dir_source
+                .saturating_add(output_dir_len)
+                .saturating_add(MAX_EXPORT_FILE_NAME_BYTES + 4)
+                .saturating_add(1024);
+            request_arg_string_len(args, "baseFileName")
+                .saturating_add(output_dir_len)
+                .saturating_add(variant_count.saturating_mul(per_variant))
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_export_file" => {
+            let data_dir_source = ctx.paths.data_dir.to_string_lossy().len();
+            request_arg_string_len(args, "fileName")
+                .max(request_arg_string_len(args, "outputDir"))
+                .saturating_add(data_dir_source)
+                .saturating_add(MAX_EXPORT_FILE_NAME_BYTES + 4)
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_ai_create_review_job" | "subtitle_ai_create_translate_job" => {
+            request_arg_string_len(args, "profile")
+                .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
+        }
+        "subtitle_ai_cancel_job" => {
+            let job_id = args
+                .and_then(|args| args.get("jobId"))
+                .and_then(Value::as_str);
+            let snapshot_bytes = job_id
+                .and_then(|id| ctx.ai_jobs.get_job(id))
+                .and_then(|snapshot| serde_json::to_vec(&snapshot).ok())
+                .map(|bytes| bytes.len())
+                .unwrap_or(0);
+            job_id
+                .map_or(0, str::len)
+                .saturating_add(snapshot_bytes)
                 .saturating_add(WRITE_TOOL_STRUCTURAL_RESERVE)
         }
         _ => return None,
@@ -1737,7 +2534,7 @@ async fn handle_json_rpc_inner(
         Value::Array(items) => handle_batch(ctx, items, control, response_limit).await,
         Value::Object(_) => {
             let response_id = raw_response_id(&value);
-            if control.fixed_access_mode == McpAccessMode::ReadWrite && is_write_tool_call(&value) {
+            if control.fixed_policy.permissions.local_process && is_write_tool_call(&value) {
                 if let Err(reason) = control.check_active() {
                     return serialize_single_item_with_limit(
                         &RpcItem::Error {
@@ -1859,7 +2656,7 @@ async fn handle_batch(
             aborted = true;
             break;
         }
-        if control.fixed_access_mode == McpAccessMode::ReadWrite {
+        if control.fixed_policy.permissions.local_process {
             if let Some(write_bound) = write_tool_response_bound(ctx, raw) {
                 let available = response_limit.saturating_sub(
                     writer
@@ -2137,14 +2934,15 @@ async fn call_tool(
         Some(_) => return Ok(Err(RpcError::invalid_params("arguments 必须是对象"))),
     };
 
-    let Some(required_access) = tool_required_access(name) else {
+    let Some(requirements) = tool_authorization_requirements(name) else {
         return Ok(Err(RpcError::invalid_params(format!("未知工具：{name}"))));
     };
-    if required_access == McpAccessMode::ReadWrite
-        && control.fixed_access_mode == McpAccessMode::ReadOnly
-    {
-        return Ok(Ok(ToolOutcome::Error(format!(
-            "只读模式（read-only）禁止调用写入/控制类工具：{name}"
+    let policy = control.current_policy();
+    if !policy.satisfies(&requirements) {
+        return Ok(Ok(ToolOutcome::Error(permission_denied_message(
+            name,
+            &requirements,
+            &policy,
         ))));
     }
 
@@ -2162,7 +2960,7 @@ async fn call_tool(
             tool_list_fonts(ctx, control).await
         }
         "subtitle_clean_srt" => tool_clean_srt(&arguments, control).await,
-        "subtitle_srt_to_ass" => tool_srt_to_ass(&arguments, control).await,
+        "subtitle_srt_to_ass" => tool_srt_to_ass(ctx, &arguments, control).await,
         "subtitle_pgs_capabilities" => {
             if let Err(err) = ensure_no_arguments(name, &arguments) {
                 return Ok(Err(err));
@@ -2175,6 +2973,32 @@ async fn call_tool(
         "subtitle_pgs_get_job" => Ok(tool_pgs_get_job(ctx, &arguments)),
         "subtitle_pgs_cancel_job" => tool_pgs_cancel_job(ctx, &arguments, control),
         "subtitle_pgs_save_job_sup" => tool_pgs_save_job_sup(ctx, &arguments, control).await,
+        "subtitle_list_style_presets" => {
+            if let Err(err) = ensure_no_arguments(name, &arguments) {
+                return Ok(Err(err));
+            }
+            tool_list_style_presets(ctx, control).await
+        }
+        "subtitle_validate_timeline" => tool_validate_timeline(ctx, &arguments, control).await,
+        "subtitle_adjust_timeline" => tool_adjust_timeline(ctx, &arguments, control).await,
+        "subtitle_derive_bilingual" => tool_derive_bilingual(ctx, &arguments, control).await,
+        "subtitle_video_probe" => tool_video_probe(ctx, &arguments, control).await,
+        "subtitle_export_file" => tool_export_file(ctx, &arguments, control).await,
+        "subtitle_ai_list_profiles" => {
+            if let Err(err) = ensure_no_arguments(name, &arguments) {
+                return Ok(Err(err));
+            }
+            tool_ai_list_profiles(ctx, control).await
+        }
+        "subtitle_ai_create_review_job" => {
+            tool_ai_create_review_job(ctx, &arguments, control).await
+        }
+        "subtitle_ai_create_translate_job" => {
+            tool_ai_create_translate_job(ctx, &arguments, control).await
+        }
+        "subtitle_ai_get_job" => Ok(tool_ai_get_job(ctx, &arguments)),
+        "subtitle_ai_get_job_result" => Ok(tool_ai_get_job_result(ctx, &arguments)),
+        "subtitle_ai_cancel_job" => tool_ai_cancel_job(ctx, &arguments, control),
         _ => Ok(Err(RpcError::invalid_params(format!("未知工具：{name}")))),
     }
 }
@@ -2220,16 +3044,55 @@ fn required_string_arg(args: &Value, names: &[&str]) -> Result<String, RpcError>
 }
 
 fn optional_bool_arg(args: &Value, name: &str) -> Result<bool, RpcError> {
+    Ok(optional_bool_opt_arg(args, name)?.unwrap_or(false))
+}
+
+fn optional_bool_opt_arg(args: &Value, name: &str) -> Result<Option<bool>, RpcError> {
     let Some(obj) = args.as_object() else {
         return Err(RpcError::invalid_params("arguments 必须是对象"));
     };
     match obj.get(name) {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Bool(value)) => Ok(*value),
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Bool(value)) => Ok(Some(*value)),
         Some(_) => Err(RpcError::invalid_params(format!(
             "参数 {name} 必须是布尔值"
         ))),
     }
+}
+
+fn optional_usize_arg(args: &Value, name: &str) -> Result<Option<usize>, RpcError> {
+    let Some(obj) = args.as_object() else {
+        return Err(RpcError::invalid_params("arguments 必须是对象"));
+    };
+    match obj.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(number)) => {
+            let Some(value) = number.as_u64() else {
+                return Err(RpcError::invalid_params(format!(
+                    "参数 {name} 必须是非负整数"
+                )));
+            };
+            let value = usize::try_from(value).map_err(|_| {
+                RpcError::invalid_params(format!("参数 {name} 超出范围"))
+            })?;
+            Ok(Some(value))
+        }
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "参数 {name} 必须是非负整数"
+        ))),
+    }
+}
+
+fn reject_unknown_args(args: &Value, allowed: &[&str]) -> Result<(), RpcError> {
+    let Some(obj) = args.as_object() else {
+        return Err(RpcError::invalid_params("arguments 必须是对象"));
+    };
+    for key in obj.keys() {
+        if !allowed.contains(&key.as_str()) {
+            return Err(RpcError::invalid_params(format!("未知参数：{key}")));
+        }
+    }
+    Ok(())
 }
 
 fn display_path(path: &std::path::Path) -> String {
@@ -2261,13 +3124,156 @@ async fn tool_list_fonts(
     Ok(to_json(catalog).map(ToolOutcome::SuccessJson))
 }
 
+enum ResolvedInputError {
+    Rpc(RpcError),
+    Tool(ToolOutcome),
+}
+
+fn requirements_with_file_access(base_tier: McpPermissionTier) -> AuthorizationRequirements {
+    AuthorizationRequirements {
+        base_tier,
+        alternate_base_tier: None,
+        requires_file_access: true,
+        requires_output_dir: false,
+    }
+}
+
+fn requirements_with_output_dir(base_tier: McpPermissionTier) -> AuthorizationRequirements {
+    AuthorizationRequirements {
+        base_tier,
+        alternate_base_tier: None,
+        requires_file_access: true,
+        requires_output_dir: true,
+    }
+}
+
+fn requirements_with_ai_tools() -> AuthorizationRequirements {
+    AuthorizationRequirements {
+        base_tier: McpPermissionTier::AiTools,
+        alternate_base_tier: None,
+        requires_file_access: false,
+        requires_output_dir: false,
+    }
+}
+
+fn check_dynamic_permission(
+    tool_name: &str,
+    requirements: AuthorizationRequirements,
+    control: &DispatchControl,
+) -> Result<McpPolicySnapshot, ToolOutcome> {
+    let policy = control.current_policy();
+    if !policy.satisfies(&requirements) {
+        return Err(ToolOutcome::Error(permission_denied_message(
+            tool_name,
+            &requirements,
+            &policy,
+        )));
+    }
+    Ok(policy)
+}
+
+async fn read_subtitle_file_with_policy(
+    tool_name: &str,
+    raw_path: String,
+    base_tier: McpPermissionTier,
+    control: &DispatchControl,
+) -> Result<Result<String, ResolvedInputError>, AbortReason> {
+    let requirements = requirements_with_file_access(base_tier);
+    let policy = match check_dynamic_permission(tool_name, requirements, control) {
+        Ok(policy) => policy,
+        Err(outcome) => return Ok(Err(ResolvedInputError::Tool(outcome))),
+    };
+    let path = PathBuf::from(raw_path);
+    let result = run_blocking_with_control(control, move |token, deadline| -> Result<Result<String, String>, AbortReason> {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return Err(AbortReason::Cancelled);
+        }
+        Ok(fs_policy::read_whitelisted_subtitle_text(&policy, &path)
+            .map(|file| file.content)
+            .map_err(|error| format!("读取字幕文件失败：{error}")))
+    })
+    .await?;
+    match result {
+        Ok(Ok(text)) => Ok(Ok(text)),
+        Ok(Err(message)) => Ok(Err(ResolvedInputError::Tool(ToolOutcome::Error(message)))),
+        Err(reason) => Err(reason),
+    }
+}
+
+async fn resolve_inline_or_file_subtitle_input(
+    tool_name: &str,
+    inline: Option<String>,
+    file_path: Option<String>,
+    base_tier: McpPermissionTier,
+    control: &DispatchControl,
+) -> Result<Result<String, ResolvedInputError>, AbortReason> {
+    match (inline, file_path) {
+        (Some(_), Some(_)) => Ok(Err(ResolvedInputError::Rpc(RpcError::invalid_params(
+            "参数冲突：内联字幕文本与 filePath 只能提供一个",
+        )))),
+        (None, None) => Ok(Err(ResolvedInputError::Rpc(RpcError::invalid_params(
+            "缺少字幕输入：必须提供内联字幕文本或 filePath",
+        )))),
+        (Some(text), None) => Ok(Ok(text)),
+        (None, Some(path)) => {
+            read_subtitle_file_with_policy(tool_name, path, base_tier, control).await
+        }
+    }
+}
+
+fn merge_srt_to_ass_options(
+    base: SrtToAssOptions,
+    options: Option<&Value>,
+) -> Result<SrtToAssOptions, RpcError> {
+    let Some(value) = options else {
+        return Ok(base);
+    };
+    if value.is_null() {
+        return Ok(base);
+    }
+    let Some(overrides) = value.as_object() else {
+        return Err(RpcError::invalid_params("options 参数必须是对象"));
+    };
+    let mut merged = match serde_json::to_value(&base) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) => return Err(RpcError::internal("序列化 SRT→ASS 选项失败")),
+        Err(error) => {
+            return Err(RpcError::internal(format!(
+                "序列化 SRT→ASS 选项失败：{error}"
+            )))
+        }
+    };
+    for (key, value) in overrides {
+        merged.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value::<SrtToAssOptions>(Value::Object(merged))
+        .map_err(|error| RpcError::invalid_params(format!("options 参数无效：{error}")))
+}
+
 async fn tool_clean_srt(
     args: &Value,
     control: &DispatchControl,
 ) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
-    let srt = match required_string_arg(args, &["srt", "input", "text", "content"]) {
+    let inline_srt = match optional_string_arg(args, &["srt", "input", "text", "content"]) {
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_clean_srt",
+        inline_srt,
+        file_path,
+        McpPermissionTier::LocalProcess,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
     };
     let options = match args.get("options") {
         None | Some(Value::Null) => CleanSrtOptions::default(),
@@ -2287,23 +3293,62 @@ async fn tool_clean_srt(
 }
 
 async fn tool_srt_to_ass(
+    ctx: &McpContext,
     args: &Value,
     control: &DispatchControl,
 ) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
-    let srt = match required_string_arg(args, &["srt", "input", "text", "content"]) {
+    let inline_srt = match optional_string_arg(args, &["srt", "input", "text", "content"]) {
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
     };
-    let options = match args.get("options") {
-        None | Some(Value::Null) => SrtToAssOptions::default(),
-        Some(value) => match serde_json::from_value::<SrtToAssOptions>(value.clone()) {
-            Ok(opts) => opts,
-            Err(error) => {
-                return Ok(Err(RpcError::invalid_params(format!(
-                    "options 参数无效：{error}"
-                ))));
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let preset_name = match optional_string_arg(args, &["preset"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_srt_to_ass",
+        inline_srt,
+        file_path,
+        McpPermissionTier::LocalProcess,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+    };
+    let base_options = match preset_name {
+        Some(name) => {
+            let presets = Arc::clone(&ctx.presets);
+            let lookup_name = name.clone();
+            let lookup = run_blocking_with_control(control, move |_token, _deadline| {
+                presets.find_style_preset(&lookup_name)
+            })
+            .await?;
+            match lookup {
+                Ok(Some(preset)) => preset.to_srt_to_ass_options(),
+                Ok(None) => {
+                    return Ok(Ok(ToolOutcome::Error(format!(
+                        "未知样式预设：{name}"
+                    ))))
+                }
+                Err(error) => {
+                    return Ok(Ok(ToolOutcome::Error(format!(
+                        "读取样式预设失败：{error}"
+                    ))))
+                }
             }
-        },
+        }
+        None => SrtToAssOptions::default(),
+    };
+    let options = match merge_srt_to_ass_options(base_options, args.get("options")) {
+        Ok(options) => options,
+        Err(err) => return Ok(Err(err)),
     };
     let result =
         run_blocking_with_control(control, move |_token, _deadline| srt_to_ass(&srt, &options))
@@ -2346,9 +3391,26 @@ async fn tool_pgs_create_job(
     args: &Value,
     control: &DispatchControl,
 ) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
-    let ass_raw = match required_string_arg(args, &["assContent", "ass", "content"]) {
+    let inline_ass = match optional_string_arg(args, &["assContent", "ass", "content"]) {
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let ass_raw = match resolve_inline_or_file_subtitle_input(
+        "subtitle_pgs_create_job",
+        inline_ass,
+        file_path,
+        McpPermissionTier::LocalProcess,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
     };
     let file_name = match optional_string_arg(args, &["fileName", "baseName"]) {
         Ok(value) => value,
@@ -2426,10 +3488,19 @@ async fn tool_pgs_create_job(
         fps,
         fallback_font,
     };
-    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+    if let Err(reject) = control.try_admit_side_effect(AuthorizationRequirements::local_process(), None) {
         return Err(side_effect_reject_to_abort(reject));
     }
-    match ctx.pgs.create_job(input) {
+    let (created, cleanup_dirs) = control
+        .execute_authorized_commit(AuthorizationRequirements::local_process(), || {
+            ctx.pgs.create_job_deferred_cleanup(input)
+        })
+        .map_err(side_effect_reject_to_abort)?;
+    // 仅在内存状态变更成功并释放闸门锁后，才执行可能阻塞的过期目录清理。
+    for dir in cleanup_dirs {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    match created {
         Ok(snapshot) => Ok(to_json(snapshot).map(ToolOutcome::SuccessJson)),
         Err(error) => Ok(Ok(ToolOutcome::Error(format_pgs_error(&error)))),
     }
@@ -2452,15 +3523,153 @@ fn tool_pgs_cancel_job(
         Ok(id) => id,
         Err(err) => return Ok(Err(err)),
     };
-    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+    if let Err(reject) = control.try_admit_side_effect(AuthorizationRequirements::local_process(), None) {
         return Err(side_effect_reject_to_abort(reject));
     }
-    let outcome = match ctx.pgs.cancel_job(&id) {
+    let (cancelled, cleanup_dirs) = control
+        .execute_authorized_commit(AuthorizationRequirements::local_process(), || {
+            ctx.pgs.cancel_job_deferred_cleanup(&id)
+        })
+        .map_err(side_effect_reject_to_abort)?;
+    // 仅在内存状态变更成功并释放闸门锁后，才执行可能阻塞的临时目录清理（含被淘汰历史终态目录）。
+    for dir in cleanup_dirs {
+        #[cfg(test)]
+        if let Some(hook) = &control.before_cancel_cleanup_hook {
+            hook(&dir);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    let outcome = match cancelled {
         PgsCancelResult::Ok(snapshot) => to_json(snapshot).map(ToolOutcome::SuccessJson),
         PgsCancelResult::Terminal(_) => Ok(ToolOutcome::Error("任务已结束，无法取消".to_string())),
         PgsCancelResult::NotFound => Ok(ToolOutcome::Error("任务不存在或已过期".to_string())),
     };
     Ok(outcome)
+}
+
+const COMMIT_REJECT_UNAUTHORIZED: &str = "__mcp_commit_unauthorized__";
+const COMMIT_REJECT_CANCELLED: &str = "__mcp_commit_cancelled__";
+const COMMIT_REJECT_TIMEOUT: &str = "__mcp_commit_timeout__";
+
+#[derive(Debug)]
+enum ControlledExportError {
+    Unauthorized,
+    Cancelled,
+    Timeout,
+    Failed(String),
+}
+
+fn side_effect_reject_to_controlled_export_error(
+    reject: SideEffectReject,
+) -> ControlledExportError {
+    match reject {
+        SideEffectReject::Unauthorized => ControlledExportError::Unauthorized,
+        SideEffectReject::Cancelled => ControlledExportError::Cancelled,
+        SideEffectReject::Timeout => ControlledExportError::Timeout,
+        SideEffectReject::Commit(message) => ControlledExportError::Failed(message),
+    }
+}
+
+fn map_fs_policy_export_error(error: fs_policy::FsPolicyError) -> ControlledExportError {
+    match error {
+        fs_policy::FsPolicyError::CommitRejected(reason) => match reason.as_str() {
+            COMMIT_REJECT_UNAUTHORIZED => ControlledExportError::Unauthorized,
+            COMMIT_REJECT_CANCELLED => ControlledExportError::Cancelled,
+            COMMIT_REJECT_TIMEOUT => ControlledExportError::Timeout,
+            _ => ControlledExportError::Failed(reason),
+        },
+        fs_policy::FsPolicyError::PermissionDenied => ControlledExportError::Unauthorized,
+        other => ControlledExportError::Failed(other.to_string()),
+    }
+}
+
+fn export_error_to_handler(
+    error: ControlledExportError,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    match error {
+        ControlledExportError::Unauthorized => Err(AbortReason::Unauthorized),
+        ControlledExportError::Cancelled => Err(AbortReason::Cancelled),
+        ControlledExportError::Timeout => Err(AbortReason::Timeout),
+        ControlledExportError::Failed(message) => Ok(Ok(ToolOutcome::Error(message))),
+    }
+}
+
+type PublishedExportCallback = Box<dyn FnOnce(String, String, u64) + Send>;
+
+#[allow(clippy::too_many_arguments)]
+fn write_export_target_controlled(
+    control: &DispatchControl,
+    policy: &McpPolicySnapshot,
+    data_dir: &Path,
+    output_dir: Option<&Path>,
+    file_name: &str,
+    bytes: &[u8],
+    overwrite: bool,
+    allowed_extensions: &[&str],
+    default_ext: &str,
+    requirements: AuthorizationRequirements,
+    on_published: Option<PublishedExportCallback>,
+) -> Result<Value, ControlledExportError> {
+    if let Err(reject) = control.try_admit_side_effect(requirements, None) {
+        return Err(side_effect_reject_to_controlled_export_error(reject));
+    }
+    let target = fs_policy::resolve_export_target(
+        policy,
+        data_dir,
+        output_dir,
+        file_name,
+        allowed_extensions,
+        default_ext,
+    )
+    .map_err(map_fs_policy_export_error)?;
+    let mut on_published = on_published;
+    let commit_hook =
+        |publish: &dyn Fn() -> Result<(), fs_policy::FsPolicyError>| -> Result<(), fs_policy::FsPolicyError> {
+            let commit_result = control.execute_authorized_commit(requirements, || {
+                publish()?;
+                #[cfg(test)]
+                if let Some(hook) = &control.before_publish_receipt_hook {
+                    hook(target.target_path());
+                }
+                // 发布可见后立即在闸门锁内记录 written，避免释放锁到调用方记录之间的竞态窗口。
+                if let Some(callback) = on_published.take() {
+                    callback(
+                        target.target_path().to_string_lossy().into_owned(),
+                        target.file_name().to_string(),
+                        bytes.len() as u64,
+                    );
+                }
+                Ok(())
+            });
+            match commit_result {
+                Ok(Ok(())) => Ok(()),
+                Ok(Err(error)) => Err(error),
+                Err(SideEffectReject::Unauthorized) => Err(fs_policy::FsPolicyError::CommitRejected(
+                    COMMIT_REJECT_UNAUTHORIZED.to_string(),
+                )),
+                Err(SideEffectReject::Cancelled) => Err(fs_policy::FsPolicyError::CommitRejected(
+                    COMMIT_REJECT_CANCELLED.to_string(),
+                )),
+                Err(SideEffectReject::Timeout) => Err(fs_policy::FsPolicyError::CommitRejected(
+                    COMMIT_REJECT_TIMEOUT.to_string(),
+                )),
+                Err(SideEffectReject::Commit(message)) => {
+                    Err(fs_policy::FsPolicyError::CommitRejected(message))
+                }
+            }
+        };
+    fs_policy::write_controlled_export_file(&target, bytes, overwrite, commit_hook)
+        .map_err(map_fs_policy_export_error)?;
+    #[cfg(test)]
+    if let Some(hook) = &control.after_export_publish_hook {
+        hook(target.target_path());
+    }
+    Ok(json!({
+        "savedPath": target.target_path().to_string_lossy(),
+        "fileName": target.file_name(),
+        "sizeBytes": bytes.len() as u64,
+        "extension": target.extension(),
+    }))
 }
 
 async fn tool_pgs_save_job_sup(
@@ -2472,7 +3681,7 @@ async fn tool_pgs_save_job_sup(
         return Ok(Err(RpcError::invalid_params("arguments 必须是对象")));
     };
     for key in obj.keys() {
-        if !matches!(key.as_str(), "id" | "fileName" | "overwrite") {
+        if !matches!(key.as_str(), "id" | "fileName" | "overwrite" | "outputDir") {
             return Ok(Err(RpcError::invalid_params(format!("未知参数：{key}"))));
         }
     }
@@ -2484,12 +3693,70 @@ async fn tool_pgs_save_job_sup(
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
     };
+    let output_dir = match optional_string_arg(args, &["outputDir"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
     let overwrite = match optional_bool_arg(args, "overwrite") {
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
     };
 
-    if let Err(reject) = control.try_admit_side_effect(McpAccessMode::ReadWrite, None) {
+    if let Some(output_dir_raw) = output_dir {
+        let requirements = requirements_with_output_dir(McpPermissionTier::LocalProcess);
+        let policy = match check_dynamic_permission(
+            "subtitle_pgs_save_job_sup",
+            requirements,
+            control,
+        ) {
+            Ok(policy) => policy,
+            Err(outcome) => return Ok(Ok(outcome)),
+        };
+        let ctx_clone = ctx.clone();
+        let control_worker = control.clone();
+        let output_dir_path = PathBuf::from(output_dir_raw);
+        let result = run_blocking_with_control(control, move |_token, _deadline| {
+            let (default_file_name, bytes) = match ctx_clone.pgs.read_job_sup(&id) {
+                SupReadResult::Ok { file_name, bytes } => (file_name, bytes),
+                SupReadResult::NotFound => {
+                    return Err(ControlledExportError::Failed(
+                        "任务不存在或已过期".to_string(),
+                    ))
+                }
+                SupReadResult::NotReady(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "任务尚未完成，无法导出 .sup".to_string(),
+                    ))
+                }
+                SupReadResult::Expired(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "产物文件已过期或被清理，请重新渲染".to_string(),
+                    ))
+                }
+            };
+            let raw_name = file_name.unwrap_or(default_file_name);
+            write_export_target_controlled(
+                &control_worker,
+                &policy,
+                &ctx_clone.paths.data_dir,
+                Some(&output_dir_path),
+                &raw_name,
+                &bytes,
+                overwrite,
+                &[".sup"],
+                ".sup",
+                requirements,
+                None,
+            )
+        })
+        .await?;
+        return match result {
+            Ok(payload) => Ok(Ok(ToolOutcome::SuccessJson(payload))),
+            Err(error) => export_error_to_handler(error),
+        };
+    }
+
+    if let Err(reject) = control.try_admit_side_effect(AuthorizationRequirements::local_process(), None) {
         return Err(side_effect_reject_to_abort(reject));
     }
 
@@ -2532,6 +3799,1700 @@ async fn tool_pgs_save_job_sup(
             None => Err(control.classify_abort(abort_reason)),
         },
     }
+}
+
+async fn tool_list_style_presets(
+    ctx: &McpContext,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let presets_store = Arc::clone(&ctx.presets);
+    let listed =
+        run_blocking_with_control(control, move |_token, _deadline| {
+            presets_store.list_all_style_presets()
+        })
+        .await?;
+    match listed {
+        Ok(entries) => {
+            let mut presets = Vec::with_capacity(entries.len());
+            for (id, preset) in entries {
+                let built_in = id != "custom";
+                let mut object = match serde_json::to_value(&preset) {
+                    Ok(Value::Object(map)) => map,
+                    Ok(_) => Map::new(),
+                    Err(error) => {
+                        return Ok(Err(RpcError::internal(format!(
+                            "序列化样式预设失败：{error}"
+                        ))))
+                    }
+                };
+                object.insert("id".to_string(), Value::String(id));
+                object.insert("builtIn".to_string(), Value::Bool(built_in));
+                presets.push(Value::Object(object));
+            }
+            let count = presets.len();
+            Ok(to_json(json!({ "count": count, "presets": presets }))
+                .map(ToolOutcome::SuccessJson))
+        }
+        Err(error) => Ok(Ok(ToolOutcome::Error(format!(
+            "读取样式预设失败：{error}"
+        )))),
+    }
+}
+
+async fn tool_validate_timeline(
+    _ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let inline_srt = match optional_string_arg(args, &["srt", "input", "text", "content"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_validate_timeline",
+        inline_srt,
+        file_path,
+        McpPermissionTier::ReadInfo,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+    };
+    let result = run_blocking_with_control(control, move |token, deadline| {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return Err(AbortReason::Cancelled);
+        }
+        Ok(validate_srt_timeline(&srt))
+    })
+    .await?;
+    match result {
+        Ok(validation) => Ok(to_json(validation).map(ToolOutcome::SuccessJson)),
+        Err(reason) => Err(reason),
+    }
+}
+
+fn optional_string_or_number_arg(args: &Value, name: &str) -> Result<Option<String>, RpcError> {
+    let Some(obj) = args.as_object() else {
+        return Err(RpcError::invalid_params("arguments 必须是对象"));
+    };
+    match obj.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(text)) => Ok(Some(text.clone())),
+        Some(Value::Number(number)) => Ok(Some(number.to_string())),
+        Some(_) => Err(RpcError::invalid_params(format!(
+            "参数 {name} 必须是字符串或数字"
+        ))),
+    }
+}
+
+async fn tool_adjust_timeline(
+    _ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let inline_srt = match optional_string_arg(args, &["srt", "input", "text", "content"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let offset_ms = match args.get("offsetMs") {
+        None | Some(Value::Null) => 0i64,
+        Some(Value::Number(number)) => match number.as_i64() {
+            Some(value) => value,
+            None => return Ok(Err(RpcError::invalid_params("offsetMs 必须是整数"))),
+        },
+        Some(_) => return Ok(Err(RpcError::invalid_params("offsetMs 必须是整数"))),
+    };
+    let defaults = AdjustTimelineOptions::default();
+    let source_fps_raw = match optional_string_or_number_arg(args, "sourceFps") {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let target_fps_raw = match optional_string_or_number_arg(args, "targetFps") {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let source_fps = match source_fps_raw {
+        Some(raw) => match FpsRational::parse(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                return Ok(Err(RpcError::invalid_params(format!(
+                    "sourceFps 无效：{error}"
+                ))))
+            }
+        },
+        None => defaults.source_fps,
+    };
+    let target_fps = match target_fps_raw {
+        Some(raw) => match FpsRational::parse(&raw) {
+            Ok(value) => value,
+            Err(error) => {
+                return Ok(Err(RpcError::invalid_params(format!(
+                    "targetFps 无效：{error}"
+                ))))
+            }
+        },
+        None => defaults.target_fps,
+    };
+    let negative_policy = match optional_string_arg(args, &["negativePolicy", "negative_policy"]) {
+        Ok(None) => NegativeTimePolicy::default(),
+        Ok(Some(raw)) => match raw.trim() {
+            "clamp_to_zero" | "clampToZero" | "ClampToZero" => NegativeTimePolicy::ClampToZero,
+            "drop_cue" | "dropCue" | "DropCue" => NegativeTimePolicy::DropCue,
+            "error" | "Error" => NegativeTimePolicy::Error,
+            _ => {
+                return Ok(Err(RpcError::invalid_params(
+                    "negativePolicy 必须是 clamp_to_zero、drop_cue 或 error",
+                )))
+            }
+        },
+        Err(err) => return Ok(Err(err)),
+    };
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_adjust_timeline",
+        inline_srt,
+        file_path,
+        McpPermissionTier::LocalProcess,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+    };
+    let options = AdjustTimelineOptions {
+        source_fps,
+        target_fps,
+        offset_ms,
+        negative_time_policy: negative_policy,
+    };
+    let result = run_blocking_with_control(control, move |token, deadline| {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return Err(AbortReason::Cancelled);
+        }
+        Ok(adjust_srt_timeline(&srt, &options).map_err(|error| error.to_string()))
+    })
+    .await?;
+    match result {
+        Ok(Ok(adjusted)) => Ok(to_json(adjusted).map(ToolOutcome::SuccessJson)),
+        Ok(Err(message)) => Ok(Ok(ToolOutcome::Error(message))),
+        Err(reason) => Err(reason),
+    }
+}
+
+fn default_derive_variants() -> Vec<BilingualVariantSpec> {
+    vec![
+        BilingualVariantSpec {
+            id: "target_only_srt".to_string(),
+            format: BilingualFormat::Srt,
+            mode: BilingualMode::TargetOnly,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: true,
+            strip_filler_words: false,
+            style_preset: None,
+            ass_options: None,
+        },
+        BilingualVariantSpec {
+            id: "bilingual_ass".to_string(),
+            format: BilingualFormat::Ass,
+            mode: BilingualMode::Bilingual,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: true,
+            normalize_punctuation: true,
+            strip_filler_words: false,
+            style_preset: None,
+            ass_options: None,
+        },
+    ]
+}
+
+#[derive(Clone, Debug)]
+struct DerivedExportFileReport {
+    id: String,
+    format: String,
+    path: Option<String>,
+    file_name: String,
+    size_bytes: Option<u64>,
+    status: &'static str,
+    error: Option<String>,
+}
+
+impl DerivedExportFileReport {
+    fn written(
+        id: String,
+        format: String,
+        path: Option<String>,
+        file_name: String,
+        size_bytes: Option<u64>,
+    ) -> Self {
+        Self {
+            id,
+            format,
+            path,
+            file_name,
+            size_bytes,
+            status: "written",
+            error: None,
+        }
+    }
+
+    fn failed(id: String, format: String, file_name: String, error: String) -> Self {
+        Self {
+            id,
+            format,
+            path: None,
+            file_name,
+            size_bytes: None,
+            status: "failed",
+            error: Some(error),
+        }
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "format": self.format,
+            "path": self.path,
+            "fileName": self.file_name,
+            "sizeBytes": self.size_bytes,
+            "status": self.status,
+            "error": self.error,
+        })
+    }
+}
+
+fn derive_abort_message(reason: AbortReason) -> &'static str {
+    match reason {
+        AbortReason::Unauthorized => "权限已撤销，已停止导出",
+        AbortReason::Cancelled => "请求已取消，已停止导出",
+        AbortReason::Timeout => "工具执行超时，已停止导出",
+    }
+}
+
+fn build_derive_bilingual_report_payload(
+    cue_count: usize,
+    files: &[DerivedExportFileReport],
+    force_error: bool,
+) -> (Value, bool) {
+    let written_count = files
+        .iter()
+        .filter(|file| file.status == "written")
+        .count();
+    let failed_count = files
+        .iter()
+        .filter(|file| file.status == "failed")
+        .count();
+    let partial_failure = failed_count > 0 || force_error;
+    let all_written = !partial_failure;
+    let payload = json!({
+        "cueCount": cue_count,
+        "files": files.iter().map(DerivedExportFileReport::to_json).collect::<Vec<_>>(),
+        "writtenCount": written_count,
+        "failedCount": failed_count,
+        "allWritten": all_written,
+        "partialFailure": partial_failure,
+        "isError": partial_failure,
+    });
+    (payload, partial_failure)
+}
+
+enum DeriveWorkResult {
+    Done { payload: Value, partial_failure: bool },
+    ToolError(String),
+    Abort(AbortReason),
+}
+
+async fn tool_derive_bilingual(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let bilingual_srt = match optional_string_arg(args, &["bilingualSrt"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let original_srt = match optional_string_arg(args, &["originalSrt"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let translated_srt = match optional_string_arg(args, &["translatedSrt"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let ai_job_id = match optional_string_arg(args, &["aiJobId"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let output_dir = match optional_string_arg(args, &["outputDir"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let base_file_name = match optional_string_arg(args, &["baseFileName"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let overwrite = match optional_bool_arg(args, "overwrite") {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let variants = match args.get("variants") {
+        None | Some(Value::Null) => default_derive_variants(),
+        Some(value) => match serde_json::from_value::<Vec<BilingualVariantSpec>>(value.clone()) {
+            Ok(list) if !list.is_empty() => list,
+            Ok(_) => return Ok(Err(RpcError::invalid_params("variants 不能为空数组"))),
+            Err(error) => {
+                return Ok(Err(RpcError::invalid_params(format!(
+                    "variants 参数无效：{error}"
+                ))))
+            }
+        },
+    };
+
+    let pair_present = original_srt.is_some() || translated_srt.is_some();
+    if pair_present && (original_srt.is_none() || translated_srt.is_none()) {
+        return Ok(Err(RpcError::invalid_params(
+            "originalSrt 与 translatedSrt 必须成对提供",
+        )));
+    }
+    let source_count = [
+        bilingual_srt.is_some(),
+        file_path.is_some(),
+        pair_present,
+        ai_job_id.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if source_count != 1 {
+        return Ok(Err(RpcError::invalid_params(
+            "必须且只能提供一种输入：bilingualSrt、filePath、originalSrt+translatedSrt 或 aiJobId",
+        )));
+    }
+
+    if file_path.is_some() {
+        if let Err(outcome) = check_dynamic_permission(
+            "subtitle_derive_bilingual",
+            requirements_with_file_access(McpPermissionTier::LocalProcess),
+            control,
+        ) {
+            return Ok(Ok(outcome));
+        }
+    }
+    if output_dir.is_some() {
+        if let Err(outcome) = check_dynamic_permission(
+            "subtitle_derive_bilingual",
+            requirements_with_output_dir(McpPermissionTier::LocalProcess),
+            control,
+        ) {
+            return Ok(Ok(outcome));
+        }
+    }
+    if ai_job_id.is_some() {
+        if let Err(outcome) = check_dynamic_permission(
+            "subtitle_derive_bilingual",
+            requirements_with_ai_tools(),
+            control,
+        ) {
+            return Ok(Ok(outcome));
+        }
+    }
+
+    let input = if let Some(text) = bilingual_srt {
+        DeriveBilingualInput {
+            bilingual_srt: Some(text),
+            ..DeriveBilingualInput::default()
+        }
+    } else if let Some(raw_path) = file_path.clone() {
+        let text = match read_subtitle_file_with_policy(
+            "subtitle_derive_bilingual",
+            raw_path,
+            McpPermissionTier::LocalProcess,
+            control,
+        )
+        .await?
+        {
+            Ok(value) => value,
+            Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+            Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+        };
+        DeriveBilingualInput {
+            bilingual_srt: Some(text),
+            ..DeriveBilingualInput::default()
+        }
+    } else if let (Some(original), Some(translated)) = (original_srt, translated_srt) {
+        DeriveBilingualInput {
+            bilingual_srt: None,
+            original_srt: Some(original),
+            translated_srt: Some(translated),
+        }
+    } else if let Some(id) = ai_job_id {
+        let text = match ctx.ai_jobs.get_job_result(&id) {
+            AiJobResultLookup::Ready(payload) => match payload.result {
+                AiJobResultData::Translate(result) => result.bilingual_srt,
+                AiJobResultData::Review(result) => result.reviewed_srt,
+            },
+            AiJobResultLookup::NotReady(_) => {
+                return Ok(Ok(ToolOutcome::Error(
+                    "AI 任务尚未完成，无法派生双语字幕".to_string(),
+                )))
+            }
+            AiJobResultLookup::Expired(_) => {
+                return Ok(Ok(ToolOutcome::Error(
+                    "AI 任务产物已过期或被清理，请重新运行任务".to_string(),
+                )))
+            }
+            AiJobResultLookup::NotFound => {
+                return Ok(Ok(ToolOutcome::Error(
+                    "AI 任务不存在或已过期".to_string(),
+                )))
+            }
+        };
+        DeriveBilingualInput {
+            bilingual_srt: Some(text),
+            ..DeriveBilingualInput::default()
+        }
+    } else {
+        return Ok(Err(RpcError::invalid_params("缺少有效的字幕输入")));
+    };
+
+    let base_name = match base_file_name {
+        Some(name) => name,
+        None => file_path
+            .as_deref()
+            .and_then(|raw| Path::new(raw).file_stem())
+            .and_then(|stem| stem.to_str())
+            .filter(|stem| !stem.is_empty())
+            .unwrap_or("subtitles")
+            .to_string(),
+    };
+    let planned_files: Vec<(String, String, String)> = variants
+        .iter()
+        .map(|variant| {
+            let format_name = match variant.format {
+                BilingualFormat::Srt => "srt",
+                BilingualFormat::Ass => "ass",
+            };
+            let file_name = format!("{base_name}.{}.{}", variant.id, format_name);
+            (variant.id.clone(), format_name.to_string(), file_name)
+        })
+        .collect();
+    let policy = control.current_policy();
+    let control_worker = control.clone();
+    let ctx_worker = ctx.clone();
+    let data_dir = ctx.paths.data_dir.clone();
+    let output_dir_path = output_dir.map(PathBuf::from);
+    let requirements = if output_dir_path.is_some() {
+        requirements_with_output_dir(McpPermissionTier::LocalProcess)
+    } else {
+        AuthorizationRequirements::local_process()
+    };
+    let progress = Arc::new(Mutex::new(Vec::<DerivedExportFileReport>::new()));
+    let cue_count = Arc::new(AtomicUsize::new(0));
+    let progress_worker = Arc::clone(&progress);
+    let cue_count_worker = Arc::clone(&cue_count);
+
+    let work_result = run_blocking_with_control(control, move |token, deadline| {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return DeriveWorkResult::Abort(AbortReason::Cancelled);
+        }
+        let preset_lookup = |name: &str| ctx_worker.presets.find_style_preset(name).ok().flatten();
+        let derived = match derive_bilingual_subtitles(&input, &variants, Some(&preset_lookup)) {
+            Ok(result) => result,
+            Err(error) => return DeriveWorkResult::ToolError(format!("派生字幕失败：{error}")),
+        };
+        cue_count_worker.store(derived.cue_count, Ordering::SeqCst);
+        let mut stop_message: Option<String> = None;
+        for variant in &derived.variants {
+            let format_name = match variant.format {
+                BilingualFormat::Srt => "srt",
+                BilingualFormat::Ass => "ass",
+            };
+            let allowed_extensions: &[&str] = match variant.format {
+                BilingualFormat::Srt => &[".srt"],
+                BilingualFormat::Ass => &[".ass"],
+            };
+            let default_ext = match variant.format {
+                BilingualFormat::Srt => ".srt",
+                BilingualFormat::Ass => ".ass",
+            };
+            let file_name = format!(
+                "{base_name}.{}.{}",
+                variant.id, variant.suggested_extension
+            );
+            if let Some(message) = stop_message.clone() {
+                progress_worker
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .push(DerivedExportFileReport::failed(
+                        variant.id.clone(),
+                        format_name.to_string(),
+                        file_name,
+                        message,
+                    ));
+                continue;
+            }
+            let report_id = variant.id.clone();
+            let report_format = format_name.to_string();
+            let progress_callback = Arc::clone(&progress_worker);
+            let on_published = Some(Box::new(
+                move |saved_path: String, confirmed_file_name: String, size_bytes: u64| {
+                    progress_callback
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(DerivedExportFileReport::written(
+                            report_id,
+                            report_format,
+                            Some(saved_path),
+                            confirmed_file_name,
+                            Some(size_bytes),
+                        ));
+                },
+            ) as PublishedExportCallback);
+            match write_export_target_controlled(
+                &control_worker,
+                &policy,
+                &data_dir,
+                output_dir_path.as_deref(),
+                &file_name,
+                variant.content.as_bytes(),
+                overwrite,
+                allowed_extensions,
+                default_ext,
+                requirements,
+                on_published,
+            ) {
+                Ok(_payload) => {
+                    // written 回执已由 on_published 在发布提交闸门锁内记录。
+                }
+                Err(ControlledExportError::Failed(message)) => {
+                    let already_written = progress_worker
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .iter()
+                        .any(|file| {
+                            file.id == variant.id
+                                && file.status == "written"
+                        });
+                    if !already_written {
+                        progress_worker
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(DerivedExportFileReport::failed(
+                                variant.id.clone(),
+                                format_name.to_string(),
+                                file_name,
+                                message,
+                            ));
+                    }
+                }
+                Err(error) => {
+                    let abort_reason = match error {
+                        ControlledExportError::Unauthorized => AbortReason::Unauthorized,
+                        ControlledExportError::Cancelled => AbortReason::Cancelled,
+                        ControlledExportError::Timeout => AbortReason::Timeout,
+                        ControlledExportError::Failed(_) => unreachable!("handled above"),
+                    };
+                    let (written_count, already_reported) = {
+                        let reports = progress_worker
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner());
+                        (
+                            reports
+                                .iter()
+                                .filter(|file| file.status == "written")
+                                .count(),
+                            reports.iter().any(|file| file.id == variant.id),
+                        )
+                    };
+                    if written_count == 0 {
+                        return DeriveWorkResult::Abort(abort_reason);
+                    }
+                    // 已有文件成功发布：不得继续尝试后续发布，保留已完成结果并报告剩余失败。
+                    let message = derive_abort_message(abort_reason).to_string();
+                    if !already_reported {
+                        progress_worker
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .push(DerivedExportFileReport::failed(
+                                variant.id.clone(),
+                                format_name.to_string(),
+                                file_name,
+                                message.clone(),
+                            ));
+                    }
+                    stop_message = Some(message);
+                }
+            }
+        }
+        let reports = progress_worker
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let (payload, partial_failure) =
+            build_derive_bilingual_report_payload(derived.cue_count, &reports, false);
+        DeriveWorkResult::Done {
+            payload,
+            partial_failure,
+        }
+    })
+    .await;
+    let work = match work_result {
+        Ok(work) => work,
+        Err(reason) => {
+            let mut confirmed = control.snapshot_derive_progress(&progress).await;
+            if confirmed.is_empty() {
+                return Err(reason);
+            }
+            let message = derive_abort_message(reason).to_string();
+            for (id, format, file_name) in planned_files.iter().skip(confirmed.len()) {
+                confirmed.push(DerivedExportFileReport::failed(
+                    id.clone(),
+                    format.clone(),
+                    file_name.clone(),
+                    message.clone(),
+                ));
+            }
+            let cue_count = cue_count.load(Ordering::SeqCst);
+            let (payload, _) =
+                build_derive_bilingual_report_payload(cue_count, &confirmed, true);
+            return Ok(Ok(ToolOutcome::ErrorJson(payload)));
+        }
+    };
+    match work {
+        DeriveWorkResult::Done {
+            payload,
+            partial_failure: false,
+        } => Ok(Ok(ToolOutcome::SuccessJson(payload))),
+        DeriveWorkResult::Done {
+            payload,
+            partial_failure: true,
+        } => Ok(Ok(ToolOutcome::ErrorJson(payload))),
+        DeriveWorkResult::ToolError(message) => Ok(Ok(ToolOutcome::Error(message))),
+        DeriveWorkResult::Abort(reason) => Err(reason),
+    }
+}
+
+async fn tool_video_probe(
+    _ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let file_path = match required_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let requirements = AuthorizationRequirements {
+        base_tier: McpPermissionTier::ReadInfo,
+        alternate_base_tier: None,
+        requires_file_access: true,
+        requires_output_dir: false,
+    };
+    let policy = match check_dynamic_permission("subtitle_video_probe", requirements, control) {
+        Ok(policy) => policy,
+        Err(outcome) => return Ok(Ok(outcome)),
+    };
+    let path = PathBuf::from(file_path);
+    let validated = run_blocking_with_control(control, move |token, deadline| -> Result<Result<PathBuf, String>, AbortReason> {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return Err(AbortReason::Cancelled);
+        }
+        Ok(fs_policy::validate_whitelisted_read_path(
+            &policy,
+            &path,
+            fs_policy::VIDEO_PROBE_EXTENSIONS,
+        )
+        .map_err(|error| format!("视频路径校验失败：{error}")))
+    })
+    .await?;
+    let validated_path = match validated {
+        Ok(Ok(path)) => path,
+        Ok(Err(message)) => return Ok(Ok(ToolOutcome::Error(message))),
+        Err(reason) => return Err(reason),
+    };
+
+    let mut cancel_token = control.cancel.token();
+    let (cancel_tx, cancel_rx) = oneshot::channel::<()>();
+    let cancel_task = tokio::spawn(async move {
+        if cancel_token.is_cancelled() {
+            let _ = cancel_tx.send(());
+            return;
+        }
+        cancel_token.cancelled().await;
+        let _ = cancel_tx.send(());
+    });
+    let remaining = control
+        .std_deadline()
+        .saturating_duration_since(StdInstant::now());
+    let timeout = crate::media::MCP_VIDEO_PROBE_TIMEOUT
+        .min(remaining.max(Duration::from_millis(1)));
+    let probe_result = await_with_control(
+        control,
+        crate::media::probe_video_for_mcp(&validated_path, timeout, Some(cancel_rx), None),
+    )
+    .await;
+    cancel_task.abort();
+    let probe_result = probe_result?;
+    match probe_result {
+        Ok(result) => Ok(to_json(result).map(ToolOutcome::SuccessJson)),
+        Err(error) => Ok(Ok(ToolOutcome::Error(format!(
+            "视频探测失败（{}）：{error}",
+            error.code()
+        )))),
+    }
+}
+
+fn extract_export_ai_text(
+    payload: crate::ai_jobs::AiJobResultPayload,
+    variant: &str,
+) -> Result<String, String> {
+    match payload.result {
+        AiJobResultData::Translate(result) => match variant {
+            "primary" => Ok(result.primary_srt),
+            "bilingual" => Ok(result.bilingual_srt),
+            "target_only" => Ok(result.target_only_srt),
+            "reviewed" => Err("翻译任务不支持 reviewed 变体".to_string()),
+            _ => Err(format!("未知 AI 产物变体：{variant}")),
+        },
+        AiJobResultData::Review(result) => match variant {
+            "reviewed" | "primary" => Ok(result.reviewed_srt),
+            "bilingual" => Err("审阅任务不支持 bilingual 变体".to_string()),
+            "target_only" => Err("审阅任务不支持 target_only 变体".to_string()),
+            _ => Err(format!("未知 AI 产物变体：{variant}")),
+        },
+    }
+}
+
+async fn tool_export_file(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let Some(obj) = args.as_object() else {
+        return Ok(Err(RpcError::invalid_params("arguments 必须是对象")));
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "content"
+                | "format"
+                | "aiJobId"
+                | "variant"
+                | "pgsJobId"
+                | "fileName"
+                | "outputDir"
+                | "overwrite"
+        ) {
+            return Ok(Err(RpcError::invalid_params(format!("未知参数：{key}"))));
+        }
+    }
+    let content = match optional_string_arg(args, &["content"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let format = match optional_string_arg(args, &["format"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let ai_job_id = match optional_string_arg(args, &["aiJobId"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let variant = match optional_string_arg(args, &["variant"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let pgs_job_id = match optional_string_arg(args, &["pgsJobId"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let file_name = match required_string_arg(args, &["fileName"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let output_dir = match optional_string_arg(args, &["outputDir"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let overwrite = match optional_bool_arg(args, "overwrite") {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    let inline_present = content.is_some() || format.is_some();
+    let source_count = [
+        inline_present,
+        ai_job_id.is_some(),
+        pgs_job_id.is_some(),
+    ]
+    .into_iter()
+    .filter(|present| *present)
+    .count();
+    if source_count != 1 {
+        return Ok(Err(RpcError::invalid_params(
+            "必须且只能提供一种导出源：content+format、aiJobId 或 pgsJobId",
+        )));
+    }
+    if inline_present {
+        if content.is_none() || format.is_none() {
+            return Ok(Err(RpcError::invalid_params(
+                "内联导出必须同时提供 content 与 format",
+            )));
+        }
+        if !matches!(format.as_deref(), Some("srt") | Some("ass")) {
+            return Ok(Err(RpcError::invalid_params(
+                "format 必须为 srt 或 ass",
+            )));
+        }
+        if variant.is_some() {
+            return Ok(Err(RpcError::invalid_params(
+                "variant 仅适用于 aiJobId 导出",
+            )));
+        }
+    }
+    if ai_job_id.is_some() {
+        if variant.is_none() {
+            return Ok(Err(RpcError::invalid_params(
+                "aiJobId 导出必须提供 variant",
+            )));
+        }
+    } else if variant.is_some() {
+        return Ok(Err(RpcError::invalid_params(
+            "variant 仅适用于 aiJobId 导出",
+        )));
+    }
+
+    if output_dir.is_some() {
+        if let Err(outcome) = check_dynamic_permission(
+            "subtitle_export_file",
+            requirements_with_output_dir(McpPermissionTier::LocalProcess),
+            control,
+        ) {
+            return Ok(Ok(outcome));
+        }
+    }
+    if ai_job_id.is_some() {
+        if let Err(outcome) = check_dynamic_permission(
+            "subtitle_export_file",
+            requirements_with_ai_tools(),
+            control,
+        ) {
+            return Ok(Ok(outcome));
+        }
+    }
+
+    enum ExportSource {
+        Inline { content: String, format: String },
+        Ai { id: String, variant: String },
+        Pgs { id: String },
+    }
+    let source = if let Some(content) = content {
+        ExportSource::Inline {
+            content,
+            format: format.unwrap_or_else(|| "srt".to_string()),
+        }
+    } else if let Some(id) = ai_job_id {
+        ExportSource::Ai {
+            id,
+            variant: variant.unwrap_or_else(|| "primary".to_string()),
+        }
+    } else if let Some(id) = pgs_job_id {
+        ExportSource::Pgs { id }
+    } else {
+        return Ok(Err(RpcError::invalid_params("缺少导出源")));
+    };
+
+    let requirements = if output_dir.is_some() {
+        requirements_with_output_dir(McpPermissionTier::LocalProcess)
+    } else {
+        AuthorizationRequirements::local_process()
+    };
+    let policy = control.current_policy();
+    let control_worker = control.clone();
+    let ctx_worker = ctx.clone();
+    let data_dir = ctx.paths.data_dir.clone();
+    let output_dir_path = output_dir.map(PathBuf::from);
+
+    let result = run_blocking_with_control(control, move |token, deadline| {
+        if token.is_cancelled() || StdInstant::now() >= deadline {
+            return Err(ControlledExportError::Cancelled);
+        }
+        let prepared: (Vec<u8>, &'static [&'static str], &'static str) = match source {
+            ExportSource::Inline { content, format } => match format.as_str() {
+                "srt" => (content.into_bytes(), &[".srt"], ".srt"),
+                "ass" => (content.into_bytes(), &[".ass"], ".ass"),
+                other => {
+                    return Err(ControlledExportError::Failed(format!(
+                        "不支持的导出格式：{other}"
+                    )))
+                }
+            },
+            ExportSource::Ai { id, variant } => match ctx_worker.ai_jobs.get_job_result(&id) {
+                AiJobResultLookup::Ready(payload) => match extract_export_ai_text(payload, &variant)
+                {
+                    Ok(text) => (text.into_bytes(), &[".srt"], ".srt"),
+                    Err(message) => return Err(ControlledExportError::Failed(message)),
+                },
+                AiJobResultLookup::NotReady(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "AI 任务尚未完成，无法导出".to_string(),
+                    ))
+                }
+                AiJobResultLookup::Expired(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "AI 任务产物已过期或被清理，请重新运行任务".to_string(),
+                    ))
+                }
+                AiJobResultLookup::NotFound => {
+                    return Err(ControlledExportError::Failed(
+                        "AI 任务不存在或已过期".to_string(),
+                    ))
+                }
+            },
+            ExportSource::Pgs { id } => match ctx_worker.pgs.read_job_sup(&id) {
+                SupReadResult::Ok { bytes, .. } => (bytes, &[".sup"], ".sup"),
+                SupReadResult::NotFound => {
+                    return Err(ControlledExportError::Failed(
+                        "任务不存在或已过期".to_string(),
+                    ))
+                }
+                SupReadResult::NotReady(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "任务尚未完成，无法导出 .sup".to_string(),
+                    ))
+                }
+                SupReadResult::Expired(_) => {
+                    return Err(ControlledExportError::Failed(
+                        "产物文件已过期或被清理，请重新渲染".to_string(),
+                    ))
+                }
+            },
+        };
+        let (bytes, allowed_extensions, default_ext) = prepared;
+        write_export_target_controlled(
+            &control_worker,
+            &policy,
+            &data_dir,
+            output_dir_path.as_deref(),
+            &file_name,
+            &bytes,
+            overwrite,
+            allowed_extensions,
+            default_ext,
+            requirements,
+            None,
+        )
+    })
+    .await?;
+    match result {
+        Ok(payload) => Ok(Ok(ToolOutcome::SuccessJson(payload))),
+        Err(error) => export_error_to_handler(error),
+    }
+}
+
+async fn tool_ai_list_profiles(
+    ctx: &McpContext,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let vault = Arc::clone(&ctx.vault);
+    let presets = Arc::clone(&ctx.presets);
+    let loaded = run_blocking_with_control(control, move |_token, _deadline| {
+        let view = vault.list_sanitized_profiles()?;
+        let prompt_presets = presets.list_all_prompt_presets()?;
+        let glossaries = presets.list_glossaries()?;
+        let prompt_items: Vec<Value> = prompt_presets
+            .into_iter()
+            .map(|preset| {
+                json!({
+                    "id": preset.id,
+                    "name": preset.name,
+                    "description": preset.description,
+                    "isBuiltIn": preset.is_built_in,
+                })
+            })
+            .collect();
+        let glossary_items: Vec<Value> = glossaries
+            .into_iter()
+            .map(|glossary| {
+                json!({
+                    "id": glossary.id,
+                    "name": glossary.name,
+                })
+            })
+            .collect();
+        Ok::<Value, crate::vault::VaultError>(json!({
+            "ready": view.ready,
+            "revision": view.revision,
+            "activeTranslationProfileId": view.active_translation_profile_id,
+            "profiles": view.profiles,
+            "cleaner": view.cleaner,
+            "promptPresets": prompt_items,
+            "glossaries": glossary_items,
+        }))
+    })
+    .await?;
+    match loaded {
+        Ok(value) => Ok(Ok(ToolOutcome::SuccessJson(value))),
+        Err(error) => Ok(Ok(ToolOutcome::Error(format!(
+            "读取 AI 配置失败：{error}"
+        )))),
+    }
+}
+
+async fn tool_ai_create_review_job(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let parsed = (|| -> Result<_, RpcError> {
+        reject_unknown_args(
+            args,
+            &[
+                "srt",
+                "filePath",
+                "profile",
+                "language",
+                "allCapsToNormal",
+                "customRules",
+                "batchSize",
+                "concurrency",
+                "idempotencyKey",
+            ],
+        )?;
+        Ok((
+            optional_string_arg(args, &["srt"])?,
+            optional_string_arg(args, &["filePath"])?,
+            optional_string_arg(args, &["profile"])?,
+            optional_string_arg(args, &["language"])?,
+            optional_bool_arg(args, "allCapsToNormal")?,
+            optional_string_arg(args, &["customRules"])?,
+            optional_usize_arg(args, "batchSize")?,
+            optional_usize_arg(args, "concurrency")?,
+            optional_string_arg(args, &["idempotencyKey"])?,
+        ))
+    })();
+    let (
+        inline_srt,
+        file_path,
+        profile,
+        language,
+        all_caps_to_normal,
+        custom_rules,
+        batch_size,
+        concurrency,
+        idempotency_key,
+    ) = match parsed {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    let requires_file_access = file_path.is_some();
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_ai_create_review_job",
+        inline_srt,
+        file_path,
+        McpPermissionTier::AiTools,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+    };
+
+    let config = match ctx
+        .vault
+        .resolve_execution_config(VaultScope::Cleaner, profile.as_deref())
+    {
+        Ok(config) => config,
+        Err(error) => {
+            return Ok(Ok(ToolOutcome::Error(format!(
+                "解析 AI 模型配置失败：{error}"
+            ))))
+        }
+    };
+
+    let mut input = AiReviewJobInput::default();
+    input.srt = srt;
+    if let Some(language) = language {
+        input.language = language;
+    }
+    input.all_caps_to_normal = all_caps_to_normal;
+    input.custom_rules = custom_rules;
+    input.profile_id_or_name = profile;
+    if let Some(batch_size) = batch_size {
+        input.batch_size = batch_size;
+    }
+    if let Some(concurrency) = concurrency {
+        input.concurrency = concurrency;
+    }
+    input.idempotency_key = idempotency_key;
+
+    let requirements = if requires_file_access {
+        requirements_with_file_access(McpPermissionTier::AiTools)
+    } else {
+        requirements_with_ai_tools()
+    };
+    if let Err(reject) = control.try_admit_side_effect(requirements, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
+    let ai_jobs = Arc::clone(&ctx.ai_jobs);
+    let created = control
+        .execute_authorized_commit(requirements, move || {
+            ai_jobs.create_review_job(input, config)
+        })
+        .map_err(side_effect_reject_to_abort)?;
+    match created {
+        Ok(snapshot) => Ok(to_json(snapshot).map(ToolOutcome::SuccessJson)),
+        Err(error) => Ok(Ok(ToolOutcome::Error(format!(
+            "创建 AI 审阅任务失败：{error}"
+        )))),
+    }
+}
+
+async fn tool_ai_create_translate_job(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let parsed = (|| -> Result<_, RpcError> {
+        reject_unknown_args(
+            args,
+            &[
+                "srt",
+                "filePath",
+                "profile",
+                "promptPreset",
+                "customStylePrompt",
+                "glossaryName",
+                "inlineGlossary",
+                "targetLanguage",
+                "outputMode",
+                "bilingualOrder",
+                "stripChinesePunctuation",
+                "stripFillerWords",
+                "batchSize",
+                "concurrency",
+                "contextLines",
+                "contextAfterLines",
+                "idempotencyKey",
+            ],
+        )?;
+        let output_mode = match optional_string_arg(args, &["outputMode"])? {
+            None => None,
+            Some(raw) => Some(
+                serde_json::from_value::<AiTranslateOutputMode>(Value::String(raw))
+                    .map_err(|_| {
+                        RpcError::invalid_params(
+                            "outputMode 必须是 bilingual、target_only 或 both",
+                        )
+                    })?,
+            ),
+        };
+        let bilingual_order = match optional_string_arg(args, &["bilingualOrder"])? {
+            None => None,
+            Some(raw) => Some(
+                serde_json::from_value::<BilingualOrder>(Value::String(raw)).map_err(|_| {
+                    RpcError::invalid_params(
+                        "bilingualOrder 必须是 target_first 或 original_first",
+                    )
+                })?,
+            ),
+        };
+        Ok((
+            optional_string_arg(args, &["srt"])?,
+            optional_string_arg(args, &["filePath"])?,
+            optional_string_arg(args, &["profile"])?,
+            optional_string_arg(args, &["promptPreset"])?,
+            optional_string_arg(args, &["customStylePrompt"])?,
+            optional_string_arg(args, &["glossaryName"])?,
+            optional_string_arg(args, &["inlineGlossary"])?,
+            optional_string_arg(args, &["targetLanguage"])?,
+            output_mode,
+            bilingual_order,
+            optional_bool_opt_arg(args, "stripChinesePunctuation")?,
+            optional_bool_opt_arg(args, "stripFillerWords")?,
+            optional_usize_arg(args, "batchSize")?,
+            optional_usize_arg(args, "concurrency")?,
+            optional_usize_arg(args, "contextLines")?,
+            optional_usize_arg(args, "contextAfterLines")?,
+            optional_string_arg(args, &["idempotencyKey"])?,
+        ))
+    })();
+    let (
+        inline_srt,
+        file_path,
+        profile,
+        prompt_preset,
+        custom_style_prompt,
+        glossary_name,
+        inline_glossary,
+        target_language,
+        output_mode,
+        bilingual_order,
+        strip_chinese_punctuation,
+        strip_filler_words,
+        batch_size,
+        concurrency,
+        context_lines,
+        context_after_lines,
+        idempotency_key,
+    ) = match parsed {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+
+    let requires_file_access = file_path.is_some();
+    let srt = match resolve_inline_or_file_subtitle_input(
+        "subtitle_ai_create_translate_job",
+        inline_srt,
+        file_path,
+        McpPermissionTier::AiTools,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
+    };
+
+    let config = match ctx
+        .vault
+        .resolve_execution_config(VaultScope::Translation, profile.as_deref())
+    {
+        Ok(config) => config,
+        Err(error) => {
+            return Ok(Ok(ToolOutcome::Error(format!(
+                "解析 AI 模型配置失败：{error}"
+            ))))
+        }
+    };
+
+    let preset_content = match prompt_preset.as_deref() {
+        None => None,
+        Some(selector) => match ctx.presets.find_prompt_preset(selector) {
+            Ok(Some(preset)) => Some(preset.content),
+            Ok(None) => {
+                return Ok(Ok(ToolOutcome::Error(format!(
+                    "未知提示词预设：{selector}"
+                ))))
+            }
+            Err(error) => {
+                return Ok(Ok(ToolOutcome::Error(format!(
+                    "读取提示词预设失败：{error}"
+                ))))
+            }
+        },
+    };
+    let glossary_from_name = match glossary_name.as_deref() {
+        None => None,
+        Some(selector) => match ctx.presets.find_glossary(selector) {
+            Ok(Some(glossary)) => Some(glossary.content),
+            Ok(None) => {
+                return Ok(Ok(ToolOutcome::Error(format!(
+                    "未知术语表：{selector}"
+                ))))
+            }
+            Err(error) => {
+                return Ok(Ok(ToolOutcome::Error(format!(
+                    "读取术语表失败：{error}"
+                ))))
+            }
+        },
+    };
+
+    let custom_has_content = custom_style_prompt
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|value| !value.is_empty());
+    let style_prompt = if custom_has_content {
+        None
+    } else {
+        preset_content
+    };
+    let mut glossary_parts: Vec<String> = Vec::new();
+    if let Some(content) = glossary_from_name {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            glossary_parts.push(trimmed.to_string());
+        }
+    }
+    if let Some(content) = inline_glossary.as_deref() {
+        let trimmed = content.trim();
+        if !trimmed.is_empty() {
+            glossary_parts.push(trimmed.to_string());
+        }
+    }
+    let glossary = if glossary_parts.is_empty() {
+        None
+    } else {
+        Some(glossary_parts.join("\n"))
+    };
+
+    let mut input = AiTranslateJobInput::default();
+    input.srt = srt;
+    input.profile_id_or_name = profile;
+    input.prompt_preset = prompt_preset;
+    input.custom_style_prompt = custom_style_prompt;
+    input.glossary_name = glossary_name;
+    input.inline_glossary = inline_glossary;
+    if let Some(target_language) = target_language {
+        input.target_language = target_language;
+    }
+    if let Some(output_mode) = output_mode {
+        input.output_mode = output_mode;
+    }
+    if let Some(bilingual_order) = bilingual_order {
+        input.bilingual_order = bilingual_order;
+    }
+    if let Some(strip) = strip_chinese_punctuation {
+        input.strip_chinese_punctuation = strip;
+    }
+    if let Some(strip) = strip_filler_words {
+        input.strip_filler_words = strip;
+    }
+    if let Some(batch_size) = batch_size {
+        input.batch_size = batch_size;
+    }
+    if let Some(concurrency) = concurrency {
+        input.concurrency = concurrency;
+    }
+    if let Some(context_lines) = context_lines {
+        input.context_lines = context_lines;
+    }
+    if let Some(context_after_lines) = context_after_lines {
+        input.context_after_lines = context_after_lines;
+    }
+    input.idempotency_key = idempotency_key;
+
+    let requirements = if requires_file_access {
+        requirements_with_file_access(McpPermissionTier::AiTools)
+    } else {
+        requirements_with_ai_tools()
+    };
+    if let Err(reject) = control.try_admit_side_effect(requirements, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
+    let ai_jobs = Arc::clone(&ctx.ai_jobs);
+    let created = control
+        .execute_authorized_commit(requirements, move || {
+            ai_jobs.create_translate_job(input, config, style_prompt, glossary)
+        })
+        .map_err(side_effect_reject_to_abort)?;
+    match created {
+        Ok(snapshot) => Ok(to_json(snapshot).map(ToolOutcome::SuccessJson)),
+        Err(error) => Ok(Ok(ToolOutcome::Error(format!(
+            "创建 AI 翻译任务失败：{error}"
+        )))),
+    }
+}
+
+fn tool_ai_get_job(ctx: &McpContext, args: &Value) -> Result<ToolOutcome, RpcError> {
+    let job_id = (|| -> Result<String, RpcError> {
+        reject_unknown_args(args, &["jobId"])?;
+        required_string_arg(args, &["jobId"])
+    })()?;
+    match ctx.ai_jobs.get_job(&job_id) {
+        Some(snapshot) => Ok(ToolOutcome::SuccessJson(to_json(snapshot)?)),
+        None => Ok(ToolOutcome::Error(format!(
+            "AI 任务不存在或已过期：{job_id}"
+        ))),
+    }
+}
+
+fn ai_status_name(status: crate::ai_jobs::AiJobStatus) -> String {
+    serde_json::to_value(status)
+        .ok()
+        .and_then(|value| value.as_str().map(str::to_string))
+        .unwrap_or_else(|| format!("{status:?}"))
+}
+
+fn ai_result_too_large_error(
+    job_id: &str,
+    job_kind: AiJobKind,
+    variant: &str,
+    size_bytes: usize,
+) -> Value {
+    let suggested_variant = match variant {
+        "all" => match job_kind {
+            AiJobKind::AiReview => "reviewed",
+            AiJobKind::AiTranslate => "primary",
+        },
+        explicit => explicit,
+    };
+    let file_name = "ai-result.srt";
+    let export_arguments = json!({
+        "aiJobId": job_id,
+        "variant": suggested_variant,
+        "fileName": file_name,
+    });
+    let message = format!(
+        "AI 任务结果内联序列化大小 {size_bytes} 字节超过上限 {MAX_AI_RESULT_INLINE_BYTES} 字节"
+    );
+    json!({
+        "error": message,
+        "code": "result_too_large",
+        "jobId": job_id,
+        "aiJobId": job_id,
+        "requestedVariant": variant,
+        "variant": suggested_variant,
+        "fileName": file_name,
+        "sizeBytes": size_bytes,
+        "maxInlineBytes": MAX_AI_RESULT_INLINE_BYTES,
+        "exportArguments": export_arguments,
+        "suggestions": [
+            "设置 includeCues: false 仅获取字幕文本字段",
+            "使用 cueOffset 与 cueLimit 分页读取 cues",
+            format!(
+                "或调用 subtitle_export_file(aiJobId=\"{job_id}\", variant=\"{suggested_variant}\", fileName=\"{file_name}\") 直接导出到文件"
+            ),
+            "subtitle_export_file 需要 local_process 权限（导出 AI 产物还需 ai_tools 权限），缺少权限时请先在 MCP 设置中开启",
+        ],
+    })
+}
+
+fn tool_ai_get_job_result(
+    ctx: &McpContext,
+    args: &Value,
+) -> Result<ToolOutcome, RpcError> {
+    let parsed = (|| -> Result<_, RpcError> {
+        reject_unknown_args(
+            args,
+            &["jobId", "variant", "includeCues", "cueOffset", "cueLimit"],
+        )?;
+        let job_id = required_string_arg(args, &["jobId"])?;
+        let variant = optional_string_arg(args, &["variant"])?
+            .unwrap_or_else(|| "all".to_string());
+        let include_cues = optional_bool_arg(args, "includeCues")?;
+        let cue_offset = optional_usize_arg(args, "cueOffset")?.unwrap_or(0);
+        let cue_limit = optional_usize_arg(args, "cueLimit")?;
+        Ok((job_id, variant, include_cues, cue_offset, cue_limit))
+    })();
+    let (job_id, requested_variant, include_cues, cue_offset, cue_limit) = parsed?;
+    if !matches!(
+        requested_variant.as_str(),
+        "all" | "primary" | "bilingual" | "target_only" | "reviewed"
+    ) {
+        return Err(RpcError::invalid_params(
+            "variant 必须是 all、primary、bilingual、target_only 或 reviewed",
+        ));
+    }
+
+    let payload = match ctx.ai_jobs.get_job_result(&job_id) {
+        AiJobResultLookup::Ready(payload) => payload,
+        AiJobResultLookup::NotReady(snapshot) => {
+            return Ok(ToolOutcome::Error(format!(
+                "AI 任务尚未完成，结果尚不可用（当前状态：{}）",
+                ai_status_name(snapshot.status)
+            )))
+        }
+        AiJobResultLookup::Expired(_) => {
+            return Ok(ToolOutcome::Error(
+                "AI 任务产物已过期或被清理，请重新运行任务".to_string(),
+            ))
+        }
+        AiJobResultLookup::NotFound => {
+            return Ok(ToolOutcome::Error(
+                "AI 任务不存在或已过期".to_string(),
+            ))
+        }
+    };
+    let snapshot = match ctx.ai_jobs.get_job(&job_id) {
+        Some(snapshot) => snapshot,
+        None => {
+            return Ok(ToolOutcome::Error(
+                "AI 任务不存在或已过期".to_string(),
+            ))
+        }
+    };
+
+    let mut object = Map::new();
+    object.insert("jobId".to_string(), Value::String(job_id.clone()));
+    object.insert("kind".to_string(), to_json(snapshot.kind)?);
+    object.insert("status".to_string(), to_json(snapshot.status)?);
+    object.insert(
+        "variant".to_string(),
+        Value::String(requested_variant.clone()),
+    );
+    object.insert(
+        "artifactId".to_string(),
+        Value::String(payload.artifact_id),
+    );
+    object.insert("sizeBytes".to_string(), json!(payload.size_bytes));
+
+    match payload.result {
+        AiJobResultData::Review(result) => {
+            if !matches!(
+                requested_variant.as_str(),
+                "all" | "reviewed" | "primary"
+            ) {
+                return Ok(ToolOutcome::Error(format!(
+                    "审阅任务不支持 variant={requested_variant}"
+                )));
+            }
+            object.insert(
+                "reviewedSrt".to_string(),
+                Value::String(result.reviewed_srt.clone()),
+            );
+            if requested_variant != "all" {
+                object.insert("srt".to_string(), Value::String(result.reviewed_srt));
+            }
+            object.insert(
+                "suggestions".to_string(),
+                to_json(result.suggestions)?,
+            );
+            object.insert("appliedCount".to_string(), json!(result.applied_count));
+            object.insert("totalCues".to_string(), json!(result.total_cues));
+            object.insert("failedBatches".to_string(), json!(result.failed_batches));
+        }
+        AiJobResultData::Translate(result) => {
+            if !matches!(
+                requested_variant.as_str(),
+                "all" | "primary" | "bilingual" | "target_only"
+            ) {
+                return Ok(ToolOutcome::Error(format!(
+                    "翻译任务不支持 variant={requested_variant}"
+                )));
+            }
+            let AiTranslateResult {
+                target_only_srt,
+                bilingual_srt,
+                primary_srt,
+                output_mode,
+                translated_count,
+                failed_count,
+                total_cues,
+                cues,
+            } = result;
+            match requested_variant.as_str() {
+                "all" => {
+                    object.insert(
+                        "primarySrt".to_string(),
+                        Value::String(primary_srt),
+                    );
+                    object.insert(
+                        "bilingualSrt".to_string(),
+                        Value::String(bilingual_srt),
+                    );
+                    object.insert(
+                        "targetOnlySrt".to_string(),
+                        Value::String(target_only_srt),
+                    );
+                }
+                "primary" => {
+                    object.insert(
+                        "primarySrt".to_string(),
+                        Value::String(primary_srt.clone()),
+                    );
+                    object.insert("srt".to_string(), Value::String(primary_srt));
+                }
+                "bilingual" => {
+                    object.insert(
+                        "bilingualSrt".to_string(),
+                        Value::String(bilingual_srt.clone()),
+                    );
+                    object.insert("srt".to_string(), Value::String(bilingual_srt));
+                }
+                "target_only" => {
+                    object.insert(
+                        "targetOnlySrt".to_string(),
+                        Value::String(target_only_srt.clone()),
+                    );
+                    object.insert("srt".to_string(), Value::String(target_only_srt));
+                }
+                _ => unreachable!("variant validated above"),
+            }
+            object.insert("outputMode".to_string(), to_json(output_mode)?);
+            object.insert("translatedCount".to_string(), json!(translated_count));
+            object.insert("failedCount".to_string(), json!(failed_count));
+            object.insert("totalCues".to_string(), json!(total_cues));
+            if include_cues {
+                let total = cues.len();
+                let offset = cue_offset.min(total);
+                let remaining = total.saturating_sub(offset);
+                let limit = cue_limit.unwrap_or(remaining);
+                let end = offset.saturating_add(limit).min(total);
+                let selected = cues.get(offset..end).unwrap_or(&[]);
+                object.insert("cues".to_string(), to_json(selected)?);
+                object.insert("cueOffset".to_string(), json!(cue_offset));
+                if let Some(limit) = cue_limit {
+                    object.insert("cueLimit".to_string(), json!(limit));
+                }
+            }
+        }
+    }
+
+    let value = Value::Object(object);
+    let serialized_len = serde_json::to_vec(&value)
+        .map_err(|error| RpcError::internal(format!("序列化 AI 任务结果失败：{error}")))?
+        .len();
+    if serialized_len > MAX_AI_RESULT_INLINE_BYTES {
+        return Ok(ToolOutcome::ErrorJson(ai_result_too_large_error(
+            &job_id,
+            snapshot.kind,
+            &requested_variant,
+            serialized_len,
+        )));
+    }
+    Ok(ToolOutcome::SuccessJson(value))
+}
+
+fn tool_ai_cancel_job(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let parsed = (|| -> Result<String, RpcError> {
+        reject_unknown_args(args, &["jobId"])?;
+        required_string_arg(args, &["jobId"])
+    })();
+    let job_id = match parsed {
+        Ok(job_id) => job_id,
+        Err(err) => return Ok(Err(err)),
+    };
+    let requirements = AuthorizationRequirements::local_process_or_ai_tools();
+    if let Err(reject) = control.try_admit_side_effect(requirements, None) {
+        return Err(side_effect_reject_to_abort(reject));
+    }
+    let ai_jobs = Arc::clone(&ctx.ai_jobs);
+    let id_for_commit = job_id.clone();
+    let cancelled = control
+        .execute_authorized_commit(requirements, move || {
+            ai_jobs.cancel_job(&id_for_commit)
+        })
+        .map_err(side_effect_reject_to_abort)?;
+    let (cancel_status, snapshot) = match cancelled {
+        AiCancelResult::Cancelled(snapshot) => ("cancelled", snapshot),
+        AiCancelResult::Cancelling(snapshot) => ("cancelling", snapshot),
+        AiCancelResult::AlreadyTerminal(snapshot) => ("already_terminal", snapshot),
+        AiCancelResult::NotFound => {
+            return Ok(Ok(ToolOutcome::Error(format!(
+                "AI 任务不存在或已过期：{job_id}"
+            ))))
+        }
+    };
+    Ok(to_json(json!({
+        "cancelStatus": cancel_status,
+        "snapshot": snapshot,
+    }))
+    .map(ToolOutcome::SuccessJson))
 }
 
 fn is_ass_color(value: &str) -> bool {
@@ -2658,9 +5619,26 @@ async fn tool_pgs_normalize_ass(
     args: &Value,
     control: &DispatchControl,
 ) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
-    let ass_content = match required_string_arg(args, &["assContent", "ass", "content"]) {
+    let inline_ass = match optional_string_arg(args, &["assContent", "ass", "content"]) {
         Ok(value) => value,
         Err(err) => return Ok(Err(err)),
+    };
+    let file_path = match optional_string_arg(args, &["filePath"]) {
+        Ok(value) => value,
+        Err(err) => return Ok(Err(err)),
+    };
+    let ass_content = match resolve_inline_or_file_subtitle_input(
+        "subtitle_pgs_normalize_ass",
+        inline_ass,
+        file_path,
+        McpPermissionTier::LocalProcess,
+        control,
+    )
+    .await?
+    {
+        Ok(value) => value,
+        Err(ResolvedInputError::Rpc(err)) => return Ok(Err(err)),
+        Err(ResolvedInputError::Tool(outcome)) => return Ok(Ok(outcome)),
     };
     let max_bytes = ctx.pgs.limits().max_ass_bytes;
     run_blocking_with_control(control, move |token, deadline| {
@@ -2810,6 +5788,8 @@ pub(crate) struct ExportTestHooks {
     pub(crate) fixed_temp_name: Option<String>,
     pub(crate) before_commit: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     pub(crate) during_precheck: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    pub(crate) before_publish_commit: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
+    pub(crate) before_sync_dir: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
     pub(crate) after_commit_approved: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
 }
 
@@ -3053,7 +6033,7 @@ mod unix_exports {
             Self::open(exports_dir, data_dir)
         }
 
-        fn sync_dir(&self) {
+        pub(super) fn sync_dir(&self) {
             unsafe {
                 libc::fsync(self.dir_fd.as_raw_fd());
             }
@@ -3179,7 +6159,6 @@ mod unix_exports {
             }
             guard.armed = false;
             drop(file);
-            target_dir.sync_dir();
             match fstatat_no_follow(target_dir.dir_fd.as_raw_fd(), &c_target) {
                 Ok(Some(st)) if is_regular_stat(&st) && stat_identity(&st) == guard.file_id => {
                     Ok(())
@@ -3196,7 +6175,7 @@ mod unix_exports {
             file: File,
             guard: TempExportGuard<'_>,
             target_name: &str,
-            bytes: &[u8],
+            _bytes: &[u8],
         ) -> Result<(), String> {
             let c_target = name_to_cstring(target_name, "目标文件名")?;
             let rc = unsafe {
@@ -3210,7 +6189,6 @@ mod unix_exports {
             };
             if rc == 0 {
                 drop(file);
-                target_dir.sync_dir();
                 return match fstatat_no_follow(target_dir.dir_fd.as_raw_fd(), &c_target) {
                     Ok(Some(st)) if is_regular_stat(&st) && stat_identity(&st) == guard.file_id => {
                         // guard 析构时负责核对 inode 后清理临时名
@@ -3222,63 +6200,13 @@ mod unix_exports {
                 };
             }
             let err = std::io::Error::last_os_error();
+            drop(file);
             if err.kind() == std::io::ErrorKind::AlreadyExists {
-                drop(file);
                 return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
             }
-            // 对不支持硬链接的文件系统回退到在已验证 target_dir.dir_fd 上原子 O_CREAT | O_EXCL 写入。
-            let raw_err = err.raw_os_error();
-            if raw_err == Some(libc::EPERM)
-                || raw_err == Some(libc::ENOTSUP)
-                || raw_err == Some(libc::EOPNOTSUPP)
-                || raw_err == Some(libc::ENOSYS)
-            {
-                drop(file);
-                let fd = unsafe {
-                    libc::openat(
-                        target_dir.dir_fd.as_raw_fd(),
-                        c_target.as_ptr(),
-                        libc::O_WRONLY
-                            | libc::O_CREAT
-                            | libc::O_EXCL
-                            | libc::O_NOFOLLOW
-                            | libc::O_CLOEXEC,
-                        0o600,
-                    )
-                };
-                if fd < 0 {
-                    let open_err = std::io::Error::last_os_error();
-                    if open_err.kind() == std::io::ErrorKind::AlreadyExists {
-                        return Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string());
-                    }
-                    return Err(format!("创建导出文件失败：{open_err}"));
-                }
-                let mut target_file = unsafe { File::from_raw_fd(fd) };
-                let st = fstat_fd(target_file.as_raw_fd(), "导出文件")?;
-                let target_id = stat_identity(&st);
-                let target_guard = TempExportGuard {
-                    dir: target_dir,
-                    c_name: c_target,
-                    file_id: target_id,
-                    armed: true,
-                };
-                if !is_regular_stat(&st) {
-                    return Err("导出目标不是安全普通文件，拒绝写入".to_string());
-                }
-                target_file
-                    .write_all(bytes)
-                    .map_err(|error| format!("写入 .sup 失败：{error}"))?;
-                target_file
-                    .sync_all()
-                    .map_err(|error| format!("同步 .sup 文件失败：{error}"))?;
-                target_dir.sync_dir();
-                // 目标写入成功，解除 target_guard 清理，保留 temp guard 清理临时文件。
-                let mut target_guard = target_guard;
-                target_guard.armed = false;
-                return Ok(());
-            }
-            drop(file);
-            Err(format!("创建导出文件失败：{err}"))
+            Err(format!(
+                "文件系统不支持原子独占发布（硬链接不可用）：{err}"
+            ))
         }
     }
 }
@@ -3492,6 +6420,8 @@ mod windows_exports {
         pub(super) fn root(&self) -> &Path {
             &self.root
         }
+
+        pub(super) fn sync_dir(&self) {}
 
         pub(super) fn open_existing(
             exports_dir: &Path,
@@ -3839,6 +6769,8 @@ mod fallback_exports {
             &self.root
         }
 
+        pub(super) fn sync_dir(&self) {}
+
         pub(super) fn open_existing(
             exports_dir: &Path,
             data_dir: &Path,
@@ -3950,7 +6882,7 @@ mod fallback_exports {
             file: File,
             guard: TempExportGuard,
             target_name: &str,
-            bytes: &[u8],
+            _bytes: &[u8],
         ) -> Result<(), String> {
             drop(file);
             let target = target_dir.root().join(target_name);
@@ -3959,34 +6891,9 @@ mod fallback_exports {
                 Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
                     Err("目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string())
                 }
-                Err(_) => {
-                    let mut target_file = match open_new_no_reparse(&target) {
-                        Ok(file) => file,
-                        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                            return Err(
-                                "目标文件已存在；如需覆盖请显式传入 overwrite=true".to_string()
-                            );
-                        }
-                        Err(error) => return Err(format!("创建导出文件失败：{error}")),
-                    };
-                    let meta = target_file
-                        .metadata()
-                        .map_err(|error| format!("检查导出文件失败：{error}"))?;
-                    if is_symlink_or_reparse(&meta) || !meta.is_file() {
-                        drop(target_file);
-                        let _ = std::fs::remove_file(&target);
-                        return Err("导出目标不是安全普通文件，拒绝写入".to_string());
-                    }
-                    if let Err(error) = target_file
-                        .write_all(bytes)
-                        .and_then(|()| target_file.sync_all())
-                    {
-                        drop(target_file);
-                        let _ = std::fs::remove_file(&target);
-                        return Err(format!("写入 .sup 失败：{error}"));
-                    }
-                    Ok(())
-                }
+                Err(error) => Err(format!(
+                    "文件系统不支持原子独占发布（硬链接不可用）：{error}"
+                )),
             }
         }
     }
@@ -3998,6 +6905,11 @@ use fallback_exports::VerifiedExportsDir;
 use unix_exports::VerifiedExportsDir;
 #[cfg(windows)]
 use windows_exports::VerifiedExportsDir;
+
+enum ExportCommitTarget {
+    Existing,
+    New(VerifiedExportsDir),
+}
 
 /// 将已完成任务的 `.sup` 安全导出到 `<data_dir>/exports/`：
 /// - 若 `exports/` 已存在，在已校验目录句柄内独占暂存并在提交前复核目录身份；
@@ -4118,72 +7030,154 @@ fn export_job_sup_controlled(
             .map_err(ExportStepError::Message)?;
     }
 
-    let mut commit_guard = match control
-        .try_admit_side_effect(McpAccessMode::ReadWrite, Some(commit_gate))
-    {
-        Ok(Some(guard)) => guard,
-        Ok(None) => return Err(ExportStepError::Message("导出提交状态异常".to_string())),
+    // 最终发布锁前钩子：测试可在此暂停并撤销策略，随后的提交锁将拒绝发布
+    // 并保留调用方 guard 对暂存文件的清理能力。
+    #[cfg(test)]
+    if let Some(hooks) = test_hooks.as_ref() {
+        if let Some(before_publish) = hooks.before_publish_commit.as_ref() {
+            before_publish(&exports_dir);
+        }
+    }
+
+    #[cfg(test)]
+    let mut commit_approved = false;
+    let committed = control.execute_authorized_commit(
+        AuthorizationRequirements::local_process(),
+        || -> Result<(Value, ExportCommitTarget), ExportStepError> {
+            let mut commit_guard = commit_gate.try_begin_commit_tokio(control.deadline)?;
+            #[cfg(test)]
+            {
+                commit_approved = true;
+            }
+            // 闸门锁内仅做原子目录项发布；目录 fsync 与后续钩子均移到锁外执行。
+            let publish_result: Result<(PathBuf, Option<VerifiedExportsDir>), String> =
+                match existing_exports_dir.as_ref() {
+                    Some(dir) => {
+                        let res = if overwrite {
+                            stage_root.publish_overwrite_into(dir, file, temp_guard, &file_name)
+                        } else {
+                            stage_root.publish_create_new_into(
+                                dir,
+                                file,
+                                temp_guard,
+                                &file_name,
+                                &bytes,
+                            )
+                        };
+                        res.map(|()| (dir.root().join(&file_name), None))
+                    }
+                    None => match VerifiedExportsDir::ensure_and_open(
+                        &exports_dir,
+                        &ctx.paths.data_dir,
+                    ) {
+                        Ok(dir) => match dir.verify_target_slot(&file_name, overwrite) {
+                            Ok(()) => {
+                                let res = if overwrite {
+                                    stage_root.publish_overwrite_into(
+                                        &dir,
+                                        file,
+                                        temp_guard,
+                                        &file_name,
+                                    )
+                                } else {
+                                    stage_root.publish_create_new_into(
+                                        &dir,
+                                        file,
+                                        temp_guard,
+                                        &file_name,
+                                        &bytes,
+                                    )
+                                };
+                                res.map(|()| (dir.root().join(&file_name), Some(dir)))
+                            }
+                            Err(message) => Err(message),
+                        },
+                        Err(message) => Err(message),
+                    },
+                };
+
+            match publish_result {
+                Ok((saved, new_target_dir)) => {
+                    let payload = json!({
+                        "savedPath": saved.to_string_lossy(),
+                        "sizeBytes": bytes.len() as u64,
+                        "fileName": file_name
+                    });
+                    let target = match new_target_dir {
+                        Some(dir) => ExportCommitTarget::New(dir),
+                        None => ExportCommitTarget::Existing,
+                    };
+                    commit_gate.finish_commit(ExportCommitOutcome::Ok(payload.clone()));
+                    commit_guard.finished = true;
+                    Ok((payload, target))
+                }
+                Err(message) => {
+                    commit_gate.finish_commit(ExportCommitOutcome::Err(message.clone()));
+                    commit_guard.finished = true;
+                    Err(ExportStepError::Message(message))
+                }
+            }
+        },
+    );
+
+    let commit_result = match committed {
+        Ok(result) => result,
         Err(SideEffectReject::Unauthorized) => return Err(ExportStepError::Unauthorized),
         Err(SideEffectReject::Cancelled) => return Err(ExportStepError::Cancelled),
         Err(SideEffectReject::Timeout) => return Err(ExportStepError::Timeout),
-        Err(SideEffectReject::Commit(message)) => return Err(ExportStepError::Message(message)),
-    };
-
-    #[cfg(test)]
-    if let Some(hooks) = test_hooks.as_ref() {
-        if let Some(after_approved) = hooks.after_commit_approved.as_ref() {
-            after_approved(&exports_dir);
+        Err(SideEffectReject::Commit(message)) => {
+            return Err(ExportStepError::Message(message))
         }
-    }
-
-    let post_commit_target_dir;
-    let target_result = match existing_exports_dir.as_ref() {
-        Some(dir) => Ok(dir),
-        None => match VerifiedExportsDir::ensure_and_open(&exports_dir, &ctx.paths.data_dir) {
-            Ok(dir) => {
-                post_commit_target_dir = dir;
-                post_commit_target_dir
-                    .verify_target_slot(&file_name, overwrite)
-                    .map(|()| &post_commit_target_dir)
-            }
-            Err(message) => Err(message),
-        },
     };
 
-    let publish_result = match target_result {
-        Ok(target_dir) => {
-            let res = if overwrite {
-                stage_root.publish_overwrite_into(target_dir, file, temp_guard, &file_name)
-            } else {
-                stage_root.publish_create_new_into(target_dir, file, temp_guard, &file_name, &bytes)
+    let result = match commit_result {
+        Ok((payload, target)) => {
+            let target_dir = match &target {
+                ExportCommitTarget::Existing => existing_exports_dir
+                    .as_ref()
+                    .expect("existing exports dir must be initialized"),
+                ExportCommitTarget::New(dir) => dir,
             };
-            res.map(|()| target_dir.root().join(&file_name))
-        }
-        Err(message) => Err(message),
-    };
-
-    match publish_result {
-        Ok(saved) => {
-            let payload = json!({
-                "savedPath": saved.to_string_lossy(),
-                "sizeBytes": bytes.len() as u64,
-                "fileName": file_name
-            });
-            commit_gate.finish_commit(ExportCommitOutcome::Ok(payload.clone()));
-            commit_guard.finished = true;
+            #[cfg(test)]
+            if let Some(hooks) = test_hooks.as_ref() {
+                if let Some(before_sync) = hooks.before_sync_dir.as_ref() {
+                    before_sync(&exports_dir);
+                }
+            }
+            // 目录 fsync 在闸门锁释放后执行：撤销无需等待慢 I/O，已提交结果不受影响。
+            target_dir.sync_dir();
             Ok(payload)
         }
-        Err(message) => {
-            commit_gate.finish_commit(ExportCommitOutcome::Err(message.clone()));
-            commit_guard.finished = true;
-            Err(ExportStepError::Message(message))
+        Err(error) => Err(error),
+    };
+
+    // 提交已批准后钩子位于提交锁之外：允许超时/停服在真实提交完成后跟踪并
+    // 返回真实结果，同时不会阻塞撤销/停服获取闸门锁。
+    #[cfg(test)]
+    if commit_approved {
+        if let Some(hooks) = test_hooks.as_ref() {
+            if let Some(after_approved) = hooks.after_commit_approved.as_ref() {
+                after_approved(&exports_dir);
+            }
         }
     }
+
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::future::Future;
+    use std::pin::Pin;
+    use std::sync::atomic::AtomicUsize;
+
+    use crate::ai_jobs::{AiJobLimits, AiJobManager, AiJobSnapshot, AiJobStatus, AiLlmExecutor};
+    use crate::llm::{LlmError, LlmRequest, LlmResponse};
+    use crate::vault::{
+        CustomPromptTemplate, SyncedGlossary, VaultLlmConfig, VaultLlmProfile,
+        VaultMigrationPayload,
+    };
 
     #[test]
     fn mcp_response_budget_enforces_exact_16mib_and_never_exceeds_buffer_limit() {
@@ -4265,11 +7259,7 @@ mod tests {
             engine_config,
             None,
         ));
-        let ctx = McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths,
-            pgs,
-        };
+        let ctx = McpContext::for_test("1.0.0-test", paths, pgs);
 
         // 构造两条各自低于 16 MiB（约 9 MiB），但合在同一 batch 后超过 16 MiB 的响应。
         let half_srt = format!(
@@ -4410,6 +7400,16 @@ mod tests {
     fn protocol_test_context_with_renderer(
         renderer: Option<crate::pgs::PgsRenderer>,
     ) -> (tempfile::TempDir, McpContext) {
+        protocol_test_context_with_limits_and_renderer(
+            crate::pgs::PgsLimits::default(),
+            renderer,
+        )
+    }
+
+    fn protocol_test_context_with_limits_and_renderer(
+        limits: crate::pgs::PgsLimits,
+        renderer: Option<crate::pgs::PgsRenderer>,
+    ) -> (tempfile::TempDir, McpContext) {
         let dir = tempfile::tempdir().expect("tempdir");
         let paths = crate::paths::AppPaths::portable(dir.path());
         paths.ensure_runtime_dirs().expect("runtime dirs");
@@ -4421,15 +7421,11 @@ mod tests {
         let pgs = Arc::new(crate::pgs::PgsJobManager::new(
             paths.clone(),
             paths.pgs_tmp_dir.clone(),
-            crate::pgs::PgsLimits::default(),
+            limits,
             engine_config,
             renderer,
         ));
-        let ctx = McpContext {
-            app_version: "1.0.0-test".to_string(),
-            paths,
-            pgs,
-        };
+        let ctx = McpContext::for_test("1.0.0-test", paths, pgs);
         (dir, ctx)
     }
 
@@ -4490,6 +7486,27 @@ mod tests {
             Arc::clone(&gate),
             generation,
             access_mode,
+            McpProtocolVersion::V2025_03_26,
+        );
+        (gate, control)
+    }
+
+    fn gated_control_with_policy(
+        root_cancel: CancelSource,
+        policy: McpPolicySnapshot,
+    ) -> (Arc<AuthAdmissionGate>, DispatchControl) {
+        let generation = policy.generation;
+        let gate = Arc::new(AuthAdmissionGate::new_with_policy(root_cancel, policy.clone()));
+        let request_cancel = gate
+            .admit_request_with_policy(generation, &policy)
+            .expect("admit request");
+        let control = DispatchControl::new_with_policy(
+            Arc::new(Semaphore::new(MAX_BLOCKING_TASKS)),
+            request_cancel,
+            Duration::from_secs(60),
+            Arc::clone(&gate),
+            generation,
+            policy,
             McpProtocolVersion::V2025_03_26,
         );
         (gate, control)
@@ -4707,7 +7724,7 @@ mod tests {
         assert_eq!(batch[1]["id"], 2);
         assert_eq!(
             batch[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(11)
+            Some(23)
         );
 
         let (status, body) = run_rpc(
@@ -4736,22 +7753,34 @@ mod tests {
     fn tool_annotations_permission_and_catalog_matrix() {
         use McpAccessMode::{ReadOnly, ReadWrite};
 
-        let expected: [(&str, McpAccessMode, bool, bool); 11] = [
-            ("subtitle_app_info", ReadOnly, true, false),
-            ("subtitle_list_fonts", ReadOnly, true, false),
-            ("subtitle_clean_srt", ReadOnly, true, false),
-            ("subtitle_srt_to_ass", ReadOnly, true, false),
-            ("subtitle_pgs_capabilities", ReadOnly, true, false),
-            ("subtitle_pgs_normalize_ass", ReadOnly, true, false),
-            ("subtitle_pgs_check_fonts", ReadOnly, true, false),
-            ("subtitle_pgs_get_job", ReadOnly, true, false),
-            ("subtitle_pgs_create_job", ReadWrite, false, false),
-            ("subtitle_pgs_cancel_job", ReadWrite, false, true),
-            ("subtitle_pgs_save_job_sup", ReadWrite, false, true),
+        let expected: [(&str, McpAccessMode, McpPermissionTier, bool, bool, bool); 23] = [
+            ("subtitle_app_info", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_list_fonts", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_pgs_capabilities", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_pgs_check_fonts", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_pgs_get_job", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_clean_srt", ReadWrite, McpPermissionTier::LocalProcess, true, false, false),
+            ("subtitle_srt_to_ass", ReadWrite, McpPermissionTier::LocalProcess, true, false, false),
+            ("subtitle_pgs_normalize_ass", ReadWrite, McpPermissionTier::LocalProcess, true, false, false),
+            ("subtitle_pgs_create_job", ReadWrite, McpPermissionTier::LocalProcess, false, false, false),
+            ("subtitle_pgs_cancel_job", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
+            ("subtitle_pgs_save_job_sup", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
+            ("subtitle_list_style_presets", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_validate_timeline", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_adjust_timeline", ReadWrite, McpPermissionTier::LocalProcess, false, false, false),
+            ("subtitle_derive_bilingual", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
+            ("subtitle_video_probe", ReadOnly, McpPermissionTier::ReadInfo, true, false, true),
+            ("subtitle_export_file", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
+            ("subtitle_ai_list_profiles", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_ai_create_review_job", ReadWrite, McpPermissionTier::AiTools, false, false, false),
+            ("subtitle_ai_create_translate_job", ReadWrite, McpPermissionTier::AiTools, false, false, false),
+            ("subtitle_ai_get_job", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_ai_get_job_result", ReadWrite, McpPermissionTier::AiTools, true, false, false),
+            ("subtitle_ai_cancel_job", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
         ];
         let tools = tool_infos();
-        assert_eq!(tools.len(), 11);
-        for (name, access, read_only_hint, destructive_hint) in expected {
+        assert_eq!(tools.len(), 23);
+        for (name, access, tier, read_only_hint, destructive_hint, requires_file_access) in expected {
             let tool = tools
                 .iter()
                 .find(|tool| tool.name == name)
@@ -4759,17 +7788,38 @@ mod tests {
             assert_eq!(tool.annotations.read_only_hint, read_only_hint);
             assert_eq!(tool.annotations.destructive_hint, destructive_hint);
             assert_eq!(tool_required_access(name), Some(access));
+            let requirements = tool_authorization_requirements(name).unwrap();
+            assert_eq!(requirements.base_tier, tier);
+            assert_eq!(requirements.requires_file_access, requires_file_access);
+            assert!(!requirements.requires_output_dir);
             let json = serde_json::to_value(tool).unwrap();
             assert_eq!(json["annotations"]["readOnlyHint"], read_only_hint);
             assert_eq!(json["annotations"]["destructiveHint"], destructive_hint);
         }
         assert_eq!(tool_required_access("subtitle_missing"), None);
+        assert_eq!(tool_authorization_requirements("subtitle_missing"), None);
+        let cancel_req = tool_authorization_requirements("subtitle_ai_cancel_job").unwrap();
+        assert_eq!(cancel_req.base_tier, McpPermissionTier::LocalProcess);
+        assert_eq!(cancel_req.alternate_base_tier, Some(McpPermissionTier::AiTools));
+        assert!(cancel_req.is_satisfied_by(&McpPermissions {
+            read_info: true,
+            local_process: false,
+            ai_tools: true,
+            file_access: false,
+        }));
+        assert!(!cancel_req.is_satisfied_by(&McpPermissions {
+            read_info: true,
+            local_process: false,
+            ai_tools: false,
+            file_access: true,
+        }));
 
         let catalog = tool_catalog_items();
-        assert_eq!(catalog.len(), 11);
-        for (name, access, _, _) in expected {
+        assert_eq!(catalog.len(), 23);
+        for (name, access, tier, _, _, _) in expected {
             let item = catalog.iter().find(|item| item.name == name).unwrap();
             assert_eq!(item.access, access);
+            assert_eq!(item.tier, tier);
             assert!(!item.description.is_empty());
         }
     }
@@ -4834,6 +7884,143 @@ mod tests {
         assert!(
             !ctx.paths.data_dir.join("exports/READONLY.sup").exists(),
             "只读模式不得写入 exports"
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_snapshot_gates_read_info_and_local_process_tools() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+
+        // 仅 read_info：读信息工具放行，local_process 工具被明确拒绝且无副作用。
+        let read_only_permissions = McpPermissions {
+            read_info: true,
+            local_process: false,
+            ai_tools: false,
+            file_access: false,
+        };
+        let policy = McpPolicySnapshot::new(read_only_permissions, Vec::new(), 1);
+        let (_gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "subtitle_app_info", "arguments": {}}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], false);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        let info: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(info["appVersion"], "1.0.0-test");
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "subtitle_clean_srt", "arguments": {"content": "1\n00:00:01,000 --> 00:00:02,000\nhello"}}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], true);
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("subtitle_clean_srt"), "{text}");
+        assert!(text.contains("local_process"), "{text}");
+        assert!(text.contains("只读"), "{text}");
+
+        // 同时拥有 read_info + local_process：两类工具均可调用。
+        let rw_policy = McpPolicySnapshot::new(McpPermissions::default(), Vec::new(), 1);
+        let (_gate, control) = gated_control_with_policy(CancelSource::new(), rw_policy);
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {"name": "subtitle_clean_srt", "arguments": {"content": "1\n00:00:01,000 --> 00:00:02,000\nhello"}}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], false);
+    }
+
+    #[tokio::test]
+    async fn local_process_revocation_blocks_commit_gate_export() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "LOCAL-REVOKED").await;
+        let policy = McpPolicySnapshot::new(McpPermissions::default(), Vec::new(), 1);
+        let (gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+        let gate_hook = Arc::clone(&gate);
+        set_export_test_hooks(
+            &job_id,
+            ExportTestHooks {
+                during_precheck: Some(Arc::new(move |_| {
+                    // 同代次仅撤掉 local_process，CommitGate 准入必须拒绝提交。
+                    gate_hook.advance_policy(McpPolicySnapshot::new(
+                        McpPermissions {
+                            read_info: true,
+                            local_process: false,
+                            ai_tools: false,
+                            file_access: false,
+                        },
+                        Vec::new(),
+                        1,
+                    ));
+                })),
+                ..Default::default()
+            },
+        );
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_pgs_save_job_sup",
+                    "arguments": {"id": job_id, "fileName": "LOCAL-REVOKED.sup"}
+                }
+            }),
+        )
+        .await;
+        clear_export_test_hooks(&job_id);
+        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(
+                tokio::time::Instant::now() < cleanup_deadline,
+                "等待导出阻塞工作清理超时"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(status, 200);
+        let body = body.unwrap();
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+        assert_eq!(body["error"]["message"], "Request no longer authorized");
+        assert!(
+            !ctx.paths
+                .data_dir
+                .join("exports/LOCAL-REVOKED.sup")
+                .exists(),
+            "local_process 撤销后 CommitGate 不得发布导出文件"
+        );
+        assert!(
+            !ctx.paths.data_dir.join("exports").exists(),
+            "local_process 撤销后不得创建 exports 目录"
         );
     }
 
@@ -5026,7 +8213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn revoked_before_commit_blocks_export_and_after_commit_preserves_real_outcome() {
+    async fn revoked_before_commit_blocks_export_at_precheck_and_before_publish_lock() {
         let (_dir, ctx) =
             protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
 
@@ -5097,16 +8284,29 @@ mod tests {
             );
         }
 
-        // 撤销发生在提交批准之后：必须等待并返回真实提交成功结果。
+        // 撤销发生在最终发布锁之前（before_publish_commit 钩子此时尚未持锁）：
+        // 提交闭包必须拿到锁后复核到 live policy 已撤销，拒绝发布且不创建目标文件。
         {
-            let job_id = create_completed_pgs_job(&ctx, "REVOKE-AFTER").await;
+            let job_id = create_completed_pgs_job(&ctx, "REVOKE-BEFORE-PUBLISH").await;
             let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
             let gate_hook = Arc::clone(&gate);
             set_export_test_hooks(
                 &job_id,
                 ExportTestHooks {
-                    after_commit_approved: Some(Arc::new(move |_| {
-                        gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+                    before_publish_commit: Some(Arc::new(move |_| {
+                        gate_hook
+                            .replace_auth_snapshot(McpAuthSnapshot::new_with_permissions(
+                                "token",
+                                McpPermissions {
+                                    read_info: true,
+                                    local_process: false,
+                                    ai_tools: false,
+                                    file_access: false,
+                                },
+                                Vec::new(),
+                                Vec::new(),
+                            ))
+                            .expect("replace auth snapshot");
                     })),
                     ..Default::default()
                 },
@@ -5120,18 +8320,43 @@ mod tests {
                     "method": "tools/call",
                     "params": {
                         "name": "subtitle_pgs_save_job_sup",
-                        "arguments": {"id": job_id, "fileName": "REVOKE-AFTER.sup"}
+                        "arguments": {"id": job_id, "fileName": "REVOKE-BEFORE-PUBLISH.sup"}
                     }
                 }),
             )
             .await;
             clear_export_test_hooks(&job_id);
+            let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+                assert!(
+                    tokio::time::Instant::now() < cleanup_deadline,
+                    "等待导出阻塞工作清理超时"
+                );
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
             assert_eq!(status, 200);
             let body = body.unwrap();
-            assert_eq!(body["result"]["isError"], false, "{body}");
+            assert_eq!(body["error"]["code"].as_i64(), Some(-32603));
+            assert_eq!(body["error"]["message"], "Request no longer authorized");
             assert!(
-                ctx.paths.data_dir.join("exports/REVOKE-AFTER.sup").exists(),
-                "已获准提交必须完成发布"
+                !ctx.paths
+                    .data_dir
+                    .join("exports/REVOKE-BEFORE-PUBLISH.sup")
+                    .exists(),
+                "最终发布锁前撤销 local_process 不得发布目标 .sup 文件"
+            );
+            assert!(
+                !ctx.paths.data_dir.join("exports").exists(),
+                "最终发布锁前撤销不得创建 exports 目录"
+            );
+            assert_eq!(
+                std::fs::read_dir(&ctx.paths.data_dir)
+                    .unwrap()
+                    .flatten()
+                    .filter(|e| e.file_name().to_string_lossy().starts_with(".export-"))
+                    .count(),
+                0,
+                "拒绝提交后必须清理暂存临时文件"
             );
         }
     }
@@ -5175,6 +8400,509 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pgs_cancel_job_revocation_before_commit_lock_preserves_job_status() {
+        let blocking_renderer: crate::pgs::PgsRenderer =
+            Arc::new(|context: crate::pgs::PgsRenderContext| {
+                Box::pin(async move {
+                    let mut cancel = context.cancel.clone();
+                    let _ = cancel.changed().await;
+                    Err(crate::pgs::PgsEngineError::new(
+                        crate::pgs::PgsEngineErrorCode::EngineCancelled,
+                        "渲染任务已取消",
+                    ))
+                })
+            });
+        let (_dir, ctx) = protocol_test_context_with_renderer(Some(blocking_renderer));
+        let job = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "CANCEL-RACE".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create job directly");
+        let job_id = job.id;
+        let status_before = ctx.pgs.get_job(&job_id).expect("job snapshot").status;
+        assert_eq!(status_before, crate::pgs::PgsJobStatus::Rendering);
+
+        let (gate, mut control) =
+            gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        control.before_commit_lock_hook = Some(Arc::new(move || {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv();
+            }
+        }));
+
+        let ctx_worker = ctx.clone();
+        let control_worker = control.clone();
+        let job_id_worker = job_id.clone();
+        let worker = std::thread::spawn(move || {
+            tool_pgs_cancel_job(
+                &ctx_worker,
+                &json!({"id": job_id_worker}),
+                &control_worker,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("cancel_job 未在最终提交锁前暂停");
+        // 初始准入检查已通过；在最终提交锁之前撤销 local_process。
+        gate.advance_policy(McpPolicySnapshot::new(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+            1,
+        ));
+        release_tx.send(()).expect("放行 cancel_job 提交");
+        let result = worker.join().expect("cancel_job worker join");
+        assert_eq!(result.unwrap_err(), AbortReason::Unauthorized);
+
+        let after = ctx.pgs.get_job(&job_id).expect("job snapshot after reject");
+        assert_eq!(after.status, status_before, "未授权取消不得改变任务状态");
+        assert_eq!(after.finished_at, None, "未授权取消不得写入完成时间");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_commit_sync_dir_runs_after_gate_lock_released() {
+        let (_dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "SYNC-AFTER-LOCK").await;
+        let (gate, control) = gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        set_export_test_hooks(
+            &job_id,
+            ExportTestHooks {
+                before_sync_dir: Some(Arc::new(move |_| {
+                    if let Some(tx) = entered_tx.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release_rx.lock().unwrap().take() {
+                        let _ = rx.recv_timeout(Duration::from_secs(5));
+                    }
+                })),
+                ..Default::default()
+            },
+        );
+
+        let ctx_worker = ctx.clone();
+        let control_worker = control.clone();
+        let job_id_worker = job_id.clone();
+        let worker = tokio::spawn(async move {
+            run_rpc(
+                &ctx_worker,
+                &control_worker,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 77,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_pgs_save_job_sup",
+                        "arguments": {"id": job_id_worker, "fileName": "SYNC-AFTER-LOCK.sup"}
+                    }
+                }),
+            )
+            .await
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("导出未在持锁发布后暂停于 sync_dir 钩子");
+        let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+        let gate_revoke = Arc::clone(&gate);
+        let revoke_thread = std::thread::spawn(move || {
+            let result = gate_revoke.replace_auth_snapshot(McpAuthSnapshot::new_with_permissions(
+                "token",
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+            let _ = revoked_tx.send(result.map(|_| ()));
+        });
+        let revoke_result = revoked_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let _ = revoke_thread.join();
+        let (status, body) = worker.await.expect("export worker join");
+        clear_export_test_hooks(&job_id);
+        let cleanup_deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while control.blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(
+                tokio::time::Instant::now() < cleanup_deadline,
+                "等待导出阻塞工作清理超时"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        revoke_result
+            .expect("撤销被持锁后的 sync_dir 钩子阻塞")
+            .expect("replace auth snapshot");
+        assert_eq!(status, 200);
+        let body = body.expect("response body");
+        assert_eq!(body["result"]["isError"], false, "{body}");
+        let content = std::fs::read(ctx.paths.data_dir.join("exports/SYNC-AFTER-LOCK.sup"))
+            .expect("读取已发布导出文件");
+        assert_eq!(content, b"SUP-DATA");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pgs_cancel_job_cleanup_runs_after_gate_lock_released() {
+        let blocking_renderer: crate::pgs::PgsRenderer =
+            Arc::new(|context: crate::pgs::PgsRenderContext| {
+                Box::pin(async move {
+                    let mut cancel = context.cancel.clone();
+                    let _ = cancel.changed().await;
+                    Err(crate::pgs::PgsEngineError::new(
+                        crate::pgs::PgsEngineErrorCode::EngineCancelled,
+                        "渲染任务已取消",
+                    ))
+                })
+            });
+        let (_dir, ctx) = protocol_test_context_with_renderer(Some(blocking_renderer));
+        let running = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "CLEANUP-RUNNING".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create running job");
+        let queued = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "CLEANUP-QUEUED".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create queued job");
+        assert_eq!(
+            ctx.pgs.get_job(&running.id).expect("running snapshot").status,
+            crate::pgs::PgsJobStatus::Rendering
+        );
+        assert_eq!(
+            ctx.pgs.get_job(&queued.id).expect("queued snapshot").status,
+            crate::pgs::PgsJobStatus::Queued
+        );
+        let queued_id = queued.id;
+
+        let (gate, mut control) =
+            gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        control.before_cancel_cleanup_hook = Some(Arc::new(move |_| {
+            if let Some(tx) = entered_tx.lock().unwrap().take() {
+                let _ = tx.send(());
+            }
+            if let Some(rx) = release_rx.lock().unwrap().take() {
+                let _ = rx.recv_timeout(Duration::from_secs(5));
+            }
+        }));
+
+        let ctx_worker = ctx.clone();
+        let control_worker = control.clone();
+        let queued_id_worker = queued_id.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _runtime_guard = runtime.enter();
+            tool_pgs_cancel_job(
+                &ctx_worker,
+                &json!({"id": queued_id_worker}),
+                &control_worker,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("取消任务未在持锁状态转换后暂停于清理钩子");
+        let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+        let gate_revoke = Arc::clone(&gate);
+        let revoke_thread = std::thread::spawn(move || {
+            let result = gate_revoke.replace_auth_snapshot(McpAuthSnapshot::new_with_permissions(
+                "token",
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+            let _ = revoked_tx.send(result.map(|_| ()));
+        });
+        let revoke_result = revoked_rx.recv_timeout(Duration::from_secs(2));
+        let _ = release_tx.send(());
+        let _ = revoke_thread.join();
+        let cancel_result = worker.join().expect("cancel worker join");
+
+        revoke_result
+            .expect("撤销被持锁后的 remove_dir_all 清理钩子阻塞")
+            .expect("replace auth snapshot");
+        let outcome = cancel_result
+            .expect("cancel worker abort")
+            .expect("cancel rpc result");
+        match outcome {
+            ToolOutcome::SuccessJson(snapshot) => {
+                assert_eq!(snapshot["id"], queued_id.as_str());
+                assert_eq!(snapshot["status"], "cancelled");
+            }
+            ToolOutcome::Error(message) => panic!("取消应成功，实际错误：{message}"),
+            ToolOutcome::ErrorJson(value) => panic!("取消应成功，实际错误：{value}"),
+        }
+        let after = ctx.pgs.get_job(&queued_id).expect("job snapshot after cancel");
+        assert_eq!(after.status, crate::pgs::PgsJobStatus::Cancelled);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pgs_cancel_job_evicted_terminal_cleanup_runs_after_gate_lock_released() {
+        let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter_clone = Arc::clone(&counter);
+        let renderer: crate::pgs::PgsRenderer =
+            Arc::new(move |context: crate::pgs::PgsRenderContext| {
+                let idx = counter_clone.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async move {
+                    let _ = std::fs::create_dir_all(&context.work_dir);
+                    if idx == 0 {
+                        let output_path = context.work_dir.join("old.sup");
+                        let _ = std::fs::write(&output_path, b"OLD-SUP");
+                        Ok(crate::pgs::EngineRenderResult {
+                            output_path,
+                            size_bytes: 7,
+                        })
+                    } else {
+                        let mut cancel = context.cancel.clone();
+                        let _ = cancel.changed().await;
+                        Err(crate::pgs::PgsEngineError::new(
+                            crate::pgs::PgsEngineErrorCode::EngineCancelled,
+                            "渲染任务已取消",
+                        ))
+                    }
+                })
+            });
+        let limits = crate::pgs::PgsLimits {
+            max_terminal_jobs: 1,
+            ..crate::pgs::PgsLimits::default()
+        };
+        let (_dir, ctx) = protocol_test_context_with_limits_and_renderer(limits, Some(renderer));
+
+        let old_done = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "EVICT-OLD-DONE".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create old done job");
+        let wait_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if ctx
+                .pgs
+                .peek_job_readonly(&old_done.id)
+                .is_some_and(|snapshot| snapshot.status == crate::pgs::PgsJobStatus::Done)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < wait_deadline,
+                "等待前置完成任务超时"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let old_done_dir = ctx.paths.pgs_tmp_dir.join(&old_done.id);
+        assert!(old_done_dir.exists(), "前置完成任务目录应已在磁盘存在");
+        // 确保新取消任务的时间戳严格晚于前置完成任务，稳定触发旧终态记录淘汰。
+        tokio::time::sleep(Duration::from_millis(5)).await;
+
+        let running = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "EVICT-RUNNING".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create running job");
+        let running_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        loop {
+            if ctx
+                .pgs
+                .peek_job_readonly(&running.id)
+                .is_some_and(|snapshot| snapshot.status == crate::pgs::PgsJobStatus::Rendering)
+            {
+                break;
+            }
+            assert!(
+                tokio::time::Instant::now() < running_deadline,
+                "等待运行中任务启动超时"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        let queued = ctx
+            .pgs
+            .create_job(crate::pgs::PgsJobInput {
+                ass_content: protocol_sample_ass(),
+                base_name: "EVICT-QUEUED".to_string(),
+                engine: crate::pgs::PgsEngineId::Mkvtool,
+                resolution: crate::pgs::PgsResolution::P1920x1080,
+                fps: crate::pgs::PgsFps::F23_976,
+                fallback_font: None,
+            })
+            .expect("create queued job");
+        assert_eq!(
+            ctx.pgs
+                .peek_job_readonly(&queued.id)
+                .expect("queued snapshot")
+                .status,
+            crate::pgs::PgsJobStatus::Queued
+        );
+        let queued_id = queued.id;
+        let queued_dir = ctx.paths.pgs_tmp_dir.join(&queued_id);
+        std::fs::create_dir_all(&queued_dir).expect("create queued work dir");
+        std::fs::write(queued_dir.join("staged.ass"), b"staged").expect("write queued dummy file");
+        assert!(queued_dir.exists());
+
+        let (gate, mut control) =
+            gated_control(CancelSource::new(), 1, McpAccessMode::ReadWrite);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        let hook_evicted_dir = old_done_dir.clone();
+        let hook_seen_dirs = Arc::new(Mutex::new(Vec::<PathBuf>::new()));
+        let hook_seen_dirs_clone = Arc::clone(&hook_seen_dirs);
+        control.before_cancel_cleanup_hook = Some(Arc::new(move |dir| {
+            hook_seen_dirs_clone.lock().unwrap().push(dir.to_path_buf());
+            if dir == hook_evicted_dir.as_path() {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv_timeout(Duration::from_secs(5));
+                }
+            }
+        }));
+
+        let ctx_worker = ctx.clone();
+        let control_worker = control.clone();
+        let queued_id_worker = queued_id.clone();
+        let runtime = tokio::runtime::Handle::current();
+        let worker = std::thread::spawn(move || {
+            let _runtime_guard = runtime.enter();
+            tool_pgs_cancel_job(
+                &ctx_worker,
+                &json!({"id": queued_id_worker}),
+                &control_worker,
+            )
+        });
+
+        entered_rx
+            .recv_timeout(Duration::from_secs(3))
+            .expect("取消任务未在释放闸门锁后暂停于淘汰目录清理钩子");
+        assert!(
+            old_done_dir.exists(),
+            "释放清理钩子前被淘汰的历史终态目录尚未删除"
+        );
+        let (revoked_tx, revoked_rx) = std::sync::mpsc::channel();
+        let gate_revoke = Arc::clone(&gate);
+        let revoke_thread = std::thread::spawn(move || {
+            let result = gate_revoke.replace_auth_snapshot(McpAuthSnapshot::new_with_permissions(
+                "token",
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                },
+                Vec::new(),
+                Vec::new(),
+            ));
+            let _ = revoked_tx.send(result.map(|_| ()));
+        });
+        let revoke_result = revoked_rx.recv_timeout(Duration::from_secs(2));
+        revoke_result
+            .expect("撤销被淘汰终态目录清理钩子阻塞")
+            .expect("replace auth snapshot");
+        let _ = release_tx.send(());
+        let _ = revoke_thread.join();
+        let cancel_result = worker.join().expect("cancel worker join");
+
+        let outcome = cancel_result
+            .expect("cancel worker abort")
+            .expect("cancel rpc result");
+        match outcome {
+            ToolOutcome::SuccessJson(snapshot) => {
+                assert_eq!(snapshot["id"], queued_id.as_str());
+                assert_eq!(snapshot["status"], "cancelled");
+            }
+            ToolOutcome::Error(message) => panic!("取消应成功，实际错误：{message}"),
+            ToolOutcome::ErrorJson(value) => panic!("取消应成功，实际错误：{value}"),
+        }
+        let after = ctx
+            .pgs
+            .peek_job_readonly(&queued_id)
+            .expect("job snapshot after cancel");
+        assert_eq!(after.status, crate::pgs::PgsJobStatus::Cancelled);
+        assert!(
+            ctx.pgs.peek_job_readonly(&old_done.id).is_none(),
+            "历史终态任务记录应已被淘汰"
+        );
+        assert!(
+            !old_done_dir.exists(),
+            "被淘汰的历史终态工作目录应已在锁外删除"
+        );
+        assert!(
+            !queued_dir.exists(),
+            "被取消的排队任务工作目录应已在锁外删除"
+        );
+        let seen_dirs = hook_seen_dirs.lock().unwrap().clone();
+        assert!(seen_dirs.contains(&old_done_dir));
+        assert!(seen_dirs.contains(&queued_dir));
+        assert_eq!(
+            ctx.pgs
+                .peek_job_readonly(&running.id)
+                .expect("running snapshot")
+                .status,
+            crate::pgs::PgsJobStatus::Rendering
+        );
+        let _ = ctx.pgs.cancel_job(&running.id);
+    }
+
+    #[tokio::test]
     async fn batch_preserves_completed_results_and_fills_remaining_on_revocation() {
         let (_dir, ctx) =
             protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
@@ -5184,6 +8912,7 @@ mod tests {
         set_export_test_hooks(
             &job_id,
             ExportTestHooks {
+                // 首次保存在提交发布完成后才撤销后续代次，已完成结果必须保留。
                 after_commit_approved: Some(Arc::new(move |_| {
                     gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
                 })),
@@ -5770,7 +9499,7 @@ mod tests {
         set_export_test_hooks(
             &job_id,
             ExportTestHooks {
-                after_commit_approved: Some(Arc::new(move |exports_path| {
+                before_publish_commit: Some(Arc::new(move |exports_path| {
                     std::fs::create_dir_all(exports_path).unwrap();
                     std::os::unix::fs::symlink(
                         &outside_target_hook,
@@ -5828,5 +9557,2232 @@ mod tests {
             0,
             "拒绝符号链接后暂存临时文件必须被清理"
         );
+    }
+
+    async fn call_tool_result(
+        ctx: &McpContext,
+        control: &DispatchControl,
+        name: &str,
+        arguments: Value,
+    ) -> Value {
+        let (status, body) = run_rpc(
+            ctx,
+            control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.expect("response body");
+        assert!(
+            body.get("error").is_none(),
+            "工具 {name} 不应返回协议错误：{body}"
+        );
+        body["result"].clone()
+    }
+
+    fn success_payload(result: &Value) -> Value {
+        assert_eq!(
+            result["isError"].as_bool(),
+            Some(false),
+            "工具应成功：{result}"
+        );
+        let text = result["content"][0]["text"].as_str().expect("text content");
+        serde_json::from_str(text).expect("tool payload JSON")
+    }
+
+    fn tool_error_text(result: &Value) -> String {
+        assert_eq!(
+            result["isError"].as_bool(),
+            Some(true),
+            "工具应失败：{result}"
+        );
+        result["content"][0]["text"]
+            .as_str()
+            .expect("error text")
+            .to_string()
+    }
+
+    fn policy_control(
+        permissions: McpPermissions,
+        allowed: Vec<std::path::PathBuf>,
+    ) -> DispatchControl {
+        let policy = McpPolicySnapshot::new(permissions, allowed, 1);
+        let (_gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+        control
+    }
+
+    fn full_file_permissions() -> McpPermissions {
+        McpPermissions {
+            read_info: true,
+            local_process: true,
+            ai_tools: false,
+            file_access: true,
+        }
+    }
+
+    fn local_no_file_permissions() -> McpPermissions {
+        McpPermissions {
+            read_info: true,
+            local_process: true,
+            ai_tools: false,
+            file_access: false,
+        }
+    }
+
+    const SAMPLE_SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nHello <i>world</i>\n";
+    const SAMPLE_BILINGUAL_SRT: &str =
+        "1\n00:00:01,000 --> 00:00:02,000\n你好，世界！\nHello world!\n";
+
+    #[tokio::test]
+    async fn style_presets_timeline_tools_and_srt_to_ass_preset() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+
+        // 样式预设：内置 4 个 + 同步的自定义预设。
+        let listed = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed["count"].as_u64(), Some(4));
+        let presets = listed["presets"].as_array().expect("presets array");
+        for id in ["box", "cinematic", "default", "large"] {
+            let item = presets
+                .iter()
+                .find(|item| item["id"] == id)
+                .unwrap_or_else(|| panic!("missing builtin preset {id}"));
+            assert_eq!(item["builtIn"], true);
+        }
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        let mut custom = crate::presets::find_ass_style_preset("box")
+            .expect("builtin box preset")
+            .clone();
+        custom.align = 8;
+        ctx.presets
+            .save_custom_ass_style(Some(custom), snapshot.revision)
+            .expect("save custom preset");
+        let listed_custom = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed_custom["count"].as_u64(), Some(5));
+        let custom_item = listed_custom["presets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "custom")
+            .expect("custom preset entry");
+        assert_eq!(custom_item["builtIn"], false);
+        assert_eq!(custom_item["align"], 8);
+
+        // 时间轴校验（内联）。
+        let valid = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_validate_timeline",
+                json!({"srt": SAMPLE_SRT}),
+            )
+            .await,
+        );
+        assert_eq!(valid["valid"], true);
+        assert_eq!(valid["validCues"].as_u64(), Some(1));
+        let invalid_srt = "1\n00:00:02,000 --> 00:00:01,000\nbad\n";
+        let invalid = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_validate_timeline",
+                json!({"srt": invalid_srt}),
+            )
+            .await,
+        );
+        assert_eq!(invalid["valid"], false);
+        assert!(invalid["issueCount"].as_u64().unwrap_or(0) > 0);
+
+        // 时间轴调整（内联偏移 + 负时间策略）。
+        let adjusted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_adjust_timeline",
+                json!({"srt": SAMPLE_SRT, "offsetMs": 500}),
+            )
+            .await,
+        );
+        assert!(
+            adjusted["srt"]
+                .as_str()
+                .unwrap()
+                .contains("00:00:01,500 --> 00:00:02,500"),
+            "adjusted={adjusted}"
+        );
+        assert_eq!(adjusted["outputCues"].as_u64(), Some(1));
+        let dropped = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_adjust_timeline",
+                json!({
+                    "srt": SAMPLE_SRT,
+                    "offsetMs": -5000,
+                    "negativePolicy": "drop_cue"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(dropped["outputCues"].as_u64(), Some(0));
+        assert_eq!(dropped["droppedCues"].as_u64(), Some(1));
+        let negative_error = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_adjust_timeline",
+            json!({
+                "srt": SAMPLE_SRT,
+                "offsetMs": -5000,
+                "negativePolicy": "error"
+            }),
+        )
+        .await;
+        assert_eq!(negative_error["isError"], true);
+
+        // srt_to_ass：预设作为基底，显式 options 覆盖预设字段。
+        let preset_ass = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({"srt": SAMPLE_SRT, "preset": "default"}),
+            )
+            .await,
+        );
+        let preset_text = preset_ass["ass"].as_str().unwrap();
+        assert!(preset_text.contains("PlayResX: 384"), "{preset_text}");
+        assert!(preset_text.contains("Style: Default,Noto Sans SC,20,"), "{preset_text}");
+        let overridden = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({
+                    "srt": SAMPLE_SRT,
+                    "preset": "default",
+                    "options": {"playResX": 1280, "primaryFontSize": 55}
+                }),
+            )
+            .await,
+        );
+        let overridden_text = overridden["ass"].as_str().unwrap();
+        assert!(overridden_text.contains("PlayResX: 1280"), "{overridden_text}");
+        assert!(
+            overridden_text.contains("Style: Default,Noto Sans SC,55,"),
+            "{overridden_text}"
+        );
+        let unknown_preset = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_srt_to_ass",
+            json!({"srt": SAMPLE_SRT, "preset": "does-not-exist"}),
+        )
+        .await;
+        assert_eq!(unknown_preset["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn file_path_inputs_enforce_whitelist_and_file_access() {
+        let (dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let allowed_dir = dir.path().join("allowed");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let allowed_canonical = std::fs::canonicalize(&allowed_dir).unwrap();
+        let srt_path = allowed_dir.join("sample.srt");
+        let ass_path = allowed_dir.join("sample.ass");
+        let outside_path = outside_dir.join("outside.srt");
+        std::fs::write(&srt_path, SAMPLE_SRT).unwrap();
+        std::fs::write(&ass_path, protocol_sample_ass()).unwrap();
+        std::fs::write(&outside_path, SAMPLE_SRT).unwrap();
+
+        let control = policy_control(
+            full_file_permissions(),
+            vec![allowed_canonical.clone()],
+        );
+        let srt_path_str = srt_path.to_string_lossy().to_string();
+        let ass_path_str = ass_path.to_string_lossy().to_string();
+        let outside_path_str = outside_path.to_string_lossy().to_string();
+
+        // clean_srt 从白名单 filePath 读取。
+        let cleaned = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_clean_srt",
+                json!({"filePath": srt_path_str}),
+            )
+            .await,
+        );
+        assert!(cleaned["srt"].as_str().unwrap().contains("Hello world"));
+        assert!(!cleaned["srt"].as_str().unwrap().contains("<i>"));
+
+        // srt_to_ass 也支持 filePath。
+        let converted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({"filePath": srt_path_str}),
+            )
+            .await,
+        );
+        assert!(converted["ass"].as_str().unwrap().contains("Dialogue:"));
+
+        // pgs_normalize_ass 支持 filePath。
+        let normalized = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_pgs_normalize_ass",
+                json!({"filePath": ass_path_str}),
+            )
+            .await,
+        );
+        assert_eq!(normalized["valid"], true);
+
+        // pgs_create_job 支持 filePath。
+        let created = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_pgs_create_job",
+                json!({
+                    "filePath": ass_path_str,
+                    "resolution": "1920x1080",
+                    "fps": "23.976",
+                    "engine": "mkvtool"
+                }),
+            )
+            .await,
+        );
+        assert!(created["id"].as_str().is_some_and(|id| !id.is_empty()));
+
+        // validate/adjust/derive 支持白名单 filePath。
+        let validated = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_validate_timeline",
+                json!({"filePath": srt_path_str}),
+            )
+            .await,
+        );
+        assert_eq!(validated["valid"], true);
+        let adjusted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_adjust_timeline",
+                json!({"filePath": srt_path_str, "offsetMs": 1000}),
+            )
+            .await,
+        );
+        assert!(
+            adjusted["srt"]
+                .as_str()
+                .unwrap()
+                .contains("00:00:02,000 --> 00:00:03,000")
+        );
+        let derived = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({"filePath": srt_path_str}),
+            )
+            .await,
+        );
+        assert_eq!(derived["allWritten"], true);
+        assert_eq!(derived["files"].as_array().map(Vec::len), Some(2));
+
+        // 白名单外路径一律拒绝。
+        for (tool, args) in [
+            ("subtitle_clean_srt", json!({"filePath": outside_path_str})),
+            ("subtitle_srt_to_ass", json!({"filePath": outside_path_str})),
+            ("subtitle_pgs_normalize_ass", json!({"filePath": outside_path_str})),
+            ("subtitle_validate_timeline", json!({"filePath": outside_path_str})),
+            ("subtitle_adjust_timeline", json!({"filePath": outside_path_str})),
+            ("subtitle_derive_bilingual", json!({"filePath": outside_path_str})),
+        ] {
+            let result = call_tool_result(&ctx, &control, tool, args).await;
+            assert_eq!(result["isError"], true, "{tool} 应拒绝白名单外路径");
+        }
+
+        // file_access=false：任何 filePath 输入必须被动态拒绝，即使 local_process 已开启。
+        let no_file_control = policy_control(
+            local_no_file_permissions(),
+            vec![allowed_canonical.clone()],
+        );
+        for (tool, args) in [
+            ("subtitle_clean_srt", json!({"filePath": srt_path_str})),
+            ("subtitle_srt_to_ass", json!({"filePath": srt_path_str})),
+            ("subtitle_pgs_normalize_ass", json!({"filePath": ass_path_str})),
+            ("subtitle_pgs_create_job", json!({"filePath": ass_path_str, "resolution": "1920x1080", "fps": "23.976", "engine": "mkvtool"})),
+            ("subtitle_validate_timeline", json!({"filePath": srt_path_str})),
+            ("subtitle_adjust_timeline", json!({"filePath": srt_path_str})),
+            ("subtitle_derive_bilingual", json!({"filePath": srt_path_str})),
+        ] {
+            let result = call_tool_result(&ctx, &no_file_control, tool, args).await;
+            let message = tool_error_text(&result);
+            assert!(
+                message.contains("file_access"),
+                "{tool} 无 file_access 应拒绝：{message}"
+            );
+        }
+
+        // 同时提供内联与 filePath、或两者都不提供，均为协议参数错误。
+        for (tool, args) in [
+            ("subtitle_clean_srt", json!({"srt": SAMPLE_SRT, "filePath": srt_path_str})),
+            ("subtitle_clean_srt", json!({})),
+            ("subtitle_srt_to_ass", json!({"srt": SAMPLE_SRT, "filePath": srt_path_str})),
+            ("subtitle_pgs_normalize_ass", json!({})),
+            ("subtitle_pgs_create_job", json!({"resolution": "1920x1080", "fps": "23.976"})),
+            ("subtitle_validate_timeline", json!({})),
+            ("subtitle_adjust_timeline", json!({})),
+            ("subtitle_derive_bilingual", json!({})),
+        ] {
+            let (status, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                Some(-32602),
+                "{tool} 参数冲突/缺失应为 -32602：{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn video_probe_requires_file_access_whitelist_and_video_extension() {
+        let (dir, ctx) = protocol_test_context_with_renderer(None);
+        let allowed_dir = dir.path().join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let allowed_canonical = std::fs::canonicalize(&allowed_dir).unwrap();
+        let txt_path = allowed_dir.join("notes.txt");
+        let mp4_path = allowed_dir.join("clip.mp4");
+        std::fs::write(&txt_path, b"not a video").unwrap();
+        std::fs::write(&mp4_path, b"not a video").unwrap();
+        let outside_mp4 = dir.path().join("outside.mp4");
+        std::fs::write(&outside_mp4, b"outside").unwrap();
+
+        let control = policy_control(full_file_permissions(), vec![allowed_canonical.clone()]);
+        let outside_result = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_video_probe",
+            json!({"filePath": outside_mp4.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(outside_result["isError"], true);
+
+        let txt_result = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_video_probe",
+            json!({"filePath": txt_path.to_string_lossy()}),
+        )
+        .await;
+        assert_eq!(txt_result["isError"], true);
+
+        let no_file_control = policy_control(
+            local_no_file_permissions(),
+            vec![allowed_canonical],
+        );
+        let denied = call_tool_result(
+            &ctx,
+            &no_file_control,
+            "subtitle_video_probe",
+            json!({"filePath": mp4_path.to_string_lossy()}),
+        )
+        .await;
+        let message = tool_error_text(&denied);
+        assert!(message.contains("file_access"), "{message}");
+    }
+
+    #[tokio::test]
+    async fn export_file_handles_inline_pgs_overwrite_and_custom_output_dir() {
+        let (dir, ctx) = protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let control = policy_control(local_no_file_permissions(), Vec::new());
+
+        // 默认导出到 <data_dir>/exports/，默认不覆盖。
+        let first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_export_file",
+                json!({
+                    "content": SAMPLE_SRT,
+                    "format": "srt",
+                    "fileName": "inline-export"
+                }),
+            )
+            .await,
+        );
+        let saved = first["savedPath"].as_str().expect("savedPath");
+        assert!(saved.ends_with("inline-export.srt"), "saved={saved}");
+        assert_eq!(std::fs::read(saved).unwrap(), SAMPLE_SRT.as_bytes());
+
+        let duplicate = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_export_file",
+            json!({
+                "content": SAMPLE_SRT,
+                "format": "srt",
+                "fileName": "inline-export.srt"
+            }),
+        )
+        .await;
+        assert_eq!(duplicate["isError"], true);
+        assert_eq!(std::fs::read(saved).unwrap(), SAMPLE_SRT.as_bytes());
+
+        let overwritten = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_export_file",
+                json!({
+                    "content": "1\n00:00:01,000 --> 00:00:02,000\nnew\n",
+                    "format": "srt",
+                    "fileName": "inline-export.srt",
+                    "overwrite": true
+                }),
+            )
+            .await,
+        );
+        assert_eq!(
+            overwritten["savedPath"].as_str(),
+            Some(saved),
+            "overwrite should replace same path"
+        );
+        assert!(std::fs::read_to_string(saved).unwrap().contains("new"));
+
+        // PGS 任务产物可直接导出 .sup。
+        let job_id = create_completed_pgs_job(&ctx, "EXPORT-SUP").await;
+        let pgs_export = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_export_file",
+                json!({"pgsJobId": job_id, "fileName": "pgs-copy"}),
+            )
+            .await,
+        );
+        let pgs_path = pgs_export["savedPath"].as_str().unwrap();
+        assert!(pgs_path.ends_with("pgs-copy.sup"), "saved={pgs_path}");
+        assert_eq!(std::fs::read(pgs_path).unwrap(), b"SUP-DATA");
+
+        // aiJobId 需要 ai_tools：无权限时动态拒绝。
+        let ai_denied = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_export_file",
+            json!({
+                "aiJobId": "missing-job",
+                "variant": "primary",
+                "fileName": "ai-out.srt"
+            }),
+        )
+        .await;
+        let ai_denied_msg = tool_error_text(&ai_denied);
+        assert!(ai_denied_msg.contains("ai_tools"), "{ai_denied_msg}");
+
+        // 自定义白名单 outputDir：成功；无 file_access 或白名单外均失败。
+        let custom_dir = dir.path().join("allowed");
+        std::fs::create_dir_all(&custom_dir).unwrap();
+        let custom_canonical = std::fs::canonicalize(&custom_dir).unwrap();
+        let custom_control = policy_control(
+            full_file_permissions(),
+            vec![custom_canonical.clone()],
+        );
+        let custom = success_payload(
+            &call_tool_result(
+                &ctx,
+                &custom_control,
+                "subtitle_export_file",
+                json!({
+                    "content": protocol_sample_ass(),
+                    "format": "ass",
+                    "fileName": "custom-out.ass",
+                    "outputDir": custom_dir.to_string_lossy()
+                }),
+            )
+            .await,
+        );
+        let custom_path = std::fs::canonicalize(custom["savedPath"].as_str().unwrap()).unwrap();
+        assert_eq!(custom_path, custom_canonical.join("custom-out.ass"));
+        assert!(std::fs::read_to_string(&custom_path)
+            .unwrap()
+            .contains("[Script Info]"));
+
+        let custom_no_file = policy_control(
+            local_no_file_permissions(),
+            vec![custom_canonical.clone()],
+        );
+        let denied_dir = call_tool_result(
+            &ctx,
+            &custom_no_file,
+            "subtitle_export_file",
+            json!({
+                "content": SAMPLE_SRT,
+                "format": "srt",
+                "fileName": "denied.srt",
+                "outputDir": custom_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        let denied_msg = tool_error_text(&denied_dir);
+        assert!(denied_msg.contains("file_access"), "{denied_msg}");
+
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_result = call_tool_result(
+            &ctx,
+            &custom_control,
+            "subtitle_export_file",
+            json!({
+                "content": SAMPLE_SRT,
+                "format": "srt",
+                "fileName": "outside.srt",
+                "outputDir": outside_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(outside_result["isError"], true);
+        assert!(!outside_dir.join("outside.srt").exists());
+
+        // 导出源组合校验。
+        for args in [
+            json!({"fileName": "x.srt"}),
+            json!({"content": SAMPLE_SRT, "fileName": "x.srt"}),
+            json!({"content": SAMPLE_SRT, "format": "vtt", "fileName": "x.vtt"}),
+            json!({"aiJobId": "job", "fileName": "x.srt"}),
+            json!({"variant": "primary", "fileName": "x.srt"}),
+            json!({"pgsJobId": job_id, "variant": "primary", "fileName": "x.sup"}),
+        ] {
+            let (status, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "subtitle_export_file", "arguments": args}
+                }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                Some(-32602),
+                "非法导出源组合应返回 -32602：{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn derive_bilingual_default_variants_and_partial_failure_report() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(local_no_file_permissions(), Vec::new());
+
+        // 默认输出：纯中文带标点 .srt + 双语中文去标点 .ass。
+        let result = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({"bilingualSrt": SAMPLE_BILINGUAL_SRT}),
+            )
+            .await,
+        );
+        assert_eq!(result["allWritten"], true);
+        assert_eq!(result["partialFailure"], false);
+        assert_eq!(result["isError"], false);
+        assert_eq!(result["writtenCount"].as_u64(), Some(2));
+        assert_eq!(result["failedCount"].as_u64(), Some(0));
+        let files = result["files"].as_array().expect("files array");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["id"], "target_only_srt");
+        assert_eq!(files[0]["format"], "srt");
+        assert_eq!(files[0]["status"], "written");
+        assert_eq!(files[1]["id"], "bilingual_ass");
+        assert_eq!(files[1]["format"], "ass");
+        assert_eq!(files[1]["status"], "written");
+        let target_srt =
+            std::fs::read_to_string(files[0]["path"].as_str().unwrap()).expect("target srt");
+        assert!(target_srt.contains("你好"));
+        assert!(!target_srt.contains("Hello"));
+        let bilingual_ass =
+            std::fs::read_to_string(files[1]["path"].as_str().unwrap()).expect("bilingual ass");
+        assert!(bilingual_ass.contains("你好"));
+        assert!(bilingual_ass.contains("Hello"));
+        let absolute_exports = ctx.paths.data_dir.join("exports");
+        assert!(files[0]["path"]
+            .as_str()
+            .unwrap()
+            .starts_with(&absolute_exports.to_string_lossy().to_string()));
+
+        // 原文 + 译文配对输入。
+        let original = "1\n00:00:01,000 --> 00:00:02,000\nHello world!\n";
+        let translated = "1\n00:00:01,000 --> 00:00:02,000\n你好，世界！\n";
+        let paired = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({
+                    "originalSrt": original,
+                    "translatedSrt": translated,
+                    "baseFileName": "paired"
+                }),
+            )
+            .await,
+        );
+        assert_eq!(paired["allWritten"], true);
+        assert_eq!(paired["writtenCount"].as_u64(), Some(2));
+
+        // 多文件部分失败：第二目标已存在且 overwrite=false，必须报告逐文件状态。
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        std::fs::create_dir_all(&exports_dir).unwrap();
+        let existing = exports_dir.join("partial.b.srt");
+        std::fs::write(&existing, b"KEEP-EXISTING").unwrap();
+        let partial_result = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "baseFileName": "partial",
+                "variants": [
+                    {"id": "a", "format": "srt"},
+                    {"id": "b", "format": "srt"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(
+            partial_result["isError"], true,
+            "多文件部分失败外层必须 isError=true：{partial_result}"
+        );
+        let partial_text = partial_result["content"][0]["text"]
+            .as_str()
+            .expect("partial error json");
+        let partial: Value = serde_json::from_str(partial_text).expect("partial error payload");
+        assert_eq!(partial["allWritten"], false);
+        assert_eq!(partial["partialFailure"], true);
+        assert_eq!(partial["isError"], true);
+        assert_eq!(partial["writtenCount"].as_u64(), Some(1));
+        assert_eq!(partial["failedCount"].as_u64(), Some(1));
+        let partial_files = partial["files"].as_array().expect("partial files");
+        assert_eq!(partial_files.len(), 2);
+        assert_eq!(partial_files[0]["id"], "a");
+        assert_eq!(partial_files[0]["status"], "written");
+        assert!(partial_files[0]["error"].is_null());
+        assert_eq!(partial_files[1]["id"], "b");
+        assert_eq!(partial_files[1]["format"], "srt");
+        assert_eq!(partial_files[1]["status"], "failed");
+        assert!(partial_files[1]["error"].as_str().is_some_and(|msg| !msg.is_empty()));
+        assert!(exports_dir.join("partial.a.srt").exists());
+        assert_eq!(std::fs::read(&existing).unwrap(), b"KEEP-EXISTING");
+
+        // aiJobId 需要 ai_tools；无权限时明确拒绝。
+        let ai_denied = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({"aiJobId": "missing-job"}),
+        )
+        .await;
+        let message = tool_error_text(&ai_denied);
+        assert!(message.contains("ai_tools"), "{message}");
+
+        // 输入组合错误为协议参数错误。
+        for args in [
+            json!({}),
+            json!({"bilingualSrt": SAMPLE_BILINGUAL_SRT, "originalSrt": original, "translatedSrt": translated}),
+            json!({"originalSrt": original}),
+            json!({"bilingualSrt": SAMPLE_BILINGUAL_SRT, "variants": []}),
+        ] {
+            let (status, body) = run_rpc(
+                &ctx,
+                &control,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {"name": "subtitle_derive_bilingual", "arguments": args}
+                }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            let body = body.unwrap();
+            assert_eq!(
+                body["error"]["code"].as_i64(),
+                Some(-32602),
+                "非法派生输入组合应返回 -32602：{body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn derive_bilingual_revocation_after_first_file_reports_partial_failure() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_hook = Arc::clone(&calls);
+        let gate_hook = Arc::clone(&gate);
+        control.before_commit_lock_hook = Some(Arc::new(move || {
+            if calls_hook.fetch_add(1, Ordering::SeqCst) == 1 {
+                // 第二个文件发布前撤销 local_process：提交闭包不得再执行。
+                gate_hook.advance_auth(2, McpAccessMode::ReadOnly);
+            }
+        }));
+
+        let result = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "baseFileName": "revoked",
+                "variants": [
+                    {"id": "a", "format": "srt"},
+                    {"id": "b", "format": "srt"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(
+            result["isError"], true,
+            "部分发布后撤销必须外层 isError=true：{result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("revocation partial error json");
+        let payload: Value = serde_json::from_str(text).expect("revocation partial payload");
+        assert_eq!(payload["isError"], true);
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["partialFailure"], true);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let files = payload["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["id"], "a");
+        assert_eq!(files[0]["status"], "written");
+        assert_eq!(files[1]["id"], "b");
+        assert_eq!(files[1]["status"], "failed");
+        let error = files[1]["error"].as_str().expect("failed error message");
+        assert!(error.contains("权限已撤销"), "{error}");
+
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(exports_dir.join("revoked.a.srt").exists());
+        assert!(
+            !exports_dir.join("revoked.b.srt").exists(),
+            "撤销后不得继续发布后续文件"
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn derive_bilingual_timeout_after_first_file_reports_partial_failure() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (_gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+        let publish_calls = Arc::new(AtomicUsize::new(0));
+        let publish_calls_hook = Arc::clone(&publish_calls);
+        let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_holder = Mutex::new(Some(entered_tx));
+        let release_holder = Mutex::new(Some(release_rx));
+        control.after_export_publish_hook = Some(Arc::new(move |_path| {
+            if publish_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                // 断点位于 a.srt 已发布可见、write_export_target_controlled 尚未返回时。
+                if let Some(tx) = entered_holder.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_holder.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }));
+        control.deadline = TokioInstant::now() + Duration::from_millis(500);
+        let blocking_permits = Arc::clone(&control.blocking_permits);
+        let ctx_task = ctx.clone();
+        let control_task = control.clone();
+        let task = tokio::spawn(async move {
+            call_tool_result(
+                &ctx_task,
+                &control_task,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                    "baseFileName": "timeout-partial",
+                    "variants": [
+                        {"id": "a", "format": "srt"},
+                        {"id": "b", "format": "srt"}
+                    ]
+                }),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(2), entered_rx)
+            .await
+            .expect("worker 应停在首个文件发布之后")
+            .expect("entered");
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(
+            exports_dir.join("timeout-partial.a.srt").exists(),
+            "钩子触发时 a.srt 应已发布可见"
+        );
+
+        // 尚未释放发布后钩子，截止时间到期后请求必须立即返回，并保留 a 的 written 回执。
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("请求应在截止时间返回，而不是等待阻塞 worker")
+            .expect("join");
+        assert_eq!(
+            result["isError"], true,
+            "首个文件已发布后超时必须外层 isError=true：{result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("timeout partial json");
+        let payload: Value = serde_json::from_str(text).expect("timeout partial payload");
+        assert_eq!(payload["isError"], true);
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["partialFailure"], true);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let files = payload["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["id"], "a");
+        assert_eq!(files[0]["status"], "written");
+        assert_eq!(files[1]["id"], "b");
+        assert_eq!(files[1]["status"], "failed");
+        assert!(files[1]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("超时")));
+
+        let _ = release_tx.send(());
+        let deadline = TokioInstant::now() + Duration::from_secs(2);
+        while blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(TokioInstant::now() < deadline, "阻塞 worker 未在预期时间内结束");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(exports_dir.join("timeout-partial.a.srt").exists());
+        assert!(
+            !exports_dir.join("timeout-partial.b.srt").exists(),
+            "截止时间后放行 worker 也不得发布第二个文件"
+        );
+        assert_eq!(publish_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn direct_call_timeout_after_publish_before_receipt_waits_and_reports_partial_failure() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let mut control = DispatchControl::new(
+            Arc::new(Semaphore::new(MAX_BLOCKING_TASKS)),
+            CancelSource::new(),
+            Duration::from_secs(60),
+        );
+        assert!(control.auth_gate.is_none(), "边界反例必须走直调路径");
+
+        let receipt_hook_calls = Arc::new(AtomicUsize::new(0));
+        let receipt_hook_calls_hook = Arc::clone(&receipt_hook_calls);
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_holder = Mutex::new(Some(entered_tx));
+        let release_holder = Mutex::new(Some(release_rx));
+        control.before_publish_receipt_hook = Some(Arc::new(move |path: &Path| {
+            if receipt_hook_calls_hook.fetch_add(1, Ordering::SeqCst) == 0 {
+                assert!(
+                    path.exists(),
+                    "暂停时首个导出文件应已发布可见：{}",
+                    path.display()
+                );
+                if let Some(tx) = entered_holder.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_holder.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            }
+        }));
+        let deadline = TokioInstant::now() + Duration::from_millis(500);
+        control.deadline = deadline;
+        let blocking_permits = Arc::clone(&control.blocking_permits);
+        let ctx_task = ctx.clone();
+        let control_task = control.clone();
+        let task = tokio::spawn(async move {
+            call_tool_result(
+                &ctx_task,
+                &control_task,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                    "baseFileName": "direct-timeout",
+                    "variants": [
+                        {"id": "a", "format": "srt"},
+                        {"id": "b", "format": "srt"}
+                    ]
+                }),
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("直调 worker 应停在首个文件发布后、written 回执记录前")
+            .expect("entered");
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(
+            exports_dir.join("direct-timeout.a.srt").exists(),
+            "暂停时 a.srt 应已落盘可见"
+        );
+
+        // 截止时间已过且回调仍持锁：请求必须阻塞在共享提交锁上，不得在回执记录前返回。
+        tokio::time::sleep_until(deadline + Duration::from_millis(100)).await;
+        assert!(
+            !task.is_finished(),
+            "超时请求在 written 回执记录前不得返回，否则会漏报已发布的 a.srt"
+        );
+
+        // 放行回执记录，请求应立即完成并报告部分失败。
+        let _ = release_tx.send(());
+        let result = tokio::time::timeout(Duration::from_secs(2), task)
+            .await
+            .expect("放行回执后请求应返回")
+            .expect("join");
+        assert_eq!(
+            result["isError"], true,
+            "直调路径部分发布后超时必须外层 isError=true：{result}"
+        );
+        let text = result["content"][0]["text"]
+            .as_str()
+            .expect("direct timeout partial json");
+        let payload: Value = serde_json::from_str(text).expect("direct timeout partial payload");
+        assert_eq!(payload["isError"], true);
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["partialFailure"], true);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let files = payload["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["id"], "a");
+        assert_eq!(files[0]["status"], "written");
+        assert_eq!(files[1]["id"], "b");
+        assert_eq!(files[1]["status"], "failed");
+        assert!(files[1]["error"]
+            .as_str()
+            .is_some_and(|message| message.contains("超时")));
+
+        let wait_deadline = TokioInstant::now() + Duration::from_secs(2);
+        while blocking_permits.available_permits() < MAX_BLOCKING_TASKS {
+            assert!(
+                TokioInstant::now() < wait_deadline,
+                "阻塞 worker 未在预期时间内结束"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(exports_dir.join("direct-timeout.a.srt").exists());
+        assert!(
+            !exports_dir.join("direct-timeout.b.srt").exists(),
+            "超时后不得继续发布第二个文件"
+        );
+        assert_eq!(receipt_hook_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn save_job_sup_output_dir_requires_file_access_and_whitelist() {
+        let (dir, ctx) =
+            protocol_test_context_with_renderer(Some(protocol_mock_renderer(b"SUP-DATA")));
+        let job_id = create_completed_pgs_job(&ctx, "OUTPUT-DIR").await;
+        let target_dir = dir.path().join("allowed");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let target_canonical = std::fs::canonicalize(&target_dir).unwrap();
+        let control =
+            policy_control(full_file_permissions(), vec![target_canonical.clone()]);
+
+        let exported = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_pgs_save_job_sup",
+                json!({
+                    "id": job_id,
+                    "fileName": "custom-dir",
+                    "outputDir": target_dir.to_string_lossy()
+                }),
+            )
+            .await,
+        );
+        let exported_path = std::fs::canonicalize(exported["savedPath"].as_str().unwrap()).unwrap();
+        assert_eq!(exported_path, target_canonical.join("custom-dir.sup"));
+        assert_eq!(std::fs::read(&exported_path).unwrap(), b"SUP-DATA");
+
+        let no_file_control = policy_control(
+            local_no_file_permissions(),
+            vec![target_canonical.clone()],
+        );
+        let denied = call_tool_result(
+            &ctx,
+            &no_file_control,
+            "subtitle_pgs_save_job_sup",
+            json!({
+                "id": job_id,
+                "fileName": "denied",
+                "outputDir": target_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        let denied_msg = tool_error_text(&denied);
+        assert!(denied_msg.contains("file_access"), "{denied_msg}");
+
+        let outside = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_pgs_save_job_sup",
+            json!({
+                "id": job_id,
+                "fileName": "outside",
+                "outputDir": outside_dir.to_string_lossy()
+            }),
+        )
+        .await;
+        assert_eq!(outside["isError"], true);
+        assert!(!outside_dir.join("outside.sup").exists());
+    }
+
+    const SAMPLE_AI_MULTI_SRT: &str = "1\n00:00:01,000 --> 00:00:02,000\nHello one\n\n2\n00:00:03,000 --> 00:00:04,000\nGoodbye two\n\n3\n00:00:05,000 --> 00:00:06,000\nThird line\n";
+
+    struct ProtocolMockAiExecutor<F> {
+        handler: F,
+    }
+
+    impl<F> AiLlmExecutor for ProtocolMockAiExecutor<F>
+    where
+        F: Fn(LlmRequest) -> Result<LlmResponse, LlmError> + Send + Sync,
+    {
+        fn execute<'a>(
+            &'a self,
+            req: LlmRequest,
+            _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+            Box::pin(async move { (self.handler)(req) })
+        }
+    }
+
+    struct ProtocolPendingAiExecutor;
+
+    impl AiLlmExecutor for ProtocolPendingAiExecutor {
+        fn execute<'a>(
+            &'a self,
+            _req: LlmRequest,
+            _cancel_rx: tokio::sync::oneshot::Receiver<()>,
+        ) -> Pin<Box<dyn Future<Output = Result<LlmResponse, LlmError>> + Send + 'a>> {
+            Box::pin(async move {
+                std::future::pending::<Result<LlmResponse, LlmError>>().await
+            })
+        }
+    }
+
+    fn mock_ai_openai_response(content: &str) -> LlmResponse {
+        let body = json!({
+            "choices": [{ "message": { "content": content } }],
+            "usage": {
+                "prompt_tokens": 10,
+                "completion_tokens": 5,
+                "total_tokens": 15
+            }
+        })
+        .to_string();
+        LlmResponse {
+            status: 200,
+            content_type: "application/json".to_string(),
+            body,
+            retry_after: None,
+        }
+    }
+
+    fn mock_ai_chat_content(req: &LlmRequest) -> String {
+        req.payload
+            .get("messages")
+            .and_then(Value::as_array)
+            .and_then(|messages| messages.last())
+            .and_then(|message| message.get("content"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string()
+    }
+
+    fn mock_ai_smart_handler(req: LlmRequest) -> Result<LlmResponse, LlmError> {
+        let user = mock_ai_chat_content(&req);
+        let content = if user.contains("<l id=\"") {
+            let mut lines = Vec::new();
+            for line in user.lines() {
+                let line = line.trim();
+                let Some(rest) = line.strip_prefix("<l id=\"") else {
+                    continue;
+                };
+                let Some(close) = rest.find('"') else {
+                    continue;
+                };
+                let id = &rest[..close];
+                if !id.is_empty() && id.chars().all(|c| c.is_ascii_digit()) {
+                    lines.push(format!("<l id=\"{id}\">译文 {id}</l>"));
+                }
+            }
+            if lines.is_empty() {
+                "[]".to_string()
+            } else {
+                lines.join("\n")
+            }
+        } else {
+            "[]".to_string()
+        };
+        Ok(mock_ai_openai_response(&content))
+    }
+
+    fn install_mock_ai_jobs(ctx: &mut McpContext) {
+        let executor = Arc::new(ProtocolMockAiExecutor {
+            handler: mock_ai_smart_handler,
+        });
+        ctx.ai_jobs = Arc::new(AiJobManager::new(
+            executor,
+            AiJobLimits {
+                backoff_base_ms: 1,
+                ..AiJobLimits::default()
+            },
+        ));
+    }
+
+    fn ai_tools_only_permissions() -> McpPermissions {
+        McpPermissions {
+            read_info: true,
+            local_process: false,
+            ai_tools: true,
+            file_access: false,
+        }
+    }
+
+    fn ai_tools_file_permissions() -> McpPermissions {
+        McpPermissions {
+            read_info: true,
+            local_process: false,
+            ai_tools: true,
+            file_access: true,
+        }
+    }
+
+    fn sample_ai_config(api_key: &str) -> VaultLlmConfig {
+        VaultLlmConfig {
+            provider_id: "deepseek".to_string(),
+            api_url: "https://api.deepseek.com/v1/chat/completions".to_string(),
+            api_key: api_key.to_string(),
+            model: "deepseek-chat".to_string(),
+            temperature: 0.3,
+            max_tokens: 2048,
+            send_system_prompt: true,
+            low_latency_mode: None,
+        }
+    }
+
+    fn seed_ai_vault(ctx: &McpContext) {
+        let state = ctx
+            .vault
+            .migrate_from_frontend(VaultMigrationPayload {
+                active_translation_profile_id: "p1".to_string(),
+                translation_profiles: vec![
+                    VaultLlmProfile {
+                        id: "p1".to_string(),
+                        name: "DeepSeek 主力".to_string(),
+                        config: sample_ai_config("sk-translate-secret"),
+                    },
+                    VaultLlmProfile {
+                        id: "local1".to_string(),
+                        name: "本地 Ollama".to_string(),
+                        config: VaultLlmConfig {
+                            provider_id: "ollama".to_string(),
+                            api_url: "http://127.0.0.1:11434/v1/chat/completions".to_string(),
+                            api_key: String::new(),
+                            model: "qwen2.5:14b".to_string(),
+                            temperature: 0.3,
+                            max_tokens: 2048,
+                            send_system_prompt: true,
+                            low_latency_mode: None,
+                        },
+                    },
+                ],
+                cleaner_config: sample_ai_config("sk-cleaner-secret"),
+            })
+            .expect("migrate vault");
+        assert_eq!(state.revision, 1);
+    }
+
+    fn seed_ai_presets(ctx: &McpContext) {
+        let state = ctx
+            .presets
+            .save_custom_prompt_templates(
+                vec![CustomPromptTemplate {
+                    id: "my-preset".to_string(),
+                    name: "我的翻译风格".to_string(),
+                    description: "简洁风格".to_string(),
+                    content: "请使用简洁中文翻译。".to_string(),
+                }],
+                0,
+            )
+            .expect("save prompt template");
+        let state = ctx
+            .presets
+            .save_glossaries(
+                vec![SyncedGlossary {
+                    id: "g1".to_string(),
+                    name: "人名表".to_string(),
+                    content: "Alice=爱丽丝".to_string(),
+                }],
+                state.revision,
+            )
+            .expect("save glossary");
+        assert_eq!(state.revision, 2);
+    }
+
+    async fn wait_ai_terminal(ctx: &McpContext, job_id: &str) -> AiJobSnapshot {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let snapshot = ctx.ai_jobs.get_job(job_id).expect("job snapshot");
+            if snapshot.status.is_terminal() {
+                return snapshot;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                panic!("等待 AI 任务终态超时：{snapshot:?}");
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_list_profiles_redacts_secrets_and_returns_preset_metadata() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        seed_ai_presets(&ctx);
+        let control = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+        );
+
+        let result = call_tool_result(&ctx, &control, "subtitle_ai_list_profiles", json!({})).await;
+        let payload = success_payload(&result);
+        let text = result["content"][0]["text"].as_str().expect("text");
+        for secret in [
+            "sk-translate-secret",
+            "sk-cleaner-secret",
+            "apiKey",
+            "apiUrl",
+            "api_key",
+            "api_url",
+            "https://api.deepseek.com",
+        ] {
+            assert!(!text.contains(secret), "脱敏结果泄漏了 {secret}：{text}");
+        }
+
+        assert_eq!(payload["ready"], true);
+        assert_eq!(payload["activeTranslationProfileId"], "p1");
+        let profiles = payload["profiles"].as_array().expect("profiles");
+        assert_eq!(profiles.len(), 2);
+        assert_eq!(profiles[0]["id"], "p1");
+        assert_eq!(profiles[0]["name"], "DeepSeek 主力");
+        assert_eq!(profiles[0]["scope"], "translation");
+        assert_eq!(profiles[0]["providerId"], "deepseek");
+        assert_eq!(profiles[0]["model"], "deepseek-chat");
+        assert_eq!(profiles[0]["hasApiKey"], true);
+        assert_eq!(profiles[0]["isActive"], true);
+        assert!(profiles[0].get("apiKey").is_none());
+        assert!(profiles[0].get("apiUrl").is_none());
+        assert_eq!(profiles[1]["id"], "local1");
+        assert_eq!(profiles[1]["hasApiKey"], false);
+        assert_eq!(profiles[1]["isActive"], false);
+        assert_eq!(payload["cleaner"]["id"], "cleaner");
+        assert_eq!(payload["cleaner"]["scope"], "cleaner");
+        assert_eq!(payload["cleaner"]["hasApiKey"], true);
+
+        let prompt_presets = payload["promptPresets"].as_array().expect("promptPresets");
+        assert!(prompt_presets.iter().any(|preset| preset["isBuiltIn"] == true));
+        let custom_prompt = prompt_presets
+            .iter()
+            .find(|preset| preset["id"] == "my-preset")
+            .expect("custom prompt preset");
+        assert_eq!(custom_prompt["name"], "我的翻译风格");
+        assert_eq!(custom_prompt["description"], "简洁风格");
+        assert_eq!(custom_prompt["isBuiltIn"], false);
+        assert!(custom_prompt.get("content").is_none());
+        assert!(prompt_presets
+            .iter()
+            .all(|preset| preset.get("content").is_none()));
+
+        let glossaries = payload["glossaries"].as_array().expect("glossaries");
+        assert_eq!(glossaries.len(), 1);
+        assert_eq!(glossaries[0]["id"], "g1");
+        assert_eq!(glossaries[0]["name"], "人名表");
+        assert!(glossaries[0].get("content").is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_create_jobs_enforce_ai_tools_idempotency_and_preset_lookup() {
+        let (_dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        seed_ai_presets(&ctx);
+        install_mock_ai_jobs(&mut ctx);
+
+        let no_ai = policy_control(full_file_permissions(), Vec::new());
+        for (tool, args) in [
+            (
+                "subtitle_ai_create_review_job",
+                json!({"srt": SAMPLE_SRT}),
+            ),
+            (
+                "subtitle_ai_create_translate_job",
+                json!({"srt": SAMPLE_SRT}),
+            ),
+        ] {
+            let denied = call_tool_result(&ctx, &no_ai, tool, args).await;
+            let message = tool_error_text(&denied);
+            assert!(message.contains("ai_tools"), "{tool}: {message}");
+        }
+
+        let ai_only = policy_control(ai_tools_only_permissions(), Vec::new());
+
+        let review_args = json!({
+            "srt": SAMPLE_AI_MULTI_SRT,
+            "language": "English",
+            "allCapsToNormal": true,
+            "customRules": "检查拼写错误",
+            "batchSize": 2,
+            "concurrency": 1,
+            "idempotencyKey": "rev-1"
+        });
+        let review_first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_review_job",
+                review_args.clone(),
+            )
+            .await,
+        );
+        assert_eq!(review_first["kind"], "ai_review");
+        assert_eq!(review_first["profileName"], "清理页 AI 审阅");
+        assert_eq!(review_first["model"], "deepseek-chat");
+        assert_eq!(review_first["totalItems"], 3);
+        let review_id = review_first["jobId"]
+            .as_str()
+            .expect("review job id")
+            .to_string();
+        let review_second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_review_job",
+                review_args.clone(),
+            )
+            .await,
+        );
+        assert_eq!(review_second["jobId"], review_id);
+        let mut review_changed = review_args.clone();
+        review_changed["language"] = json!("Chinese");
+        let review_conflict = call_tool_result(
+            &ctx,
+            &ai_only,
+            "subtitle_ai_create_review_job",
+            review_changed,
+        )
+        .await;
+        assert_eq!(review_conflict["isError"], true);
+        let conflict_message = tool_error_text(&review_conflict);
+        assert!(
+            conflict_message.contains("不一致") || conflict_message.contains("幂等"),
+            "{conflict_message}"
+        );
+
+        let translate_args = json!({
+            "srt": SAMPLE_AI_MULTI_SRT,
+            "profile": "p1",
+            "promptPreset": "my-preset",
+            "glossaryName": "g1",
+            "inlineGlossary": "Bob=鲍勃",
+            "targetLanguage": "简体中文",
+            "outputMode": "bilingual",
+            "bilingualOrder": "original_first",
+            "stripChinesePunctuation": false,
+            "stripFillerWords": true,
+            "batchSize": 2,
+            "concurrency": 1,
+            "contextLines": 1,
+            "contextAfterLines": 1,
+            "idempotencyKey": "tr-1"
+        });
+        let translate_first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                translate_args.clone(),
+            )
+            .await,
+        );
+        assert_eq!(translate_first["kind"], "ai_translate");
+        assert_eq!(translate_first["profileName"], "DeepSeek 主力");
+        assert_eq!(translate_first["model"], "deepseek-chat");
+        assert_eq!(translate_first["totalItems"], 3);
+        let translate_id = translate_first["jobId"]
+            .as_str()
+            .expect("translate job id")
+            .to_string();
+        let translate_second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                translate_args.clone(),
+            )
+            .await,
+        );
+        assert_eq!(translate_second["jobId"], translate_id);
+        let mut translate_changed = translate_args.clone();
+        translate_changed["targetLanguage"] = json!("English");
+        let translate_conflict = call_tool_result(
+            &ctx,
+            &ai_only,
+            "subtitle_ai_create_translate_job",
+            translate_changed,
+        )
+        .await;
+        assert_eq!(translate_conflict["isError"], true);
+        let translate_conflict_message = tool_error_text(&translate_conflict);
+        assert!(
+            translate_conflict_message.contains("不一致")
+                || translate_conflict_message.contains("幂等"),
+            "{translate_conflict_message}"
+        );
+
+        for (args, expected) in [
+            (
+                json!({"srt": SAMPLE_SRT, "promptPreset": "missing-preset"}),
+                "未知提示词预设",
+            ),
+            (
+                json!({"srt": SAMPLE_SRT, "glossaryName": "missing-glossary"}),
+                "未知术语表",
+            ),
+        ] {
+            let result = call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                args,
+            )
+            .await;
+            let message = tool_error_text(&result);
+            assert!(message.contains(expected), "{message}");
+        }
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &ai_only,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_ai_create_translate_job",
+                    "arguments": {"srt": SAMPLE_SRT, "outputMode": "invalid"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body.unwrap()["error"]["code"].as_i64(), Some(-32602));
+
+        let review_done = wait_ai_terminal(&ctx, &review_id).await;
+        assert_eq!(review_done.status, AiJobStatus::Done);
+        let translate_done = wait_ai_terminal(&ctx, &translate_id).await;
+        assert_eq!(translate_done.status, AiJobStatus::Done, "{translate_done:?}");
+    }
+
+    #[tokio::test]
+    async fn ai_create_jobs_file_path_requires_file_access_and_whitelist() {
+        let (dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        install_mock_ai_jobs(&mut ctx);
+
+        let allowed_dir = dir.path().join("allowed");
+        std::fs::create_dir_all(&allowed_dir).unwrap();
+        let srt_path = allowed_dir.join("input.srt");
+        std::fs::write(&srt_path, SAMPLE_AI_MULTI_SRT).unwrap();
+        let allowed_canonical = std::fs::canonicalize(&allowed_dir).unwrap();
+        let srt_path_str = srt_path.to_string_lossy().to_string();
+
+        let without_file_access = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: true,
+                file_access: false,
+            },
+            vec![allowed_canonical.clone()],
+        );
+        for tool in [
+            "subtitle_ai_create_review_job",
+            "subtitle_ai_create_translate_job",
+        ] {
+            let denied = call_tool_result(
+                &ctx,
+                &without_file_access,
+                tool,
+                json!({"filePath": srt_path_str}),
+            )
+            .await;
+            let message = tool_error_text(&denied);
+            assert!(message.contains("file_access"), "{tool}: {message}");
+        }
+
+        let with_file_access =
+            policy_control(ai_tools_file_permissions(), vec![allowed_canonical]);
+        let review = success_payload(
+            &call_tool_result(
+                &ctx,
+                &with_file_access,
+                "subtitle_ai_create_review_job",
+                json!({"filePath": srt_path_str}),
+            )
+            .await,
+        );
+        let review_id = review["jobId"].as_str().expect("review id").to_string();
+        let review_done = wait_ai_terminal(&ctx, &review_id).await;
+        assert_eq!(review_done.status, AiJobStatus::Done);
+
+        let translate = success_payload(
+            &call_tool_result(
+                &ctx,
+                &with_file_access,
+                "subtitle_ai_create_translate_job",
+                json!({"filePath": srt_path_str, "outputMode": "target_only"}),
+            )
+            .await,
+        );
+        let translate_id = translate["jobId"]
+            .as_str()
+            .expect("translate id")
+            .to_string();
+        let translate_done = wait_ai_terminal(&ctx, &translate_id).await;
+        assert_eq!(translate_done.status, AiJobStatus::Done, "{translate_done:?}");
+
+        for args in [
+            json!({"srt": SAMPLE_SRT, "filePath": srt_path_str}),
+            json!({}),
+        ] {
+            let (status, body) = run_rpc(
+                &ctx,
+                &with_file_access,
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "subtitle_ai_create_review_job",
+                        "arguments": args
+                    }
+                }),
+            )
+            .await;
+            assert_eq!(status, 200);
+            assert_eq!(body.unwrap()["error"]["code"].as_i64(), Some(-32602));
+        }
+    }
+
+    #[tokio::test]
+    async fn ai_get_job_and_results_respect_permissions_variants_and_pagination() {
+        let (_dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        install_mock_ai_jobs(&mut ctx);
+
+        let ai_control = policy_control(ai_tools_only_permissions(), Vec::new());
+        let read_control = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+        );
+
+        let created = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_create_translate_job",
+                json!({
+                    "srt": SAMPLE_AI_MULTI_SRT,
+                    "batchSize": 3,
+                    "concurrency": 1
+                }),
+            )
+            .await,
+        );
+        let job_id = created["jobId"]
+            .as_str()
+            .expect("translate job id")
+            .to_string();
+        let done = wait_ai_terminal(&ctx, &job_id).await;
+        assert_eq!(done.status, AiJobStatus::Done);
+
+        let job = call_tool_result(
+            &ctx,
+            &read_control,
+            "subtitle_ai_get_job",
+            json!({"jobId": job_id}),
+        )
+        .await;
+        let job_payload = success_payload(&job);
+        let job_text = job["content"][0]["text"].as_str().expect("job text");
+        assert!(!job_text.contains("sk-translate-secret"));
+        assert!(!job_text.contains("apiKey"));
+        assert_eq!(job_payload["jobId"], job_id);
+        assert_eq!(job_payload["kind"], "ai_translate");
+        assert_eq!(job_payload["status"], "done");
+        assert_eq!(job_payload["resultAvailable"], true);
+        assert_eq!(job_payload["totalItems"], 3);
+
+        let missing_job = call_tool_result(
+            &ctx,
+            &read_control,
+            "subtitle_ai_get_job",
+            json!({"jobId": "missing-job"}),
+        )
+        .await;
+        let missing_job_message = tool_error_text(&missing_job);
+        assert!(missing_job_message.contains("不存在"), "{missing_job_message}");
+
+        for job_id_arg in [job_id.as_str(), "missing-job"] {
+            let sealed = call_tool_result(
+                &ctx,
+                &read_control,
+                "subtitle_ai_get_job_result",
+                json!({"jobId": job_id_arg}),
+            )
+            .await;
+            let message = tool_error_text(&sealed);
+            assert!(message.contains("ai_tools"), "{message}");
+        }
+
+        let all = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_get_job_result",
+                json!({"jobId": job_id}),
+            )
+            .await,
+        );
+        assert_eq!(all["jobId"], job_id);
+        assert_eq!(all["kind"], "ai_translate");
+        assert_eq!(all["status"], "done");
+        assert_eq!(all["variant"], "all");
+        assert_eq!(all["outputMode"], "bilingual");
+        assert_eq!(all["translatedCount"], 3);
+        assert_eq!(all["failedCount"], 0);
+        assert_eq!(all["totalCues"], 3);
+        assert!(all["primarySrt"].as_str().unwrap().contains("Hello one"));
+        assert!(all["bilingualSrt"].as_str().unwrap().contains("Hello one"));
+        assert!(all["bilingualSrt"].as_str().unwrap().contains("译文 1"));
+        assert!(all["targetOnlySrt"].as_str().unwrap().contains("译文 1"));
+        assert!(!all["targetOnlySrt"].as_str().unwrap().contains("Hello one"));
+        assert!(all.get("srt").is_none());
+        assert!(all.get("cues").is_none());
+
+        for (variant, field) in [
+            ("primary", "primarySrt"),
+            ("bilingual", "bilingualSrt"),
+            ("target_only", "targetOnlySrt"),
+        ] {
+            let selected = success_payload(
+                &call_tool_result(
+                    &ctx,
+                    &ai_control,
+                    "subtitle_ai_get_job_result",
+                    json!({"jobId": job_id, "variant": variant}),
+                )
+                .await,
+            );
+            assert_eq!(selected["variant"], variant);
+            assert_eq!(selected["srt"], selected[field]);
+            assert!(selected.get("cues").is_none());
+        }
+
+        let paged = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_get_job_result",
+                json!({
+                    "jobId": job_id,
+                    "variant": "target_only",
+                    "includeCues": true,
+                    "cueOffset": 1,
+                    "cueLimit": 1
+                }),
+            )
+            .await,
+        );
+        assert_eq!(paged["cueOffset"], 1);
+        assert_eq!(paged["cueLimit"], 1);
+        let cues = paged["cues"].as_array().expect("cues");
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0]["index"], 2);
+        assert_eq!(cues[0]["original"], "Goodbye two");
+        assert_eq!(cues[0]["translated"], "译文 2");
+        assert_eq!(cues[0]["failed"], false);
+
+        let remaining = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_get_job_result",
+                json!({
+                    "jobId": job_id,
+                    "variant": "target_only",
+                    "includeCues": true,
+                    "cueOffset": 2
+                }),
+            )
+            .await,
+        );
+        let remaining_cues = remaining["cues"].as_array().expect("remaining cues");
+        assert_eq!(remaining_cues.len(), 1);
+        assert_eq!(remaining_cues[0]["index"], 3);
+        assert!(remaining.get("cueLimit").is_none());
+
+        let unsupported_variant = call_tool_result(
+            &ctx,
+            &ai_control,
+            "subtitle_ai_get_job_result",
+            json!({"jobId": job_id, "variant": "reviewed"}),
+        )
+        .await;
+        assert_eq!(unsupported_variant["isError"], true);
+        let unsupported_message = tool_error_text(&unsupported_variant);
+        assert!(unsupported_message.contains("不支持"), "{unsupported_message}");
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &ai_control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_ai_get_job_result",
+                    "arguments": {"jobId": job_id, "variant": "weird"}
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(body.unwrap()["error"]["code"].as_i64(), Some(-32602));
+
+        let missing_result = call_tool_result(
+            &ctx,
+            &ai_control,
+            "subtitle_ai_get_job_result",
+            json!({"jobId": "missing-job"}),
+        )
+        .await;
+        assert_eq!(missing_result["isError"], true);
+        let missing_result_message = tool_error_text(&missing_result);
+        assert!(missing_result_message.contains("不存在"), "{missing_result_message}");
+
+        let review_created = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_create_review_job",
+                json!({"srt": SAMPLE_AI_MULTI_SRT}),
+            )
+            .await,
+        );
+        let review_id = review_created["jobId"]
+            .as_str()
+            .expect("review id")
+            .to_string();
+        let review_done = wait_ai_terminal(&ctx, &review_id).await;
+        assert_eq!(review_done.status, AiJobStatus::Done);
+
+        let review_all = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_get_job_result",
+                json!({"jobId": review_id}),
+            )
+            .await,
+        );
+        assert_eq!(review_all["kind"], "ai_review");
+        assert_eq!(review_all["variant"], "all");
+        assert!(review_all["reviewedSrt"]
+            .as_str()
+            .unwrap()
+            .contains("Hello one"));
+        assert_eq!(review_all["appliedCount"], 0);
+        assert_eq!(review_all["totalCues"], 3);
+        assert_eq!(review_all["failedBatches"], 0);
+        assert!(review_all["suggestions"].is_array());
+        assert!(review_all.get("srt").is_none());
+
+        let review_selected = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_control,
+                "subtitle_ai_get_job_result",
+                json!({"jobId": review_id, "variant": "reviewed"}),
+            )
+            .await,
+        );
+        assert_eq!(review_selected["srt"], review_selected["reviewedSrt"]);
+
+        let review_bad_variant = call_tool_result(
+            &ctx,
+            &ai_control,
+            "subtitle_ai_get_job_result",
+            json!({"jobId": review_id, "variant": "bilingual"}),
+        )
+        .await;
+        assert_eq!(review_bad_variant["isError"], true);
+        let review_bad_message = tool_error_text(&review_bad_variant);
+        assert!(review_bad_message.contains("不支持"), "{review_bad_message}");
+    }
+
+    #[tokio::test]
+    async fn ai_get_job_result_rejects_oversized_inline_payload_with_structured_error() {
+        let (_dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        let huge_translation = "译".repeat(1_000_000);
+        let executor = Arc::new(ProtocolMockAiExecutor {
+            handler: move |_req: LlmRequest| {
+                let content = format!("<l id=\"1\">{huge_translation}</l>");
+                Ok(mock_ai_openai_response(&content))
+            },
+        });
+        ctx.ai_jobs = Arc::new(AiJobManager::new(
+            executor,
+            AiJobLimits {
+                backoff_base_ms: 1,
+                ..AiJobLimits::default()
+            },
+        ));
+        let control = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: true,
+                ai_tools: true,
+                file_access: false,
+            },
+            Vec::new(),
+        );
+        let big_input = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{}\n",
+            "a".repeat(1024 * 1024)
+        );
+        let created = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_ai_create_translate_job",
+                json!({"srt": big_input, "outputMode": "bilingual"}),
+            )
+            .await,
+        );
+        let job_id = created["jobId"].as_str().expect("job id").to_string();
+        let done = wait_ai_terminal(&ctx, &job_id).await;
+        assert_eq!(done.status, AiJobStatus::Done);
+
+        let oversized = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_ai_get_job_result",
+            json!({"jobId": job_id}),
+        )
+        .await;
+        assert_eq!(oversized["isError"], true);
+        let text = oversized["content"][0]["text"]
+            .as_str()
+            .expect("oversize structured json");
+        let payload: Value = serde_json::from_str(text).expect("oversize payload json");
+        assert_eq!(payload["code"], "result_too_large");
+        assert_eq!(payload["jobId"], job_id);
+        assert_eq!(payload["maxInlineBytes"], MAX_AI_RESULT_INLINE_BYTES);
+        let size_bytes = payload["sizeBytes"].as_u64().expect("sizeBytes");
+        assert!(
+            size_bytes > MAX_AI_RESULT_INLINE_BYTES as u64,
+            "sizeBytes={size_bytes}"
+        );
+        let suggestions = serde_json::to_string(&payload["suggestions"]).unwrap();
+        assert!(suggestions.contains("includeCues"), "{suggestions}");
+        assert!(suggestions.contains("cueOffset"), "{suggestions}");
+        assert!(suggestions.contains("cueLimit"), "{suggestions}");
+        assert!(suggestions.contains("subtitle_export_file"), "{suggestions}");
+        assert!(suggestions.contains("aiJobId"), "{suggestions}");
+        assert!(suggestions.contains("local_process"), "{suggestions}");
+        assert!(payload["error"].as_str().is_some_and(|msg| !msg.is_empty()));
+
+        assert_eq!(payload["requestedVariant"], "all");
+        assert_eq!(payload["variant"], "primary");
+        assert_eq!(payload["aiJobId"], job_id);
+        assert_eq!(payload["fileName"], "ai-result.srt");
+        let export_arguments = payload["exportArguments"].clone();
+        assert_eq!(export_arguments["aiJobId"], job_id);
+        assert_eq!(export_arguments["variant"], "primary");
+        assert_eq!(export_arguments["fileName"], "ai-result.srt");
+
+        let exported = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_export_file",
+                export_arguments,
+            )
+            .await,
+        );
+        let saved_path = exported["savedPath"].as_str().expect("savedPath");
+        let exported_text = std::fs::read_to_string(saved_path).expect("read exported file");
+        let expected_primary = match ctx.ai_jobs.get_job_result(&job_id) {
+            AiJobResultLookup::Ready(result_payload) => match result_payload.result {
+                AiJobResultData::Translate(result) => result.primary_srt,
+                AiJobResultData::Review(_) => panic!("应返回翻译任务结果"),
+            },
+            AiJobResultLookup::NotReady(_) => panic!("任务应已完成"),
+            AiJobResultLookup::Expired(_) => panic!("任务产物不应过期"),
+            AiJobResultLookup::NotFound => panic!("任务应存在"),
+        };
+        assert_eq!(exported_text, expected_primary);
+
+        let smaller_variant = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_ai_get_job_result",
+                json!({
+                    "jobId": job_id,
+                    "variant": "target_only",
+                    "includeCues": false
+                }),
+            )
+            .await,
+        );
+        assert!(smaller_variant["targetOnlySrt"]
+            .as_str()
+            .unwrap()
+            .contains('译'));
+    }
+
+    #[tokio::test]
+    async fn ai_cancel_job_accepts_local_process_or_ai_tools_and_blocks_without_either() {
+        let (_dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        let manager = Arc::new(AiJobManager::new(
+            Arc::new(ProtocolPendingAiExecutor),
+            AiJobLimits {
+                backoff_base_ms: 1,
+                max_concurrent_jobs: 1,
+                max_queue_size: 16,
+                ..AiJobLimits::default()
+            },
+        ));
+        ctx.ai_jobs = Arc::clone(&manager);
+
+        let ai_only = policy_control(ai_tools_only_permissions(), Vec::new());
+        let local_only = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: true,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+        );
+        let neither = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: true,
+            },
+            Vec::new(),
+        );
+
+        let first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                json!({"srt": SAMPLE_SRT}),
+            )
+            .await,
+        );
+        let first_id = first["jobId"].as_str().expect("first id").to_string();
+        assert_eq!(first["status"], "running");
+
+        let second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                json!({"srt": SAMPLE_SRT}),
+            )
+            .await,
+        );
+        let second_id = second["jobId"].as_str().expect("second id").to_string();
+        assert_eq!(second["status"], "queued");
+
+        // local_process=true && ai_tools=false 仍可取消。
+        let cancel_second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &local_only,
+                "subtitle_ai_cancel_job",
+                json!({"jobId": second_id}),
+            )
+            .await,
+        );
+        assert_eq!(cancel_second["cancelStatus"], "cancelled");
+        assert_eq!(cancel_second["snapshot"]["jobId"], second_id);
+        assert_eq!(cancel_second["snapshot"]["status"], "cancelled");
+
+        let cancel_again = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_cancel_job",
+                json!({"jobId": second_id}),
+            )
+            .await,
+        );
+        assert_eq!(cancel_again["cancelStatus"], "already_terminal");
+        assert_eq!(cancel_again["snapshot"]["status"], "cancelled");
+
+        // ai_tools=true && local_process=false 也可取消。
+        let third = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                json!({"srt": SAMPLE_SRT}),
+            )
+            .await,
+        );
+        let third_id = third["jobId"].as_str().expect("third id").to_string();
+        assert_eq!(third["status"], "queued");
+        let cancel_third = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_cancel_job",
+                json!({"jobId": third_id}),
+            )
+            .await,
+        );
+        assert_eq!(cancel_third["cancelStatus"], "cancelled");
+        assert_eq!(cancel_third["snapshot"]["status"], "cancelled");
+
+        // 两者都关闭时拒绝且不得改变任务状态。
+        let fourth = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_create_translate_job",
+                json!({"srt": SAMPLE_SRT}),
+            )
+            .await,
+        );
+        let fourth_id = fourth["jobId"].as_str().expect("fourth id").to_string();
+        assert_eq!(fourth["status"], "queued");
+        let denied = call_tool_result(
+            &ctx,
+            &neither,
+            "subtitle_ai_cancel_job",
+            json!({"jobId": fourth_id}),
+        )
+        .await;
+        assert_eq!(denied["isError"], true);
+        let denied_message = tool_error_text(&denied);
+        assert!(denied_message.contains("local_process"), "{denied_message}");
+        assert!(denied_message.contains("ai_tools"), "{denied_message}");
+        let still_queued = success_payload(
+            &call_tool_result(
+                &ctx,
+                &ai_only,
+                "subtitle_ai_get_job",
+                json!({"jobId": fourth_id}),
+            )
+            .await,
+        );
+        assert_eq!(still_queued["status"], "queued");
+
+        let missing = call_tool_result(
+            &ctx,
+            &local_only,
+            "subtitle_ai_cancel_job",
+            json!({"jobId": "missing-job"}),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+        let missing_message = tool_error_text(&missing);
+        assert!(missing_message.contains("不存在"), "{missing_message}");
+
+        // 运行中的任务被取消时先返回 cancelling 快照。
+        let cancel_first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &local_only,
+                "subtitle_ai_cancel_job",
+                json!({"jobId": first_id}),
+            )
+            .await,
+        );
+        assert_eq!(cancel_first["cancelStatus"], "cancelling");
+        assert_eq!(cancel_first["snapshot"]["jobId"], first_id);
+        assert_eq!(cancel_first["snapshot"]["status"], "cancelling");
+
+        manager.cancel_all_active_jobs(crate::ai_jobs::AiCancelReason::UserRequested);
     }
 }

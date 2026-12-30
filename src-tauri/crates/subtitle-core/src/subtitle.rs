@@ -472,12 +472,29 @@ pub struct SrtToAssOptions {
     pub secondary_font: Option<String>,
     pub secondary_font_size: Option<u32>,
     pub primary_color: String,
+    /// 次要语言字幕（Secondary 样式）的主色；缺省复用 `primary_color`。
+    pub secondary_color: Option<String>,
     pub outline_color: String,
+    /// 次要语言字幕（Secondary 样式）的描边颜色；缺省复用 `outline_color`。
+    pub secondary_outline_color: Option<String>,
     pub back_color: String,
     pub outline: f32,
+    /// 次要语言字幕（Secondary 样式）的描边宽度；缺省复用 `outline`。
+    pub secondary_outline: Option<f32>,
     pub shadow: f32,
+    /// 次要语言字幕（Secondary 样式）的阴影；缺省复用 `shadow`。
+    pub secondary_shadow: Option<f32>,
+    pub primary_bold: bool,
+    pub primary_italic: bool,
+    /// 次要语言字幕（Secondary 样式）的粗体；缺省复用 `primary_bold`。
+    pub secondary_bold: Option<bool>,
+    /// 次要语言字幕（Secondary 样式）的斜体；缺省复用 `primary_italic`。
+    pub secondary_italic: Option<bool>,
+    pub margin_l: u32,
+    pub margin_r: u32,
     pub margin_v: u32,
     pub alignment: u8,
+    pub encoding: u32,
     pub bilingual_split: bool,
 }
 
@@ -492,12 +509,23 @@ impl Default for SrtToAssOptions {
             secondary_font: None,
             secondary_font_size: None,
             primary_color: "&H00FFFFFF".to_string(),
+            secondary_color: None,
             outline_color: "&H00000000".to_string(),
+            secondary_outline_color: None,
             back_color: "&H80000000".to_string(),
             outline: 2.5,
+            secondary_outline: None,
             shadow: 1.0,
+            secondary_shadow: None,
+            primary_bold: false,
+            primary_italic: false,
+            secondary_bold: None,
+            secondary_italic: None,
+            margin_l: 20,
+            margin_r: 20,
             margin_v: 42,
             alignment: 2,
+            encoding: 1,
             bilingual_split: false,
         }
     }
@@ -650,21 +678,88 @@ fn escape_ass_text(text: &str) -> String {
     out
 }
 
-fn style_line(
-    name: &str,
-    font: &str,
+struct AssStyleSpec<'a> {
+    name: &'a str,
+    font: &'a str,
     size: u32,
-    primary_color: &str,
-    outline_color: &str,
-    back_color: &str,
+    primary_color: &'a str,
+    outline_color: &'a str,
+    back_color: &'a str,
+    bold: bool,
+    italic: bool,
     outline: f32,
     shadow: f32,
     alignment: u8,
+    margin_l: u32,
+    margin_r: u32,
     margin_v: u32,
-) -> String {
+    encoding: u32,
+}
+
+fn style_line(spec: &AssStyleSpec<'_>) -> String {
+    let bold = if spec.bold { -1 } else { 0 };
+    let italic = if spec.italic { -1 } else { 0 };
     format!(
-        "Style: {name},{font},{size},{primary_color},{primary_color},{outline_color},{back_color},0,0,0,0,100,100,0,0,1,{outline},{shadow},{alignment},20,20,{margin_v},1"
+        "Style: {name},{font},{size},{primary_color},{primary_color},{outline_color},{back_color},{bold},{italic},0,0,100,100,0,0,1,{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},{encoding}",
+        name = spec.name,
+        font = spec.font,
+        size = spec.size,
+        primary_color = spec.primary_color,
+        outline_color = spec.outline_color,
+        back_color = spec.back_color,
+        bold = bold,
+        italic = italic,
+        outline = spec.outline,
+        shadow = spec.shadow,
+        alignment = spec.alignment,
+        margin_l = spec.margin_l,
+        margin_r = spec.margin_r,
+        margin_v = spec.margin_v,
+        encoding = spec.encoding,
     )
+}
+
+/// CJK 字符判定：汉字（含扩展区）、假名、谚文、注音等。
+fn is_cjk_char(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x1100..=0x11FF
+            | 0x3005..=0x3007
+            | 0x3040..=0x309F
+            | 0x30A0..=0x30FF
+            | 0x3100..=0x312F
+            | 0x3130..=0x318F
+            | 0x31F0..=0x31FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xAC00..=0xD7AF
+            | 0xF900..=0xFAFF
+            | 0xFF65..=0xFF9F
+            | 0xFFA0..=0xFFDC
+            | 0x20000..=0x2FA1F
+    )
+}
+
+fn contains_cjk(text: &str) -> bool {
+    text.chars().any(is_cjk_char)
+}
+
+/// 外语行：不含 CJK，且至少包含一个非 CJK 字母字符（纯标点/符号/数字不算外语行）。
+fn contains_foreign_letter(text: &str) -> bool {
+    !contains_cjk(text)
+        && text
+            .chars()
+            .any(|ch| ch.is_alphabetic() && !is_cjk_char(ch))
+}
+
+/// 仅当同时存在 CJK 行与外语行时视为双语字幕条，避免纯中文/纯外语多行字幕被拆成 Secondary。
+fn is_bilingual_lines(lines: &[&str]) -> bool {
+    if lines.len() < 2 {
+        return false;
+    }
+    let has_cjk = lines.iter().any(|line| contains_cjk(line));
+    let has_foreign = lines.iter().any(|line| contains_foreign_letter(line));
+    has_cjk && has_foreign
 }
 
 /// 将 SRT 文本转换为 ASS 文本。
@@ -674,8 +769,9 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
 
     let title = sanitize_title(options.title.as_deref());
     let default_opts = SrtToAssOptions::default();
-    let res_x = options.play_res_x.clamp(320, 7680);
-    let res_y = options.play_res_y.clamp(320, 7680);
+    // 允许 384x288 等小画幅预设原样写入，同时防止 0 与超大值溢出。
+    let res_x = options.play_res_x.clamp(240, 7680);
+    let res_y = options.play_res_y.clamp(240, 7680);
     let primary_font = sanitize_font(&options.primary_font, "Microsoft YaHei");
     let primary_size = sanitize_size(options.primary_font_size, 8, 300);
 
@@ -694,10 +790,34 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
         || options.secondary_font_size.is_some();
 
     let primary_color = sanitize_ass_color(&options.primary_color, "&H00FFFFFF");
+    let secondary_color = options
+        .secondary_color
+        .as_deref()
+        .map(|color| sanitize_ass_color(color, &primary_color))
+        .unwrap_or_else(|| primary_color.clone());
     let outline_color = sanitize_ass_color(&options.outline_color, "&H00000000");
+    let secondary_outline_color = options
+        .secondary_outline_color
+        .as_deref()
+        .map(|color| sanitize_ass_color(color, &outline_color))
+        .unwrap_or_else(|| outline_color.clone());
     let back_color = sanitize_ass_color(&options.back_color, "&H80000000");
     let outline = sanitize_float(options.outline, default_opts.outline, 0.0, 20.0);
+    let secondary_outline = sanitize_float(
+        options.secondary_outline.unwrap_or(outline),
+        outline,
+        0.0,
+        20.0,
+    );
     let shadow = sanitize_float(options.shadow, default_opts.shadow, 0.0, 20.0);
+    let secondary_shadow = sanitize_float(
+        options.secondary_shadow.unwrap_or(shadow),
+        shadow,
+        0.0,
+        20.0,
+    );
+    let secondary_bold = options.secondary_bold.unwrap_or(options.primary_bold);
+    let secondary_italic = options.secondary_italic.unwrap_or(options.primary_italic);
     let margin_v = options.margin_v.min(res_y / 2);
     let alignment = if (1..=9).contains(&options.alignment) {
         options.alignment
@@ -717,32 +837,42 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
 
     ass.push_str("[V4+ Styles]\n");
     ass.push_str("Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding\n");
-    ass.push_str(&style_line(
-        "Default",
-        &primary_font,
-        primary_size,
-        &primary_color,
-        &outline_color,
-        &back_color,
+    ass.push_str(&style_line(&AssStyleSpec {
+        name: "Default",
+        font: &primary_font,
+        size: primary_size,
+        primary_color: &primary_color,
+        outline_color: &outline_color,
+        back_color: &back_color,
+        bold: options.primary_bold,
+        italic: options.primary_italic,
         outline,
         shadow,
         alignment,
+        margin_l: options.margin_l,
+        margin_r: options.margin_r,
         margin_v,
-    ));
+        encoding: options.encoding,
+    }));
     ass.push('\n');
     if include_secondary_style {
-        ass.push_str(&style_line(
-            "Secondary",
-            &secondary_font,
-            secondary_size,
-            &primary_color,
-            &outline_color,
-            &back_color,
-            outline,
-            shadow,
+        ass.push_str(&style_line(&AssStyleSpec {
+            name: "Secondary",
+            font: &secondary_font,
+            size: secondary_size,
+            primary_color: &secondary_color,
+            outline_color: &secondary_outline_color,
+            back_color: &back_color,
+            bold: secondary_bold,
+            italic: secondary_italic,
+            outline: secondary_outline,
+            shadow: secondary_shadow,
             alignment,
+            margin_l: options.margin_l,
+            margin_r: options.margin_r,
             margin_v,
-        ));
+            encoding: options.encoding,
+        }));
         ass.push('\n');
     }
     ass.push('\n');
@@ -776,21 +906,28 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
             continue;
         }
 
-        if options.bilingual_split && lines.len() >= 2 {
-            let first = escape_ass_text(lines[0]);
+        if options.bilingual_split && is_bilingual_lines(&lines) {
+            // 所有 CJK 行保留原顺序归入 Default，所有非 CJK 行归入 Secondary。
+            let cjk_text = lines
+                .iter()
+                .filter(|line| contains_cjk(line))
+                .map(|line| escape_ass_text(line))
+                .collect::<Vec<_>>()
+                .join("\\N");
             ass.push_str(&format!(
-                "Dialogue: 0,{start},{end},Default,,0,0,0,,{first}\n"
+                "Dialogue: 0,{start},{end},Default,,0,0,0,,{cjk_text}\n"
             ));
             dialogue_count += 1;
             push_font(&primary_font);
 
-            let rest = lines[1..]
+            let foreign_text = lines
                 .iter()
-                .map(|l| escape_ass_text(l))
+                .filter(|line| !contains_cjk(line))
+                .map(|line| escape_ass_text(line))
                 .collect::<Vec<_>>()
                 .join("\\N");
             ass.push_str(&format!(
-                "Dialogue: 0,{start},{end},Secondary,,0,0,0,,{rest}\n"
+                "Dialogue: 0,{start},{end},Secondary,,0,0,0,,{foreign_text}\n"
             ));
             dialogue_count += 1;
             push_font(&secondary_font);
@@ -1034,6 +1171,34 @@ mod tests {
     }
 
     #[test]
+    fn srt_to_ass_play_res_preserves_288_defaults_1080p_and_clamps_zero() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+
+        let default_result = srt_to_ass(input, &SrtToAssOptions::default());
+        assert!(default_result
+            .ass
+            .contains("PlayResX: 1920\nPlayResY: 1080\n"));
+
+        let small = SrtToAssOptions {
+            play_res_x: 384,
+            play_res_y: 288,
+            ..Default::default()
+        };
+        assert!(srt_to_ass(input, &small)
+            .ass
+            .contains("PlayResX: 384\nPlayResY: 288\n"));
+
+        let zero = SrtToAssOptions {
+            play_res_x: 0,
+            play_res_y: 0,
+            ..Default::default()
+        };
+        assert!(srt_to_ass(input, &zero)
+            .ass
+            .contains("PlayResX: 240\nPlayResY: 240\n"));
+    }
+
+    #[test]
     fn srt_to_ass_bilingual_split_outputs_secondary_style_and_fonts() {
         let input = "1\n00:00:01,000 --> 00:00:02,000\n中文行\nEnglish line\nMore\n";
         let options = SrtToAssOptions {
@@ -1089,10 +1254,10 @@ mod tests {
             ..Default::default()
         };
         let result = srt_to_ass(input, &options);
-        assert!(result.ass.contains("PlayResX: 7680\nPlayResY: 320\n"));
+        assert!(result.ass.contains("PlayResX: 7680\nPlayResY: 240\n"));
         assert!(result.ass.contains("Style: Default,"));
         assert!(result.ass.contains(",300,&H00FFFFFF,"));
-        assert!(result.ass.contains(",1,20,0,2,20,20,160,1"));
+        assert!(result.ass.contains(",1,20,0,2,20,20,120,1"));
         assert!(result.ass.contains(
             "Dialogue: 0,0:00:01.00,0:00:01.01,Default,,0,0,0,,Short"
         ));

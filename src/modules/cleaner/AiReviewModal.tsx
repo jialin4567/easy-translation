@@ -18,6 +18,10 @@ import {
   saveCleanerLlmConfig,
 } from '@/lib/llm/configStore';
 import { LlmProxySettingsSection } from '@/components/LlmProxySettingsSection';
+import {
+  AI_REVIEW_PROMPT_STORAGE_KEY,
+  syncAppPresetsToBackend,
+} from '@/lib/llm/desktopVaultBridge';
 import { completeLlmText, LlmRequestError, LlmUsage } from '@/lib/llm/llmClient';
 import { accumulateLlmUsage, formatLlmUsageSummary } from '@/modules/translator/batchRunner';
 import {
@@ -36,8 +40,6 @@ import {
 import { SubtitleCue } from './cleanEngine';
 
 type CategoryFilter = 'all' | AiReviewCategory;
-
-const AI_REVIEW_PROMPT_STORAGE_KEY = 'subtitle_pipeline_ai_review_prompt_v1';
 
 interface AiReviewModalProps {
   open: boolean;
@@ -200,6 +202,7 @@ export function AiReviewModal({
     } catch {
       // 隐私模式下仅保留内存态
     }
+    void syncAppPresetsToBackend();
   };
 
   const resetPrompt = () => {
@@ -209,6 +212,7 @@ export function AiReviewModal({
     } catch {
       // 忽略
     }
+    void syncAppPresetsToBackend();
   };
 
   const handleProviderSelect = (providerId: LlmProviderId) => {

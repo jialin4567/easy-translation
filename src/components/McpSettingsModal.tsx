@@ -1,6 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 import { copyTextToClipboard } from '@/lib/clipboard';
 import {
   applyMcpConfig,
@@ -10,8 +11,11 @@ import {
   listNetworkInterfaces,
   McpBindMode,
   McpConfig,
+  McpPermissionTier,
+  McpPermissions,
   McpServerState,
   McpStatusDto,
+  McpToolCatalogItem,
   NetworkInterfaceDto,
   rotateMcpToken,
   subscribeMcpStatus,
@@ -38,12 +42,56 @@ export const MIN_MCP_PORT = 1024;
 export const MAX_MCP_PORT = 65535;
 export const MCP_CLIENT_TOKEN_PLACEHOLDER = '<YOUR_MCP_TOKEN>';
 
+export const DEFAULT_MCP_PERMISSIONS: McpPermissions = {
+  readInfo: true,
+  localProcess: true,
+  aiTools: false,
+  fileAccess: false,
+};
+
 const DEFAULT_MCP_CONFIG: McpConfig = {
   enabled: false,
   bindMode: { kind: 'local_only' },
   port: DEFAULT_MCP_PORT,
-  accessMode: 'read_only',
+  permissions: { ...DEFAULT_MCP_PERMISSIONS },
+  allowedDirectories: [],
 };
+
+export interface McpPermissionTierMeta {
+  tier: McpPermissionTier;
+  key: keyof McpPermissions;
+  label: string;
+  description: string;
+}
+
+export const MCP_PERMISSION_TIERS: readonly McpPermissionTierMeta[] = [
+  {
+    tier: 'read_info',
+    key: 'readInfo',
+    label: '只读信息',
+    description:
+      '应用信息、字体、样式预设、脱敏 AI 方案列表、任务状态、时间轴校验、视频规格探测（视频探测需同时开启目录读写）。',
+  },
+  {
+    tier: 'local_process',
+    key: 'localProcess',
+    label: '本地处理与渲染',
+    description:
+      'SRT 清理、转 ASS、双语多版本衍生、时间轴调整、PGS 渲染与默认导出目录写入。',
+  },
+  {
+    tier: 'ai_tools',
+    key: 'aiTools',
+    label: '调用付费 AI 接口',
+    description: '内置 AI 校对/翻译异步任务与结果读取。',
+  },
+  {
+    tier: 'file_access',
+    key: 'fileAccess',
+    label: '指定目录文件读写',
+    description: '允许 MCP 读取白名单目录内字幕/视频或导出至白名单目录。',
+  },
+];
 
 const CONTROL_OR_WHITESPACE_PATTERN = /[\s\u0000-\u001f\u007f-\u009f]/;
 
@@ -61,7 +109,50 @@ function formatErrorMessage(error: unknown): string {
   return '操作失败，请稍后重试';
 }
 
-function cloneMcpConfig(config: McpConfig | null | undefined): McpConfig {
+function clonePermissions(input: Partial<McpPermissions> | null | undefined): McpPermissions {
+  return {
+    readInfo:
+      typeof input?.readInfo === 'boolean'
+        ? input.readInfo
+        : DEFAULT_MCP_PERMISSIONS.readInfo,
+    localProcess:
+      typeof input?.localProcess === 'boolean'
+        ? input.localProcess
+        : DEFAULT_MCP_PERMISSIONS.localProcess,
+    aiTools:
+      typeof input?.aiTools === 'boolean' ? input.aiTools : DEFAULT_MCP_PERMISSIONS.aiTools,
+    fileAccess:
+      typeof input?.fileAccess === 'boolean'
+        ? input.fileAccess
+        : DEFAULT_MCP_PERMISSIONS.fileAccess,
+  };
+}
+
+/** 归一化目录白名单：丢弃非字符串/空白项，去除首尾空白并按原顺序去重。 */
+export function normalizeAllowedDirectories(directories: unknown): string[] {
+  if (!Array.isArray(directories)) return [];
+  const result: string[] = [];
+  for (const item of directories) {
+    if (typeof item !== 'string') continue;
+    const trimmed = item.trim();
+    if (!trimmed) continue;
+    if (!result.includes(trimmed)) result.push(trimmed);
+  }
+  return result;
+}
+
+/** 向白名单追加目录：去空白、去重并保持原顺序。 */
+export function addAllowedDirectory(directories: string[], directory: string): string[] {
+  return normalizeAllowedDirectories([...directories, directory]);
+}
+
+/** 从白名单移除指定目录。 */
+export function removeAllowedDirectory(directories: string[], directory: string): string[] {
+  const target = directory.trim();
+  return normalizeAllowedDirectories(directories).filter((item) => item !== target);
+}
+
+export function cloneMcpConfig(config: McpConfig | null | undefined): McpConfig {
   const source = config ?? DEFAULT_MCP_CONFIG;
   return {
     enabled: typeof source.enabled === 'boolean' ? source.enabled : DEFAULT_MCP_CONFIG.enabled,
@@ -73,11 +164,96 @@ function cloneMcpConfig(config: McpConfig | null | undefined): McpConfig {
       typeof source.port === 'number' && Number.isFinite(source.port)
         ? source.port
         : DEFAULT_MCP_CONFIG.port,
-    accessMode:
-      source.accessMode === 'read_write' || source.accessMode === 'read_only'
-        ? source.accessMode
-        : DEFAULT_MCP_CONFIG.accessMode,
+    permissions: clonePermissions(source.permissions),
+    allowedDirectories: normalizeAllowedDirectories(source.allowedDirectories),
   };
+}
+
+/** 比较两份 MCP 配置（含 4 项权限位与目录白名单顺序）是否一致。 */
+export function isMcpConfigEqual(left: McpConfig, right: McpConfig): boolean {
+  if (
+    left.enabled !== right.enabled ||
+    left.port !== right.port ||
+    left.bindMode.kind !== right.bindMode.kind
+  ) {
+    return false;
+  }
+  if (
+    left.bindMode.kind === 'interface_ip' &&
+    right.bindMode.kind === 'interface_ip' &&
+    left.bindMode.ip !== right.bindMode.ip
+  ) {
+    return false;
+  }
+  if (
+    left.permissions.readInfo !== right.permissions.readInfo ||
+    left.permissions.localProcess !== right.permissions.localProcess ||
+    left.permissions.aiTools !== right.permissions.aiTools ||
+    left.permissions.fileAccess !== right.permissions.fileAccess
+  ) {
+    return false;
+  }
+  if (left.allowedDirectories.length !== right.allowedDirectories.length) return false;
+  return left.allowedDirectories.every(
+    (directory, index) => directory === right.allowedDirectories[index],
+  );
+}
+
+/**
+ * 旧版只读配置（仅 readInfo=true，其余 3 档均为 false）应展示保守升级提示；
+ * 任何自定义 v3 组合（如开启 aiTools 或 fileAccess）都不属于旧版只读配置。
+ */
+export function shouldShowLegacyReadOnlyHint(
+  config: McpConfig | null | undefined,
+): boolean {
+  const permissions = config?.permissions;
+  if (!permissions) return false;
+  return (
+    permissions.readInfo === true &&
+    permissions.localProcess === false &&
+    permissions.aiTools === false &&
+    permissions.fileAccess === false
+  );
+}
+
+export interface McpToolTierGroup {
+  tier: McpPermissionTier;
+  label: string;
+  description: string;
+  enabled: boolean;
+  tools: McpToolCatalogItem[];
+}
+
+/** 按 4 档权限对工具目录分组，并标示当前生效配置下各档是否启用。 */
+export function groupMcpToolsByTier(
+  tools: McpToolCatalogItem[] | null | undefined,
+  permissions: McpPermissions | null | undefined,
+): McpToolTierGroup[] {
+  const list = Array.isArray(tools) ? tools : [];
+  return MCP_PERMISSION_TIERS.map((meta) => ({
+    tier: meta.tier,
+    label: meta.label,
+    description: meta.description,
+    enabled: Boolean(permissions?.[meta.key]),
+    tools: list.filter((tool) => tool && tool.tier === meta.tier),
+  }));
+}
+
+/**
+ * 调用桌面端目录选择对话框；非 Tauri 环境明确拒绝，避免浏览器/测试环境静默异常。
+ */
+export async function pickAllowedDirectory(): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error('选择文件夹仅在桌面端可用');
+  }
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    title: '选择允许 MCP 访问的文件夹',
+  });
+  if (typeof selected !== 'string') return null;
+  const trimmed = selected.trim();
+  return trimmed.length > 0 ? trimmed : null;
 }
 
 export function validateMcpPort(
@@ -420,6 +596,15 @@ function McpSettingsDialog({
   const [status, setStatus] = useState<McpStatusDto | null>(null);
   const statusRef = useRef<McpStatusDto | null>(null);
   const [draft, setDraft] = useState<McpConfig>(() => cloneMcpConfig(null));
+  const draftRef = useRef<McpConfig>(draft);
+  const setDraftConfig = (
+    nextOrUpdater: McpConfig | ((prev: McpConfig) => McpConfig),
+  ) => {
+    const next =
+      typeof nextOrUpdater === 'function' ? nextOrUpdater(draftRef.current) : nextOrUpdater;
+    draftRef.current = next;
+    setDraft(next);
+  };
   const [portInput, setPortInput] = useState(String(DEFAULT_MCP_PORT));
   const [dirty, setDirtyState] = useState(false);
   const dirtyRef = useRef(false);
@@ -433,6 +618,9 @@ function McpSettingsDialog({
   const [applying, setApplying] = useState(false);
   const [applyError, setApplyError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<StatusMessage | null>(null);
+  const [directoryError, setDirectoryError] = useState<string | null>(null);
+  const [pickingDirectory, setPickingDirectory] = useState(false);
+  const pickingDirectoryRef = useRef(false);
 
   const [token, setToken] = useState<string | null>(null);
   const tokenRef = useRef<string | null>(null);
@@ -493,7 +681,7 @@ function McpSettingsDialog({
     if (dirtyRef.current) return;
     const normalized = cloneMcpConfig(next.desiredConfig);
     draftRace.markSynced();
-    setDraft(normalized);
+    setDraftConfig(normalized);
     setPortInput(String(normalized.port));
   };
 
@@ -507,7 +695,48 @@ function McpSettingsDialog({
 
   const updateDraft = (patch: Partial<McpConfig>) => {
     markDraftEdited();
-    setDraft((prev) => ({ ...prev, ...patch }));
+    setDraftConfig((prev) => ({ ...prev, ...patch }));
+  };
+
+  const updatePermission = (key: keyof McpPermissions, value: boolean) => {
+    markDraftEdited();
+    setDraftConfig((prev) => ({
+      ...prev,
+      permissions: { ...prev.permissions, [key]: value },
+    }));
+  };
+
+  const handlePickDirectory = async () => {
+    if (pickingDirectoryRef.current) return;
+    pickingDirectoryRef.current = true;
+    setPickingDirectory(true);
+    setDirectoryError(null);
+    try {
+      const picked = await pickAllowedDirectory();
+      if (!isMountedRef.current || picked === null) return;
+      const current = draftRef.current;
+      if (current.allowedDirectories.includes(picked)) return;
+      markDraftEdited();
+      setDraftConfig({
+        ...current,
+        allowedDirectories: addAllowedDirectory(current.allowedDirectories, picked),
+      });
+    } catch (error) {
+      if (!isMountedRef.current) return;
+      setDirectoryError(formatErrorMessage(error));
+    } finally {
+      pickingDirectoryRef.current = false;
+      if (isMountedRef.current) setPickingDirectory(false);
+    }
+  };
+
+  const handleRemoveDirectory = (directory: string) => {
+    setDirectoryError(null);
+    markDraftEdited();
+    setDraftConfig((prev) => ({
+      ...prev,
+      allowedDirectories: removeAllowedDirectory(prev.allowedDirectories, directory),
+    }));
   };
 
   const commitToken = (value: string | null) => {
@@ -620,6 +849,13 @@ function McpSettingsDialog({
     status?.effectiveListenAddr ?? null,
     interfaces,
   );
+  const showLegacyReadOnlyHint = shouldShowLegacyReadOnlyHint(
+    status?.effectiveConfig ?? status?.desiredConfig,
+  );
+  const groupedTools = groupMcpToolsByTier(
+    status?.tools,
+    status?.effectiveConfig?.permissions ?? null,
+  );
 
   const handleBindChange = (value: string) => {
     if (value === 'local') {
@@ -636,7 +872,7 @@ function McpSettingsDialog({
     setPortInput(raw);
     const parsed = validateMcpPort(raw);
     if (parsed.valid) {
-      setDraft((prev) => ({ ...prev, port: parsed.port }));
+      setDraftConfig((prev) => ({ ...prev, port: parsed.port }));
     }
   };
 
@@ -648,13 +884,16 @@ function McpSettingsDialog({
       return;
     }
     if (!gate.tryStart()) return;
+    const currentDraft = draftRef.current;
     const next: McpConfig = {
-      ...draft,
+      ...currentDraft,
       port: parsed.port,
       bindMode:
-        draft.bindMode.kind === 'interface_ip'
-          ? { kind: 'interface_ip', ip: draft.bindMode.ip }
+        currentDraft.bindMode.kind === 'interface_ip'
+          ? { kind: 'interface_ip', ip: currentDraft.bindMode.ip }
           : { kind: 'local_only' },
+      permissions: clonePermissions(currentDraft.permissions),
+      allowedDirectories: normalizeAllowedDirectories(currentDraft.allowedDirectories),
     };
     const submittedVersion = draftRace.snapshot();
     const pushSeqBeforeApply = statusSequencer.getPushSeq();
@@ -666,7 +905,7 @@ function McpSettingsDialog({
       if (!draftRace.isCurrent(submittedVersion)) return;
       const normalized = cloneMcpConfig(config);
       draftRace.markSynced();
-      setDraft(normalized);
+      setDraftConfig(normalized);
       setPortInput(String(normalized.port));
       dirtyRef.current = false;
       setDirtyState(false);
@@ -1060,47 +1299,131 @@ function McpSettingsDialog({
                   </div>
                 )}
 
+                {showLegacyReadOnlyHint && (
+                  <p className="rounded-lg border border-line bg-bg px-3 py-2 text-[0.75rem] leading-relaxed text-fg-dim">
+                    检测到旧版只读配置：为保持最小权限，升级后保守保留「本地处理与渲染」为关闭状态；如需本地处理能力，请手动开启后点击「应用配置」。
+                  </p>
+                )}
+
+                <div className="space-y-3 border-t border-line-soft pt-3">
+                  <div>
+                    <span className="text-[0.8125rem] text-fg-dim">权限设置（4 档独立开关）</span>
+                    <p className="mt-1 text-[0.75rem] leading-relaxed text-fg-faint">
+                      各档权限独立生效；关闭对应开关后，该类 MCP 工具将立即不可用。
+                    </p>
+                  </div>
+                  <ul className="space-y-3">
+                    {MCP_PERMISSION_TIERS.map((meta) => {
+                      const checked = draft.permissions[meta.key];
+                      const inputId = `mcp-permission-${meta.tier.replace(/_/g, '-')}`;
+                      return (
+                        <li
+                          key={meta.tier}
+                          className="space-y-2 rounded-lg border border-line-soft bg-bg px-3 py-2.5"
+                        >
+                          <label
+                            htmlFor={inputId}
+                            className="flex cursor-pointer items-start gap-2.5"
+                          >
+                            <input
+                              id={inputId}
+                              type="checkbox"
+                              checked={checked}
+                              disabled={controlsDisabled}
+                              onChange={(event) =>
+                                updatePermission(meta.key, event.target.checked)
+                              }
+                              className="mt-0.5 h-4 w-4 accent-accent disabled:cursor-not-allowed disabled:opacity-45"
+                            />
+                            <span className="text-[0.8125rem] leading-relaxed text-fg">
+                              <strong className="font-semibold">{meta.label}</strong>
+                              <span className="block text-[0.75rem] text-fg-dim">
+                                {meta.description}
+                              </span>
+                            </span>
+                          </label>
+                          {meta.tier === 'ai_tools' && (
+                            <div
+                              role="note"
+                              className="rounded-lg border border-danger/55 bg-danger-dim px-3 py-2 text-[0.75rem] leading-relaxed text-danger-strong"
+                            >
+                              将消耗已配置模型接口额度；关闭后立即停止未发出请求并封存历史结果（已发出的上游请求无法保证撤销计费，取消接口在本地处理开启时仍可终止运行中任务）。
+                            </div>
+                          )}
+                          {meta.tier === 'file_access' && (
+                            <p className="text-[0.75rem] leading-relaxed text-fg-dim">
+                              默认禁止覆盖已有文件；默认导出目录{' '}
+                              <code className="rounded bg-panel px-1 py-0.5 font-mono text-[0.6875rem] text-fg">
+                                {'<data_dir>/exports/'}
+                              </code>{' '}
+                              不受此开关限制。
+                            </p>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+
                 <div className="space-y-2 border-t border-line-soft pt-3">
-                  <span className="text-[0.8125rem] text-fg-dim">权限模式</span>
-                  <div
-                    role="group"
-                    aria-label="MCP 权限模式"
-                    className="inline-flex overflow-hidden rounded-lg border border-line bg-bg"
-                  >
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[0.8125rem] text-fg-dim">
+                      目录白名单（{draft.allowedDirectories.length}）
+                    </span>
                     <button
                       type="button"
-                      aria-pressed={draft.accessMode === 'read_only'}
-                      disabled={controlsDisabled}
-                      onClick={() => updateDraft({ accessMode: 'read_only' })}
-                      className={[
-                        'px-3 py-1.5 text-[0.8125rem] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
-                        draft.accessMode === 'read_only'
-                          ? 'bg-accent text-accent-ink'
-                          : 'bg-transparent text-fg-dim hover:text-fg',
-                      ].join(' ')}
+                      disabled={controlsDisabled || pickingDirectory}
+                      onClick={() => {
+                        void handlePickDirectory();
+                      }}
+                      className="rounded-lg border border-line bg-transparent px-3 py-1 text-[0.75rem] font-medium text-fg-dim transition-colors hover:border-line-strong hover:text-fg disabled:cursor-not-allowed disabled:opacity-45"
                     >
-                      仅只读诊断
-                    </button>
-                    <button
-                      type="button"
-                      aria-pressed={draft.accessMode === 'read_write'}
-                      disabled={controlsDisabled}
-                      onClick={() => updateDraft({ accessMode: 'read_write' })}
-                      className={[
-                        'border-l border-line px-3 py-1.5 text-[0.8125rem] font-medium transition-colors disabled:cursor-not-allowed disabled:opacity-45',
-                        draft.accessMode === 'read_write'
-                          ? 'bg-accent text-accent-ink'
-                          : 'bg-transparent text-fg-dim hover:text-fg',
-                      ].join(' ')}
-                    >
-                      诊断 + 写入控制
+                      选择文件夹
                     </button>
                   </div>
-                  <p className="text-[0.75rem] leading-relaxed text-fg-dim">
-                    {draft.accessMode === 'read_only'
-                      ? '仅只读诊断：只暴露诊断类工具，不允许修改任务或写入数据。'
-                      : '诊断 + 写入控制：额外允许任务控制与写入类工具，请确认已启用 Token 鉴权。'}
+                  <p className="text-[0.75rem] leading-relaxed text-fg-faint">
+                    仅「指定目录文件读写」开启时生效；应用配置时由后端校验并规范化目录路径（须为已存在的绝对路径目录）。
                   </p>
+                  {directoryError && (
+                    <p role="alert" className="text-[0.75rem] leading-relaxed text-danger-strong">
+                      选择文件夹失败：{directoryError}
+                    </p>
+                  )}
+                  {draft.allowedDirectories.length > 0 ? (
+                    <ul className="space-y-1.5">
+                      {draft.allowedDirectories.map((directory) => (
+                        <li
+                          key={directory}
+                          className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-soft bg-bg px-3 py-1.5"
+                        >
+                          <code className="min-w-0 break-all font-mono text-[0.75rem] text-fg">
+                            {directory}
+                          </code>
+                          <button
+                            type="button"
+                            disabled={controlsDisabled}
+                            onClick={() => handleRemoveDirectory(directory)}
+                            className="shrink-0 rounded-lg border border-line bg-transparent px-2.5 py-0.5 text-[0.75rem] text-fg-dim transition-colors hover:border-danger/55 hover:text-danger-strong disabled:cursor-not-allowed disabled:opacity-45"
+                          >
+                            移除
+                          </button>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <p
+                      className={[
+                        'rounded-lg border px-3 py-2 text-[0.75rem] leading-relaxed',
+                        draft.permissions.fileAccess
+                          ? 'border-danger/55 bg-danger-dim text-danger-strong'
+                          : 'border-line-soft bg-bg text-fg-dim',
+                      ].join(' ')}
+                    >
+                      {draft.permissions.fileAccess
+                        ? '已开启「指定目录文件读写」，但白名单目录为空；请点击「选择文件夹」添加允许 MCP 访问的目录。'
+                        : '尚未添加白名单目录；仅在开启「指定目录文件读写」后生效。'}
+                    </p>
+                  )}
                 </div>
 
                 {applyError && (
@@ -1286,33 +1609,67 @@ function McpSettingsDialog({
                   </span>
                 </button>
                 {toolsExpanded && (
-                  <ul className="mt-3 space-y-2 border-t border-line-soft pt-3">
-                    {(status?.tools ?? []).map((tool) => (
-                      <li key={tool.name} className="text-[0.8125rem] leading-relaxed">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <code className="rounded bg-bg px-1.5 py-0.5 font-mono text-[0.75rem] text-fg">
-                            {tool.name}
-                          </code>
+                  <div className="mt-3 space-y-3 border-t border-line-soft pt-3">
+                    {(status?.tools?.length ?? 0) === 0 && (
+                      <p className="text-[0.8125rem] text-fg-dim">
+                        {loading ? '正在读取工具列表…' : '暂无可用工具信息。'}
+                      </p>
+                    )}
+                    {groupedTools.map((group) => (
+                      <section
+                        key={group.tier}
+                        aria-label={`${group.label}工具`}
+                        className="space-y-2 rounded-lg border border-line-soft bg-bg px-3 py-2.5"
+                      >
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <h5 className="text-[0.8125rem] font-semibold text-fg">
+                              {group.label}
+                            </h5>
+                            <span className="text-[0.75rem] text-fg-dim">
+                              {group.tools.length} 个工具
+                            </span>
+                          </div>
                           <span
                             className={[
                               'inline-flex rounded-md border px-1.5 py-0.5 text-[0.6875rem] font-medium',
-                              tool.access === 'read_write'
-                                ? 'border-danger/55 bg-danger-dim text-danger-strong'
+                              group.enabled
+                                ? 'border-ok/55 bg-ok-dim text-ok-soft'
                                 : 'border-line-strong bg-bg text-fg-dim',
                             ].join(' ')}
                           >
-                            {tool.access === 'read_write' ? '写入' : '只读'}
+                            {group.enabled ? '已启用' : '未启用'}
                           </span>
                         </div>
-                        <span className="mt-1 block text-fg-dim">{tool.description}</span>
-                      </li>
+                        {group.tools.length > 0 ? (
+                          <ul className="space-y-2">
+                            {group.tools.map((tool) => (
+                              <li key={tool.name} className="text-[0.8125rem] leading-relaxed">
+                                <div className="flex flex-wrap items-center gap-2">
+                                  <code className="rounded bg-panel px-1.5 py-0.5 font-mono text-[0.75rem] text-fg">
+                                    {tool.name}
+                                  </code>
+                                  <span
+                                    className={[
+                                      'inline-flex rounded-md border px-1.5 py-0.5 text-[0.6875rem] font-medium',
+                                      tool.access === 'read_write'
+                                        ? 'border-danger/55 bg-danger-dim text-danger-strong'
+                                        : 'border-line-strong bg-bg text-fg-dim',
+                                    ].join(' ')}
+                                  >
+                                    {tool.access === 'read_write' ? '写入' : '只读'}
+                                  </span>
+                                </div>
+                                <span className="mt-1 block text-fg-dim">{tool.description}</span>
+                              </li>
+                            ))}
+                          </ul>
+                        ) : (
+                          <p className="text-[0.75rem] text-fg-faint">该档暂无工具。</p>
+                        )}
+                      </section>
                     ))}
-                    {(status?.tools?.length ?? 0) === 0 && (
-                      <li className="text-[0.8125rem] text-fg-dim">
-                        {loading ? '正在读取工具列表…' : '暂无可用工具信息。'}
-                      </li>
-                    )}
-                  </ul>
+                  </div>
                 )}
               </section>
             </>

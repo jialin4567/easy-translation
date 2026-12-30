@@ -4,6 +4,7 @@
 
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr};
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use serde::{Deserialize, Serialize};
@@ -12,8 +13,38 @@ use serde::{Deserialize, Serialize};
 pub const DEFAULT_MCP_PORT_V2: u16 = 8901;
 /// MCP 监听端口下限（避开特权端口段）。
 pub const MCP_PORT_MIN: u16 = 1024;
-/// MCP v2 设置结构版本号。
-pub const MCP_SETTINGS_SCHEMA_VERSION: u32 = 2;
+/// MCP v3 设置结构版本号。
+pub const MCP_SETTINGS_SCHEMA_VERSION: u32 = 3;
+
+/// MCP 4 档权限位；与设置页/授权需求共享同一套档位命名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpPermissionTier {
+    ReadInfo,
+    LocalProcess,
+    AiTools,
+    FileAccess,
+}
+
+impl McpPermissionTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::ReadInfo => "read_info",
+            Self::LocalProcess => "local_process",
+            Self::AiTools => "ai_tools",
+            Self::FileAccess => "file_access",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::ReadInfo => "只读信息",
+            Self::LocalProcess => "本地处理与渲染",
+            Self::AiTools => "AI 工具",
+            Self::FileAccess => "目录文件读写",
+        }
+    }
+}
 
 /// MCP 服务的访问权限模式，支持运行时热切换而无需重启监听。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -24,6 +55,189 @@ pub enum McpAccessMode {
     ReadOnly,
     /// 允许诊断与控制/写入工具。
     ReadWrite,
+}
+
+/// MCP v3 4 档权限集合。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct McpPermissions {
+    #[serde(default)]
+    pub read_info: bool,
+    #[serde(default)]
+    pub local_process: bool,
+    #[serde(default)]
+    pub ai_tools: bool,
+    #[serde(default)]
+    pub file_access: bool,
+}
+
+impl Default for McpPermissions {
+    fn default() -> Self {
+        Self {
+            read_info: true,
+            local_process: true,
+            ai_tools: false,
+            file_access: false,
+        }
+    }
+}
+
+impl McpPermissions {
+    pub const fn all() -> Self {
+        Self {
+            read_info: true,
+            local_process: true,
+            ai_tools: true,
+            file_access: true,
+        }
+    }
+
+    pub const fn deny_all() -> Self {
+        Self {
+            read_info: false,
+            local_process: false,
+            ai_tools: false,
+            file_access: false,
+        }
+    }
+
+    pub const fn from_legacy_access_mode(mode: McpAccessMode) -> Self {
+        match mode {
+            McpAccessMode::ReadOnly => Self {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            McpAccessMode::ReadWrite => Self {
+                read_info: true,
+                local_process: true,
+                ai_tools: false,
+                file_access: false,
+            },
+        }
+    }
+
+    pub const fn to_access_mode(self) -> McpAccessMode {
+        if self.local_process {
+            McpAccessMode::ReadWrite
+        } else {
+            McpAccessMode::ReadOnly
+        }
+    }
+
+    pub const fn intersect(self, other: Self) -> Self {
+        Self {
+            read_info: self.read_info && other.read_info,
+            local_process: self.local_process && other.local_process,
+            ai_tools: self.ai_tools && other.ai_tools,
+            file_access: self.file_access && other.file_access,
+        }
+    }
+
+    pub const fn has_reduction_from(self, next: Self) -> bool {
+        (self.read_info && !next.read_info)
+            || (self.local_process && !next.local_process)
+            || (self.ai_tools && !next.ai_tools)
+            || (self.file_access && !next.file_access)
+    }
+
+    pub const fn is_subset_of(self, other: Self) -> bool {
+        (!self.read_info || other.read_info)
+            && (!self.local_process || other.local_process)
+            && (!self.ai_tools || other.ai_tools)
+            && (!self.file_access || other.file_access)
+    }
+
+    pub const fn tier_enabled(self, tier: McpPermissionTier) -> bool {
+        match tier {
+            McpPermissionTier::ReadInfo => self.read_info,
+            McpPermissionTier::LocalProcess => self.local_process,
+            McpPermissionTier::AiTools => self.ai_tools,
+            McpPermissionTier::FileAccess => self.file_access,
+        }
+    }
+}
+
+/// 单个 MCP 工具/操作的授权需求。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthorizationRequirements {
+    pub base_tier: McpPermissionTier,
+    /// 可替代 `base_tier` 满足鉴权的另一档位（例如 `local_process || ai_tools`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alternate_base_tier: Option<McpPermissionTier>,
+    #[serde(default)]
+    pub requires_file_access: bool,
+    #[serde(default)]
+    pub requires_output_dir: bool,
+}
+
+impl AuthorizationRequirements {
+    pub const fn read_info() -> Self {
+        Self {
+            base_tier: McpPermissionTier::ReadInfo,
+            alternate_base_tier: None,
+            requires_file_access: false,
+            requires_output_dir: false,
+        }
+    }
+
+    pub const fn local_process() -> Self {
+        Self {
+            base_tier: McpPermissionTier::LocalProcess,
+            alternate_base_tier: None,
+            requires_file_access: false,
+            requires_output_dir: false,
+        }
+    }
+
+    /// 满足 `local_process` 或 `ai_tools` 任一档位即可（取消类工具使用）。
+    pub const fn local_process_or_ai_tools() -> Self {
+        Self {
+            base_tier: McpPermissionTier::LocalProcess,
+            alternate_base_tier: Some(McpPermissionTier::AiTools),
+            requires_file_access: false,
+            requires_output_dir: false,
+        }
+    }
+
+    pub const fn is_satisfied_by(self, permissions: &McpPermissions) -> bool {
+        let tier_ok = permissions.tier_enabled(self.base_tier)
+            || match self.alternate_base_tier {
+                Some(tier) => permissions.tier_enabled(tier),
+                None => false,
+            };
+        tier_ok
+            && (!self.requires_file_access || permissions.file_access)
+            && (!self.requires_output_dir || permissions.file_access)
+    }
+}
+
+/// 请求级不可变策略快照（权限、目录白名单与代次）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPolicySnapshot {
+    pub permissions: McpPermissions,
+    pub allowed_directories: Arc<Vec<PathBuf>>,
+    pub generation: u64,
+}
+
+impl McpPolicySnapshot {
+    pub fn new(
+        permissions: McpPermissions,
+        allowed_directories: Vec<PathBuf>,
+        generation: u64,
+    ) -> Self {
+        Self {
+            permissions,
+            allowed_directories: Arc::new(allowed_directories),
+            generation,
+        }
+    }
+
+    pub fn satisfies(&self, requirements: &AuthorizationRequirements) -> bool {
+        requirements.is_satisfied_by(&self.permissions)
+    }
 }
 
 /// MCP 服务监听绑定模式。
@@ -71,14 +285,15 @@ fn is_unspecified_ip(ip: IpAddr) -> bool {
     }
 }
 
-/// MCP v2 持久化配置（不含 Token 字段）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+/// MCP v3 持久化配置（不含 Token 字段）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct McpConfig {
     pub enabled: bool,
     pub bind_mode: McpBindMode,
     pub port: u16,
-    pub access_mode: McpAccessMode,
+    pub permissions: McpPermissions,
+    pub allowed_directories: Vec<String>,
 }
 
 impl Default for McpConfig {
@@ -87,9 +302,56 @@ impl Default for McpConfig {
             enabled: false,
             bind_mode: McpBindMode::LocalOnly,
             port: DEFAULT_MCP_PORT_V2,
-            access_mode: McpAccessMode::ReadOnly,
+            permissions: McpPermissions::default(),
+            allowed_directories: Vec::new(),
         }
     }
+}
+
+impl<'de> Deserialize<'de> for McpConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct RawMcpConfig {
+            #[serde(default)]
+            enabled: bool,
+            #[serde(default)]
+            bind_mode: McpBindMode,
+            #[serde(default = "default_mcp_port")]
+            port: u16,
+            #[serde(default)]
+            permissions: Option<McpPermissions>,
+            #[serde(default)]
+            allowed_directories: Vec<String>,
+            #[serde(default)]
+            access_mode: Option<McpAccessMode>,
+        }
+
+        let raw = RawMcpConfig::deserialize(deserializer)?;
+        let permissions = match (raw.permissions, raw.access_mode) {
+            (Some(permissions), _) => permissions,
+            (None, Some(access_mode)) => McpPermissions::from_legacy_access_mode(access_mode),
+            (None, None) => {
+                return Err(serde::de::Error::custom(
+                    "MCP 配置缺少 permissions 或 accessMode 字段，拒绝回退到默认权限",
+                ));
+            }
+        };
+        Ok(Self {
+            enabled: raw.enabled,
+            bind_mode: raw.bind_mode,
+            port: raw.port,
+            permissions,
+            allowed_directories: raw.allowed_directories,
+        })
+    }
+}
+
+fn default_mcp_port() -> u16 {
+    DEFAULT_MCP_PORT_V2
 }
 
 impl McpConfig {
@@ -107,6 +369,28 @@ impl McpConfig {
     /// 解析实际监听 IP。
     pub fn resolve_bind_ip(&self) -> Result<IpAddr, String> {
         self.bind_mode.resolve_ip()
+    }
+
+    pub fn access_mode(&self) -> McpAccessMode {
+        self.permissions.to_access_mode()
+    }
+
+    pub fn allowed_directory_paths(&self) -> Vec<PathBuf> {
+        self.allowed_directories
+            .iter()
+            .map(PathBuf::from)
+            .collect()
+    }
+}
+
+/// 加载错误时使用的最保守配置：禁用且关闭全部权限位。
+pub fn fail_closed_mcp_config() -> McpConfig {
+    McpConfig {
+        enabled: false,
+        bind_mode: McpBindMode::LocalOnly,
+        port: DEFAULT_MCP_PORT_V2,
+        permissions: McpPermissions::deny_all(),
+        allowed_directories: Vec::new(),
     }
 }
 
@@ -129,21 +413,44 @@ pub struct McpToolCatalogItem {
     pub name: String,
     pub description: String,
     pub access: McpAccessMode,
+    pub tier: McpPermissionTier,
 }
 
 /// MCP 服务运行状态 DTO（绝不包含 Token 明文）。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpStatusDto {
     pub state: McpServerState,
     pub desired_config: McpConfig,
     pub effective_config: Option<McpConfig>,
     pub effective_listen_addr: Option<String>,
+    /// 兼容旧前端的派生字段：由当前生效 `permissions.local_process` 推导。
     pub access_mode: McpAccessMode,
+    pub permissions: McpPermissions,
+    pub allowed_directories: Vec<String>,
     pub last_error: Option<String>,
     pub token_configured: bool,
     pub tool_count: usize,
     pub tools: Vec<McpToolCatalogItem>,
+}
+
+impl Default for McpStatusDto {
+    fn default() -> Self {
+        let config = McpConfig::default();
+        Self {
+            state: McpServerState::Disabled,
+            access_mode: config.access_mode(),
+            permissions: config.permissions,
+            allowed_directories: config.allowed_directories.clone(),
+            desired_config: config,
+            effective_config: None,
+            effective_listen_addr: None,
+            last_error: None,
+            token_configured: false,
+            tool_count: 0,
+            tools: Vec::new(),
+        }
+    }
 }
 
 /// 专用 IPC 返回的 MCP Token DTO；`Debug` 始终脱敏。
@@ -191,7 +498,10 @@ pub type McpAuthHandle = Arc<RwLock<Arc<McpAuthSnapshot>>>;
 #[derive(Clone, PartialEq, Eq)]
 pub struct McpAuthSnapshot {
     pub token: String,
+    /// 兼容旧调用方的派生字段；值始终与 `permissions.to_access_mode()` 一致。
     pub access_mode: McpAccessMode,
+    pub permissions: McpPermissions,
+    pub allowed_directories: Arc<Vec<PathBuf>>,
     /// 必须匹配的 `Host` header 白名单（ASCII 忽略大小写）。
     pub allowed_hosts: Vec<String>,
     /// 存在 `Origin` header 时必须命中的来源白名单（默认空表示一律拒绝浏览器来源）。
@@ -205,6 +515,8 @@ impl fmt::Debug for McpAuthSnapshot {
         f.debug_struct("McpAuthSnapshot")
             .field("token", &"<redacted>")
             .field("access_mode", &self.access_mode)
+            .field("permissions", &self.permissions)
+            .field("allowed_directories", &self.allowed_directories)
             .field("allowed_hosts", &self.allowed_hosts)
             .field("allowed_origins", &self.allowed_origins)
             .field("generation", &self.generation)
@@ -218,12 +530,64 @@ impl McpAuthSnapshot {
         access_mode: McpAccessMode,
         allowed_hosts: Vec<String>,
     ) -> Self {
+        Self::new_with_permissions(
+            token,
+            McpPermissions::from_legacy_access_mode(access_mode),
+            Vec::new(),
+            allowed_hosts,
+        )
+    }
+
+    pub fn new_with_permissions(
+        token: impl Into<String>,
+        permissions: McpPermissions,
+        allowed_directories: Vec<PathBuf>,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
         Self {
             token: token.into(),
-            access_mode,
+            access_mode: permissions.to_access_mode(),
+            permissions,
+            allowed_directories: Arc::new(allowed_directories),
             allowed_hosts,
             allowed_origins: Vec::new(),
             generation: 1,
+        }
+    }
+
+    pub fn new_with_policy(
+        token: impl Into<String>,
+        policy: &McpPolicySnapshot,
+        allowed_hosts: Vec<String>,
+    ) -> Self {
+        Self {
+            token: token.into(),
+            access_mode: policy.permissions.to_access_mode(),
+            permissions: policy.permissions,
+            allowed_directories: Arc::clone(&policy.allowed_directories),
+            allowed_hosts,
+            allowed_origins: Vec::new(),
+            generation: policy.generation.max(1),
+        }
+    }
+
+    pub fn policy(&self) -> McpPolicySnapshot {
+        McpPolicySnapshot {
+            permissions: self.permissions,
+            allowed_directories: Arc::clone(&self.allowed_directories),
+            generation: self.generation,
+        }
+    }
+
+    pub fn with_token(&self, token: impl Into<String>) -> Self {
+        Self {
+            token: token.into(),
+            access_mode: self.access_mode,
+            permissions: self.permissions,
+            allowed_directories: Arc::clone(&self.allowed_directories),
+            allowed_hosts: self.allowed_hosts.clone(),
+            allowed_origins: self.allowed_origins.clone(),
+            generation: self.generation,
         }
     }
 
@@ -317,12 +681,61 @@ mod tests {
         assert_eq!(config.bind_mode, McpBindMode::LocalOnly);
         assert_eq!(config.port, DEFAULT_MCP_PORT_V2);
         assert_eq!(config.port, 8901);
-        assert_eq!(config.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(config.permissions, McpPermissions::default());
+        assert_eq!(
+            config.permissions,
+            McpPermissions {
+                read_info: true,
+                local_process: true,
+                ai_tools: false,
+                file_access: false,
+            }
+        );
+        assert!(config.allowed_directories.is_empty());
+        assert_eq!(config.access_mode(), McpAccessMode::ReadWrite);
         assert_eq!(MCP_PORT_MIN, 1024);
-        assert_eq!(MCP_SETTINGS_SCHEMA_VERSION, 2);
+        assert_eq!(MCP_SETTINGS_SCHEMA_VERSION, 3);
         assert_eq!(McpAccessMode::default(), McpAccessMode::ReadOnly);
         assert_eq!(McpBindMode::default(), McpBindMode::LocalOnly);
         assert_eq!(McpServerState::default(), McpServerState::Disabled);
+        assert_eq!(McpPermissionTier::ReadInfo.as_str(), "read_info");
+        assert_eq!(McpPermissionTier::LocalProcess.as_str(), "local_process");
+        assert_eq!(McpPermissionTier::AiTools.as_str(), "ai_tools");
+        assert_eq!(McpPermissionTier::FileAccess.as_str(), "file_access");
+    }
+
+    #[test]
+    fn permissions_and_requirements_matrix_behaves_as_expected() {
+        let read_only = McpPermissions::from_legacy_access_mode(McpAccessMode::ReadOnly);
+        assert!(read_only.read_info);
+        assert!(!read_only.local_process);
+        assert!(!read_only.ai_tools);
+        assert!(!read_only.file_access);
+        let read_write = McpPermissions::from_legacy_access_mode(McpAccessMode::ReadWrite);
+        assert_eq!(read_write.to_access_mode(), McpAccessMode::ReadWrite);
+        assert_eq!(read_only.to_access_mode(), McpAccessMode::ReadOnly);
+
+        let read_info_req = AuthorizationRequirements::read_info();
+        let local_req = AuthorizationRequirements::local_process();
+        assert!(read_info_req.is_satisfied_by(&read_only));
+        assert!(!local_req.is_satisfied_by(&read_only));
+        assert!(local_req.is_satisfied_by(&read_write));
+        assert!(!read_info_req.is_satisfied_by(&McpPermissions::deny_all()));
+
+        let file_req = AuthorizationRequirements {
+            base_tier: McpPermissionTier::ReadInfo,
+            alternate_base_tier: None,
+            requires_file_access: true,
+            requires_output_dir: false,
+        };
+        assert!(!file_req.is_satisfied_by(&read_write));
+        let full = McpPermissions::all();
+        assert!(file_req.is_satisfied_by(&full));
+        assert!(full.has_reduction_from(read_only));
+        assert!(!read_only.has_reduction_from(full));
+        assert!(read_only.is_subset_of(full));
+        assert!(!full.is_subset_of(read_only));
+        assert_eq!(read_write.intersect(read_only), read_only);
     }
 
     #[test]
@@ -333,30 +746,121 @@ mod tests {
                 ip: "192.168.1.20".into(),
             },
             port: 8902,
-            access_mode: McpAccessMode::ReadWrite,
+            permissions: McpPermissions {
+                read_info: true,
+                local_process: true,
+                ai_tools: false,
+                file_access: true,
+            },
+            allowed_directories: vec!["/tmp/allowed".into()],
         };
         let json = serde_json::to_value(&config).unwrap();
         assert_eq!(json["enabled"], true);
         assert_eq!(json["bindMode"]["kind"], "interface_ip");
         assert_eq!(json["bindMode"]["ip"], "192.168.1.20");
         assert_eq!(json["port"], 8902);
-        assert_eq!(json["accessMode"], "read_write");
+        assert_eq!(json["permissions"]["readInfo"], true);
+        assert_eq!(json["permissions"]["localProcess"], true);
+        assert_eq!(json["permissions"]["aiTools"], false);
+        assert_eq!(json["permissions"]["fileAccess"], true);
+        assert_eq!(json["allowedDirectories"][0], "/tmp/allowed");
+        assert!(json.get("accessMode").is_none());
 
         let parsed: McpConfig = serde_json::from_value(serde_json::json!({
             "port": 9000,
-            "bindMode": { "kind": "local_only" }
+            "bindMode": { "kind": "local_only" },
+            "permissions": {
+                "readInfo": true,
+                "localProcess": true,
+                "aiTools": false,
+                "fileAccess": false
+            }
         }))
         .unwrap();
         assert_eq!(parsed.port, 9000);
         assert_eq!(parsed.bind_mode, McpBindMode::LocalOnly);
         assert!(!parsed.enabled);
-        assert_eq!(parsed.access_mode, McpAccessMode::ReadOnly);
+        assert_eq!(parsed.permissions, McpPermissions::default());
 
-        let defaulted: McpConfig = serde_json::from_str("{}").unwrap();
-        assert_eq!(defaulted, McpConfig::default());
+        assert!(serde_json::from_str::<McpConfig>("{}").is_err());
         assert_eq!(
             serde_json::to_string(&McpBindMode::LocalOnly).unwrap(),
             r#"{"kind":"local_only"}"#
+        );
+    }
+
+    #[test]
+    fn mcp_config_ipc_fail_closed() {
+        let missing_permissions = serde_json::from_value::<McpConfig>(serde_json::json!({
+            "enabled": true,
+            "bindMode": { "kind": "local_only" },
+            "port": 8901
+        }));
+        assert!(
+            missing_permissions.is_err(),
+            "缺少 permissions 与 accessMode 时必须拒绝反序列化"
+        );
+
+        let legacy_read_only: McpConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "bindMode": { "kind": "local_only" },
+            "port": 8901,
+            "accessMode": "read_only"
+        }))
+        .unwrap();
+        assert!(legacy_read_only.permissions.read_info);
+        assert!(!legacy_read_only.permissions.local_process);
+        assert!(!legacy_read_only.permissions.ai_tools);
+        assert!(!legacy_read_only.permissions.file_access);
+    }
+
+    #[test]
+    fn config_deserialization_maps_legacy_access_mode_without_escalation() {
+        let legacy_ro: McpConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "port": 8901,
+            "accessMode": "read_only"
+        }))
+        .unwrap();
+        assert_eq!(
+            legacy_ro.permissions,
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            }
+        );
+        assert_eq!(legacy_ro.access_mode(), McpAccessMode::ReadOnly);
+
+        let legacy_rw: McpConfig = serde_json::from_value(serde_json::json!({
+            "enabled": true,
+            "port": 8901,
+            "accessMode": "read_write"
+        }))
+        .unwrap();
+        assert_eq!(legacy_rw.permissions, McpPermissions::default());
+        assert_eq!(legacy_rw.access_mode(), McpAccessMode::ReadWrite);
+
+        // permissions 字段优先于旧 accessMode。
+        let explicit: McpConfig = serde_json::from_value(serde_json::json!({
+            "accessMode": "read_write",
+            "permissions": {
+                "readInfo": true,
+                "localProcess": false,
+                "aiTools": true,
+                "fileAccess": false
+            }
+        }))
+        .unwrap();
+        assert_eq!(
+            explicit.permissions,
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: true,
+                file_access: false,
+            }
         );
     }
 
@@ -407,6 +911,8 @@ mod tests {
             effective_config: Some(McpConfig::default()),
             effective_listen_addr: Some("127.0.0.1:8901".into()),
             access_mode: McpAccessMode::ReadWrite,
+            permissions: McpPermissions::default(),
+            allowed_directories: vec!["/tmp/allowed".into()],
             last_error: None,
             token_configured: true,
             tool_count: 1,
@@ -414,6 +920,7 @@ mod tests {
                 name: "ping".into(),
                 description: "health check".into(),
                 access: McpAccessMode::ReadOnly,
+                tier: McpPermissionTier::ReadInfo,
             }],
         };
         let json = serde_json::to_value(&status).unwrap();
@@ -422,9 +929,12 @@ mod tests {
         assert_eq!(json["desiredConfig"]["bindMode"]["kind"], "local_only");
         assert_eq!(json["effectiveListenAddr"], "127.0.0.1:8901");
         assert_eq!(json["accessMode"], "read_write");
+        assert_eq!(json["permissions"]["readInfo"], true);
+        assert_eq!(json["allowedDirectories"][0], "/tmp/allowed");
         assert_eq!(json["tokenConfigured"], true);
         assert_eq!(json["toolCount"], 1);
         assert_eq!(json["tools"][0]["access"], "read_only");
+        assert_eq!(json["tools"][0]["tier"], "read_info");
         let back: McpStatusDto = serde_json::from_value(json).unwrap();
         assert_eq!(back, status);
 

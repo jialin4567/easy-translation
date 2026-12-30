@@ -1,5 +1,34 @@
 # DEVLOG
 
+## 2026-12-30 工作日志（MCP 功能扩展全量落地：23 工具 / 4 档权限 / Rust 密钥库 / 异步 AI 引擎）
+
+- **架构评审**：开工前完成全仓基线调研与 `方案参谋` 独立架构盲审，前置吸收全部 8 项 P0/P1 安全与一致性约束（共享内置预设单一事实源、v2→v3 保守迁移与持久化撤权守护、目录描述符固定读写防 TOCTOU、Rust 权威密钥库防明文泄漏与 revision 冲突控制、异步 AI 任务并发与产物字节预算控制）。
+- **Phase 1（基础底座：共享预设、4 档权限与安全文件策略）**：
+  - **共享内置预设**：新增 `shared/builtin-presets.json` 与 `src-tauri/crates/subtitle-core/src/presets.rs`，TS（`src/modules/ass-converter/presets.ts`、`src/modules/translator/promptPresets.ts`）与 Rust（`subtitle.rs`）共用 4 套内置 ASS 样式预设与 6 套翻译提示词模板。
+  - **v3 4 档权限与撤权闸门**（`mcp/{types,manager,protocol,server,mod}.rs`、`pgs/manager.rs`、`src-tauri/src/lib.rs`）：升级 Schema v3（`readInfo` / `localProcess` / `aiTools` / `fileAccess` + `allowedDirectories`），实现 v2→v3 保守迁移、`McpRevocationGuard` v3 持久化、`AuthorizationRequirements` 统一准入与 `execute_authorized_commit` 原子提交闸门，并将 PGS 过期目录清理移出鉴权锁。
+  - **加固文件策略**（`mcp/fs_policy.rs`）：Unix 采用目录 FD 逐段 `openat`/`O_NOFOLLOW` 读与 `mkdirat`/`linkat`/`renameat`/`unlinkat`/`fsync` 原子导出，Windows 采用卷根逐段 `NtCreateFile` + `WinFileIdentity` 校验（其他平台 fail-closed），默认 `overwrite=false` 且仅允许 `.srt`/`.ass`/`.sup`。
+- **Phase 2（核心取消注册表、Rust 权威密钥库与桌面端同步桥）**：
+  - 将 `LlmCancelRegistry` 下沉至 `subtitle-core/src/llm.rs`；新增 `subtitle-core/src/vault.rs`（`LlmVaultStore` 落地 `llm-profiles-vault.json`，`0o600`/`O_NOFOLLOW`/`Debug` 与错误全面脱敏、单调 `revision`、坏文件 fail-closed；`AppPresetsStore` 落地 `app-presets-sync.json`）。
+  - 接入 6 个 Tauri IPC 命令（`src-tauri/src/lib.rs`、`src/lib/tauri.ts`），新增 `src/lib/llm/{desktopVaultBridge,hydrationPersistGuard}.ts` 与 `tests/desktopVaultBridge.test.ts`，打通 `App.tsx` / `configStore.ts` / `TranslatorWorkspace.tsx` / `AssWorkspace.tsx` / `AiReviewModal.tsx` 桌面端权威同步与浏览器 `localStorage` 降级兼容。
+- **Phase 3（纯 Rust 字幕与视频探测原语）**：
+  - 新增 `subtitle-core/src/subtitle_ops.rs`：严格 SRT 时间轴校验（重叠/零负时长/序号错乱/空文本/非法时间戳）、192-bit 精确有理数平移与帧率换算、中文标点/省略号/保守口语词后处理，以及多版本双语衍生导出。
+  - 升级 `subtitle-core/src/media/{ffmpeg,mod,server}.rs`：精确 `u128` 有理数帧率解析、精确 PGS 推荐参数，以及加固版 `probe_video_for_mcp`（`-protocol_whitelist file`、512KiB/64KiB 管道上限与入队/spawn 前超时取消检查）。
+- **Phase 4（统一异步 AI 任务引擎）**：
+  - 新增 `subtitle-core/src/ai_jobs/{mod,types,protocol,manager}.rs`：完整实现 AI 校对（`PreparedReviewCue` 强约束）与 AI 翻译（`<l id="N">` 锁定协议与标签掩码）编排，支持 `/chat/completions` 与 `/responses` 双协议、有界任务/HTTP 并发、可注入 `AiLlmExecutor`、`(kind, key)` 幂等键、全局产物字节预算与 TTL、413/超长响应拆分重试与退避、错误脱敏与优雅停机 `JoinHandle` 回收。
+- **Phase 5（23 个 MCP 工具全量接入与生命周期联动）**：
+  - 扩展 `McpContext` 挂载 `vault`/`presets`/`ai_jobs`，`shutdown_app_services` 统一按 `MCP → AI → media → PGS` 顺序停服，禁用 MCP 或撤销 `ai_tools` 时自动中止活跃 AI 任务。
+  - 升级原有 11 个工具（`clean_srt`/`srt_to_ass`/`pgs_normalize_ass`/`pgs_create_job` 支持 `filePath`，`srt_to_ass` 支持 `preset`，`pgs_save_job_sup` 支持 `outputDir`），新增 6 个非 AI 工具（`subtitle_list_style_presets`、`subtitle_validate_timeline`、`subtitle_adjust_timeline`、`subtitle_derive_bilingual`、`subtitle_video_probe`、`subtitle_export_file`）与 6 个 AI 工具（`subtitle_ai_list_profiles`、`subtitle_ai_create_review_job`、`subtitle_ai_create_translate_job`、`subtitle_ai_get_job`、`subtitle_ai_get_job_result`、`subtitle_ai_cancel_job`），总计开放 **23 个 MCP 工具**；修正直调路径共享提交锁、异步 `spawn_blocking` 进度快照及超时优先于取消的判定顺序。
+- **Phase 6（前端 4 档权限设置弹窗与全仓门禁验收）**：
+  - 升级 `src/components/McpSettingsModal.tsx`、`src/lib/tauri.ts` 与 `tests/mcpSettingsModal.test.ts`（47 项）：提供 4 档独立权限开关、`@tauri-apps/plugin-dialog` 目录白名单单飞选择器与增删校验、付费 AI / 覆盖风险 / v2 保守升级提示及 4 档分组工具清单。
+  - 修复 `TranslatorWorkspace.tsx` ESLint `react-hooks/refs` / `exhaustive-deps` 与 `tests/desktopVaultBridge.test.ts` 未使用导入。
+- **全仓门禁验证**：
+  - Rust：`cargo test --workspace` **472 passed, 0 failed**（`subtitle-core` 460 + `subtitle-master` 12；新增代码 0 警告，仅保留 `mcp/token_store.rs` 2 条既有 `dead_code` 警告）；
+  - 前端：`npx tsc --noEmit`（0 错误）、`npm run lint`（0 错误 / 0 警告）、`npx vitest run tests/`（**37 files / 759 tests passed**）、`npm run build` 全部通过。
+  - 审查裁决放行备忘：Phase 1C 中 2 条非安全次要提示（同目录普通文件替换策略与非 Unix/Windows 第三平台 `#[cfg]` 测试门控）已核实核心安全闭环后由主控裁决放行；Windows `#[cfg(windows)]` 分支已按 `windows-sys 0.60.2` 静态核对，待 Windows 实机/CI 交叉编译复验。
+- **后续接续**：
+  - 下一重点功能：调研并集成 `mkv-muxing-batch-gui` 批量 MKV 混流/封装能力；
+  - 待办保留：翻译第二批（`{\an8}` 顶部文化/专名注释）、Windows/macOS 实机验证（含 `fs_policy.rs` Windows 分支实跑与 MCP 目录白名单验收）。
+
 ## 2026-12-29 工作日志（轨道 A 播放器流畅度 P0 + 媒体流服务加固 P1 + 轨道 B MCP 底座升级完成）
 
 - **v1.2.0 正式版发布准备**：补全 `CHANGELOG.md` 的 `1.2.0` 版本记录并修正 `1.0.0` 日期与四步流水线摘要；新增 `scripts/extract-release-notes.mjs` 与 `tests/extractReleaseNotes.test.ts`，在 `.github/workflows/build-desktop.yml` 发布任务中自动从 `CHANGELOG.md` 提取发布说明（`body_path`）修复 GitHub Release 说明为空的问题；同步全仓版本号至 `1.2.0`。
@@ -25,6 +54,7 @@
 - **后续接续**：
   - **新重点功能规划（下一阶段）**：调研并将 `https://github.com/yaser01/mkv-muxing-batch-gui`（MKV 批量混流 / 封装能力）合并集成到 `字幕大师` 中，补齐字幕处理 / PGS 导出后的批量 MKV 封装闭环；
   - 原有待办保留：翻译第二批（`{\an8}` 顶部文化/专名注释），以及按需实机回归（Windows/macOS、PGS 兼容性样本、LLM SSE keepalive）。
+  - **MCP 功能扩展规划归档（需求待排期）**：已归档至 `docs/mcp-expansion-roadmap.md`，包含三块内容——① 内置 AI 校对 / 翻译异步任务（模型配置只读脱敏、创建进度结果取消接口）与本地目录白名单读写（默认防覆盖）；② 模板查询套用、双语衍生 / 标点后处理、时间轴校验平移与视频规格探测；③ 面向后续能力的统一异步任务模式与 4 档权限开关（只读 / 本地渲染 / 付费 AI / 白名单目录读写）。
 
 ## 2026-12-27 工作日志（收录 paseo/ocr 播放器与 MCP 可复用架构参考）
 

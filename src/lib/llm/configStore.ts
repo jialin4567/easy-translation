@@ -1,3 +1,8 @@
+import {
+  syncCleanerConfigToVault,
+  syncTranslationStoreToVault,
+} from './desktopVaultBridge';
+
 export type LlmProviderId =
   | 'deepseek'
   | 'openrouter'
@@ -255,23 +260,26 @@ export function loadLlmProfileStore(): LlmProfileStore {
 
 export function saveLlmProfileStore(store: LlmProfileStore): void {
   if (typeof window === 'undefined') return;
+  const preEditBase = loadLlmProfileStore();
+  // 只持久化白名单字段：旧版遗留字段或运行时附加的代理凭据绝不落入模型方案。
+  const defaultConfig = createDefaultLlmConfig();
+  const sanitizedStore: LlmProfileStore = {
+    activeProfileId: store.activeProfileId,
+    profiles: store.profiles.map((profile) => ({
+      id: profile.id,
+      name: profile.name,
+      config: sanitizeLlmConfig(profile.config, defaultConfig),
+    })),
+  };
   try {
-    // 只持久化白名单字段：旧版遗留字段或运行时附加的代理凭据绝不落入模型方案。
-    const defaultConfig = createDefaultLlmConfig();
-    const sanitizedStore: LlmProfileStore = {
-      activeProfileId: store.activeProfileId,
-      profiles: store.profiles.map((profile) => ({
-        id: profile.id,
-        name: profile.name,
-        config: sanitizeLlmConfig(profile.config, defaultConfig),
-      })),
-    };
     window.localStorage.setItem(LLM_PROFILES_STORAGE_KEY, JSON.stringify(sanitizedStore));
     const active = getActiveLlmProfile(sanitizedStore);
     window.localStorage.setItem(LLM_CONFIG_STORAGE_KEY, JSON.stringify(active.config));
   } catch {
     // ignore storage quota errors
   }
+  // 桌面端非阻塞串行同步到 Rust 权威 Vault；浏览器模式下为空操作。
+  void syncTranslationStoreToVault(sanitizedStore, preEditBase);
 }
 
 export function getActiveLlmProfile(store: LlmProfileStore): LlmProfile {
@@ -367,6 +375,10 @@ export function loadCleanerLlmConfig(): LlmConfig {
 
 /** 仅写入清理页独立配置键，绝不影响翻译页的多方案配置。 */
 export function saveCleanerLlmConfig(config: LlmConfig): LlmConfig {
+  const preEditBase =
+    typeof window !== 'undefined'
+      ? (readStoredCleanerLlmConfig() ?? { ...loadLlmConfig() })
+      : undefined;
   const normalized = sanitizeLlmConfig(config, createDefaultLlmConfig());
   if (typeof window !== 'undefined') {
     try {
@@ -378,6 +390,8 @@ export function saveCleanerLlmConfig(config: LlmConfig): LlmConfig {
       // ignore storage quota errors
     }
   }
+  // 桌面端非阻塞串行同步到 Rust 权威 Vault；浏览器模式下为空操作。
+  void syncCleanerConfigToVault(normalized, preEditBase);
   return normalized;
 }
 

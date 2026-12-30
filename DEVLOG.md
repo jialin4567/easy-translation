@@ -2,7 +2,9 @@
 
 ## 2026-12-30 工作日志（MCP 功能扩展全量落地：23 工具 / 4 档权限 / Rust 密钥库 / 异步 AI 引擎）
 
-- **v1.3.0 正式版发布**：同步全仓版本号至 `1.3.0`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.0` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布。
+- **v1.3.0 正式版发布**：同步全仓版本号至 `1.3.0`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.0` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布；相关提交为 `af0f046`（MCP 功能扩展全量落地）、`94c5ab8`（v1.3.0 版本号同步）、`aeed79c`（PGS 同毫秒终态淘汰热修），以及 `4e4e47a`（macOS `vault.rs` `E0617` 编译热修，并重建推送 `v1.3.0` 标签重新发版）。
+- **macOS 编译热修（Commit `4e4e47a`）**：`Build macos-*` 复现 `src-tauri/crates/subtitle-core/src/vault.rs:1326` 的 `error[E0617]: can't pass u16 to variadic function`（macOS 上 `libc::mode_t` 为 `u16`，而 Linux 为 `u32`，不可直接传入可变参数 C 函数 `libc::openat`）。完成全仓 `src-tauri/` 下所有 `libc::` 与 `#[cfg(unix)]` 调用排查，确认仅此 1 处受影响（`fs_policy.rs`/`protocol.rs`/`token_store.rs` 均安全）；将 `0o600 as libc::mode_t` 改为 `0o600 as libc::c_uint`，经 `cargo test --workspace --locked`（473 passed, 0 failed）与独立代码审查通过后推送 `main` 并重建 `v1.3.0` 标签重新触发发版。
+- **CI 竞态热修（Commit `aeed79c`）**：首次 `v1.3.0` CI 复现了 `src-tauri/crates/subtitle-core/src/pgs/manager.rs` 中 `deferred_cleanup_returns_evicted_and_expired_dirs_without_deleting_under_lock` 的同毫秒取消淘汰竞态（`max_terminal_jobs == 1` 且 `running`/`queued` 在同一毫秒结束时，按 `(finished_at, created_at)` 排序会在查找前把 `running` 自身淘汰）。修复为新增单调递增 `next_finish_seq` / `finish_seq`，按 `(finished_at, finish_seq, created_at)` 排序淘汰；在淘汰前捕获取消快照与去重后的 `not_started` `temp_dir`；并补充确定性冻结时钟回归测试 `cancelling_running_job_keeps_it_when_terminal_limit_ties_finished_at`。
 - **架构评审**：开工前完成全仓基线调研与 `方案参谋` 独立架构盲审，前置吸收全部 8 项 P0/P1 安全与一致性约束（共享内置预设单一事实源、v2→v3 保守迁移与持久化撤权守护、目录描述符固定读写防 TOCTOU、Rust 权威密钥库防明文泄漏与 revision 冲突控制、异步 AI 任务并发与产物字节预算控制）。
 - **Phase 1（基础底座：共享预设、4 档权限与安全文件策略）**：
   - **共享内置预设**：新增 `shared/builtin-presets.json` 与 `src-tauri/crates/subtitle-core/src/presets.rs`，TS（`src/modules/ass-converter/presets.ts`、`src/modules/translator/promptPresets.ts`）与 Rust（`subtitle.rs`）共用 4 套内置 ASS 样式预设与 6 套翻译提示词模板。
@@ -23,10 +25,12 @@
   - 升级 `src/components/McpSettingsModal.tsx`、`src/lib/tauri.ts` 与 `tests/mcpSettingsModal.test.ts`（47 项）：提供 4 档独立权限开关、`@tauri-apps/plugin-dialog` 目录白名单单飞选择器与增删校验、付费 AI / 覆盖风险 / v2 保守升级提示及 4 档分组工具清单。
   - 修复 `TranslatorWorkspace.tsx` ESLint `react-hooks/refs` / `exhaustive-deps` 与 `tests/desktopVaultBridge.test.ts` 未使用导入。
 - **全仓门禁验证**：
-  - Rust：`cargo test --workspace` **472 passed, 0 failed**（`subtitle-core` 460 + `subtitle-master` 12；新增代码 0 警告，仅保留 `mcp/token_store.rs` 2 条既有 `dead_code` 警告）；
+  - Rust：`cargo test --workspace --locked` **473 passed, 0 failed**（`subtitle-core` 461 + `subtitle-master` 12）；新增代码 0 警告，仅保留 `mcp/token_store.rs` 2 条既有 `dead_code` 警告；
   - 前端：`npx tsc --noEmit`（0 错误）、`npm run lint`（0 错误 / 0 警告）、`npx vitest run tests/`（**37 files / 759 tests passed**）、`npm run build` 全部通过。
-  - 审查裁决放行备忘：Phase 1C 中 2 条非安全次要提示（同目录普通文件替换策略与非 Unix/Windows 第三平台 `#[cfg]` 测试门控）已核实核心安全闭环后由主控裁决放行；Windows `#[cfg(windows)]` 分支已按 `windows-sys 0.60.2` 静态核对，待 Windows 实机/CI 交叉编译复验。
+  - 审查裁决放行备忘：Phase 1C 中 2 条非安全次要提示（同目录普通文件替换策略与非 Unix/Windows 第三平台 `#[cfg]` 测试门控）已核实核心安全闭环后由主控裁决放行；Windows `#[cfg(windows)]` 构建（`Build windows-x64`）现已在 GitHub Actions CI 通过（7m09s，产出 `setup.exe` 与 `portable.zip`），Windows 实机功能验证仍保留在待办中。
+- **今日收工状态（`v1.3.0` 已重建标签触发重新发版）**：修复 macOS `vault.rs:1326` 编译错误（`4e4e47a`）后，已推送 `main` 并删除重推远端 `v1.3.0` 标签以触发 GitHub Actions 全平台构建与发布；此前 Windows `Build windows-x64` 已通过（7m09s，产出 `setup.exe` 与 `portable.zip`）。非阻塞 CI 提示：`actions/checkout@v4`、`actions/setup-node@v4`、`actions/upload-artifact@v4` 存在 Node.js 20 弃用警告。
 - **后续接续**：
+  - **跟进 `v1.3.0` CI 构建与发行版结果**：确认 GitHub Actions 上 `Build macos-arm64`、`Build macos-x64` 与 `Release` 任务顺利完成并产出 `v1.3.0` Release；后续择机升级 Actions 插件消除 Node 20 弃用警告。
   - 下一重点功能：调研并集成 `mkv-muxing-batch-gui` 批量 MKV 混流/封装能力；
   - 待办保留：翻译第二批（`{\an8}` 顶部文化/专名注释）、Windows/macOS 实机验证（含 `fs_policy.rs` Windows 分支实跑与 MCP 目录白名单验收）。
 

@@ -85,6 +85,7 @@ struct Inner {
     jobs: HashMap<String, JobRuntime>,
     queue: VecDeque<String>,
     running: usize,
+    next_finish_seq: u64,
 }
 
 struct JobRuntime {
@@ -100,6 +101,7 @@ struct JobRuntime {
     created_at: u64,
     started_at: Option<u64>,
     finished_at: Option<u64>,
+    finish_seq: u64,
     expires_at: Option<u64>,
     metadata_expires_at: Option<u64>,
     artifact_released: bool,
@@ -235,6 +237,7 @@ impl PgsJobManager {
             created_at: now,
             started_at: None,
             finished_at: None,
+            finish_seq: 0,
             expires_at: None,
             metadata_expires_at: None,
             artifact_released: false,
@@ -357,11 +360,14 @@ impl PgsJobManager {
         }
 
         let not_started = job.started_at.is_none();
+        let finish_seq = inner.next_finish_seq.wrapping_add(1);
+        inner.next_finish_seq = finish_seq;
         {
             let job = inner.jobs.get_mut(id).expect("job exists");
             job.status = PgsJobStatus::Cancelled;
             job.ass_content.clear();
             job.finished_at = Some(now);
+            job.finish_seq = finish_seq;
             job.expires_at = Some(now + self.limits.job_ttl_ms);
             job.metadata_expires_at = Some(now + self.limits.metadata_ttl_ms);
             if not_started {
@@ -372,18 +378,24 @@ impl PgsJobManager {
         if not_started {
             inner.queue.retain(|queued| queued != id);
         }
-        let mut cleanup_dirs = self.enforce_terminal_limit_deferred_locked(&mut inner);
-        self.schedule_cleanup_locked(&mut inner, id);
-
-        if not_started {
-            if let Some(job) = inner.jobs.get(id) {
-                cleanup_dirs.push(job.temp_dir.clone());
-            }
-        }
-        let result = inner
+        let snapshot = inner
             .jobs
             .get(id)
-            .map(|job| PgsCancelResult::Ok(snapshot_of(job, &inner.queue, now)))
+            .map(|job| snapshot_of(job, &inner.queue, now));
+        let cancelled_temp_dir = if not_started {
+            inner.jobs.get(id).map(|job| job.temp_dir.clone())
+        } else {
+            None
+        };
+        let mut cleanup_dirs = self.enforce_terminal_limit_deferred_locked(&mut inner);
+        self.schedule_cleanup_locked(&mut inner, id);
+        if let Some(dir) = cancelled_temp_dir {
+            if !cleanup_dirs.contains(&dir) {
+                cleanup_dirs.push(dir);
+            }
+        }
+        let result = snapshot
+            .map(PgsCancelResult::Ok)
             .unwrap_or(PgsCancelResult::NotFound);
         (result, cleanup_dirs)
     }
@@ -691,6 +703,8 @@ impl PgsJobManager {
                 .unwrap_or(true);
             if !cancelled {
                 let now = now_ms();
+                let finish_seq = inner.next_finish_seq.wrapping_add(1);
+                inner.next_finish_seq = finish_seq;
                 {
                     let Some(job) = inner.jobs.get_mut(&id) else {
                         return;
@@ -712,6 +726,7 @@ impl PgsJobManager {
                         }
                     }
                     job.finished_at = Some(now);
+                    job.finish_seq = finish_seq;
                     job.expires_at = Some(now + manager.limits.job_ttl_ms);
                     job.metadata_expires_at = Some(now + manager.limits.metadata_ttl_ms);
                     if job.status != PgsJobStatus::Done {
@@ -934,7 +949,7 @@ impl PgsJobManager {
 
     fn enforce_terminal_limit_deferred_locked(&self, inner: &mut Inner) -> Vec<PathBuf> {
         let cap = self.limits.max_terminal_jobs;
-        let mut terminal: Vec<(String, u64, u64)> = inner
+        let mut terminal: Vec<(String, u64, u64, u64)> = inner
             .jobs
             .iter()
             .filter(|(_, job)| job.metadata_expires_at.is_some())
@@ -942,6 +957,7 @@ impl PgsJobManager {
                 (
                     id.clone(),
                     job.finished_at.unwrap_or(job.created_at),
+                    job.finish_seq,
                     job.created_at,
                 )
             })
@@ -949,10 +965,11 @@ impl PgsJobManager {
         if terminal.len() <= cap {
             return Vec::new();
         }
-        terminal.sort_by_key(|(_, finished, created)| (*finished, *created));
+        terminal
+            .sort_by_key(|(_, finished, finish_seq, created)| (*finished, *finish_seq, *created));
         let remove_count = terminal.len() - cap;
         let mut dirs = Vec::with_capacity(remove_count);
-        for (id, _, _) in terminal.into_iter().take(remove_count) {
+        for (id, _, _, _) in terminal.into_iter().take(remove_count) {
             if let Some(dir) = self.detach_record_locked(inner, &id) {
                 dirs.push(dir);
             }
@@ -1204,7 +1221,16 @@ async fn cleanup_loop(manager: Arc<PgsJobManager>, id: String) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_NOW_MS: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(now) = TEST_NOW_MS.with(|cell| cell.get()) {
+        return now;
+    }
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as u64)
@@ -1286,6 +1312,21 @@ mod tests {
                 })
             })
         })
+    }
+
+    struct FrozenNowMs;
+
+    impl FrozenNowMs {
+        fn set(now: u64) -> Self {
+            TEST_NOW_MS.with(|cell| cell.set(Some(now)));
+            Self
+        }
+    }
+
+    impl Drop for FrozenNowMs {
+        fn drop(&mut self) {
+            TEST_NOW_MS.with(|cell| cell.set(None));
+        }
     }
 
     async fn wait_until<F: Fn() -> bool>(check: F, timeout: Duration) {
@@ -1901,6 +1942,71 @@ mod tests {
             manager.cancel_job(&running.id),
             PgsCancelResult::Ok(_)
         ));
+    }
+
+    #[tokio::test]
+    async fn cancelling_running_job_keeps_it_when_terminal_limit_ties_finished_at() {
+        let (_dir, paths) = test_paths();
+        let limits = PgsLimits {
+            max_terminal_jobs: 1,
+            ..test_limits()
+        };
+        let renderer: PgsRenderer = Arc::new(|context: PgsRenderContext| {
+            Box::pin(async move {
+                let mut cancel = context.cancel.clone();
+                let _ = cancel.changed().await;
+                Err(PgsEngineError::new(
+                    PgsEngineErrorCode::EngineCancelled,
+                    "渲染任务已取消",
+                ))
+            })
+        });
+        let manager = test_manager(&paths, limits, renderer);
+
+        let running = manager.create_job(input()).unwrap();
+        wait_until(
+            || {
+                manager
+                    .peek_job_readonly(&running.id)
+                    .map(|job| job.status == PgsJobStatus::Rendering)
+                    .unwrap_or(false)
+            },
+            Duration::from_secs(2),
+        )
+        .await;
+        // 保证 running.created_at 严格早于 queued.created_at。
+        wait_until(|| now_ms() > running.created_at, Duration::from_secs(2)).await;
+        let queued = manager.create_job(input()).unwrap();
+        assert_eq!(queued.status, PgsJobStatus::Queued);
+        assert!(running.created_at < queued.created_at);
+
+        // 冻结时钟，使两次取消观察到完全相同的 finished_at。
+        let frozen_now = queued.created_at + 1;
+        let _frozen = FrozenNowMs::set(frozen_now);
+
+        let (queued_res, _queued_dirs) = manager.cancel_job_deferred_cleanup(&queued.id);
+        assert!(matches!(queued_res, PgsCancelResult::Ok(_)));
+        assert_eq!(
+            manager
+                .peek_job_readonly(&queued.id)
+                .and_then(|job| job.finished_at),
+            Some(frozen_now)
+        );
+
+        let (running_res, _running_dirs) = manager.cancel_job_deferred_cleanup(&running.id);
+        assert!(
+            matches!(running_res, PgsCancelResult::Ok(_)),
+            "正在取消的 running 任务不得被误判为 NotFound"
+        );
+        let retained = manager
+            .peek_job_readonly(&running.id)
+            .expect("running 任务应保留");
+        assert_eq!(retained.status, PgsJobStatus::Cancelled);
+        assert_eq!(retained.finished_at, Some(frozen_now));
+        assert!(
+            manager.peek_job_readonly(&queued.id).is_none(),
+            "先取消的 queued 任务应被淘汰"
+        );
     }
 
     impl PgsCancelResult {

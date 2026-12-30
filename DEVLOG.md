@@ -2,6 +2,7 @@
 
 ## 2026-12-30 工作日志（MCP 功能扩展全量落地：23 工具 / 4 档权限 / Rust 密钥库 / 异步 AI 引擎）
 
+- **v1.3.0 正式版发布**：同步全仓版本号至 `1.3.0`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.0` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布。
 - **架构评审**：开工前完成全仓基线调研与 `方案参谋` 独立架构盲审，前置吸收全部 8 项 P0/P1 安全与一致性约束（共享内置预设单一事实源、v2→v3 保守迁移与持久化撤权守护、目录描述符固定读写防 TOCTOU、Rust 权威密钥库防明文泄漏与 revision 冲突控制、异步 AI 任务并发与产物字节预算控制）。
 - **Phase 1（基础底座：共享预设、4 档权限与安全文件策略）**：
   - **共享内置预设**：新增 `shared/builtin-presets.json` 与 `src-tauri/crates/subtitle-core/src/presets.rs`，TS（`src/modules/ass-converter/presets.ts`、`src/modules/translator/promptPresets.ts`）与 Rust（`subtitle.rs`）共用 4 套内置 ASS 样式预设与 6 套翻译提示词模板。

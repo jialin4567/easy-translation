@@ -1,6 +1,6 @@
 # Changelog
 
-本项目遵循语义化版本。当前发布版本为 `1.2.0`。
+本项目遵循语义化版本。当前发布版本为 `1.3.0`。
 
 ## [Unreleased]
 
@@ -10,6 +10,26 @@
 - **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}`），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
 - **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
 - 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例，以及 Windows / macOS 实机回归验证。
+
+## [1.3.0] - 2026-12-30
+
+### 新增
+
+- **MCP 全量功能扩展（11 → 23 个工具）**：
+  - **6 个异步 AI 工具**：新增 `subtitle_ai_list_profiles`（脱敏查询方案与模型名，严禁暴露密钥）、`subtitle_ai_create_review_job`、`subtitle_ai_create_translate_job`、`subtitle_ai_get_job`、`subtitle_ai_get_job_result`、`subtitle_ai_cancel_job`。统一接入 Rust 异步 AI 任务引擎，支持 `/chat/completions` 与 `/responses` 双协议、有界任务与 HTTP 并发、幂等键、产物字节预算与 TTL、HTTP 413 / 超长响应拆分重试与退避，并在关闭 MCP 或撤销 `aiTools` 权限时即时中止活跃任务。
+  - **6 个非 AI 实用工具**：新增 `subtitle_list_style_presets`（查询内置与自定义 ASS 样式预设）、`subtitle_validate_timeline`（严格校验重叠、零/负时长、序号错乱、空文本与非法时间戳）、`subtitle_adjust_timeline`（精确有理数平移与帧率换算）、`subtitle_derive_bilingual`（一键衍生多版本纯中文/双语 `.srt` / `.ass` 与标点后处理）、`subtitle_video_probe`（加固版视频分辨率与精确帧率探测）、`subtitle_export_file`（导出 `.srt` / `.ass` / `.sup`，默认禁止覆盖）。
+  - **原有 11 个工具升级**：`subtitle_clean_srt`、`subtitle_srt_to_ass`、`subtitle_pgs_normalize_ass`、`subtitle_pgs_create_job` 支持直接传入白名单 `filePath` 读取大字幕；`subtitle_srt_to_ass` 支持按 `preset` 名称一键套用样式预设；`subtitle_pgs_save_job_sup` 支持 `outputDir` 导出至授权白名单目录。
+- **MCP Schema v3 四档精细权限与目录白名单**：
+  - 新增四档独立权限开关：`readInfo`（只读信息）、`localProcess`（本地处理与渲染）、`aiTools`（调用付费 AI 接口，默认关闭防误扣费）、`fileAccess`（指定目录白名单文件读写，默认关闭）及 `allowedDirectories` 授权目录清单；旧 v2 配置自动保守迁移并持久化撤权守护。
+  - 全新 MCP 设置弹窗支持四档独立开关、`@tauri-apps/plugin-dialog` 文件夹白名单单飞选择器与增删校验、付费 AI / 文件覆盖风险与 v2 升级提示，以及按四档分组的 23 工具清单。
+- **Rust 权威模型密钥库与共享预设单一事实源**：
+  - 模型方案与 API 密钥下沉至 Rust 权威密钥库（`<data_dir>/llm-profiles-vault.json`，权限 `0o600`、`O_NOFOLLOW`、`revision` 乐观并发、日志与错误全程脱敏、坏文件 fail-closed），并通过 6 个新 Tauri IPC 命令与桌面端同步桥保持前端无感同步（浏览器开发模式保留 `localStorage` 降级）。
+  - 新增 `shared/builtin-presets.json` 作为单一事实源，前后端共用 4 套内置 ASS 样式预设与 6 套翻译提示词模板。
+
+### 优化与修复
+
+- **白名单文件读写安全加固**：新增 `mcp::fs_policy`，Unix 侧采用目录描述符逐段 `openat`/`O_NOFOLLOW` 读与 `mkdirat`/`linkat`/`renameat`/`unlinkat`/`fsync` 原子写入，Windows 侧采用卷根逐段 `NtCreateFile` + `WinFileIdentity` 校验，彻底防御符号链接与目录替换 TOCTOU 竞争；默认禁止覆盖已有文件。
+- **并发与生命周期稳定性**：统一 `MCP → AI → media → PGS` 应用退出停服顺序；修正 MCP 直调路径提交/快照共享锁与异步 `spawn_blocking` 进度快照，消除 Tokio runtime time driver 饥饿与超时/取消归类竞态；修复 `TranslatorWorkspace` 的 ESLint `react-hooks/refs` 与依赖告警。
 
 ## [1.2.0] - 2026-12-29
 

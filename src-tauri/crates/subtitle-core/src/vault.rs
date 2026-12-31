@@ -3538,9 +3538,9 @@ mod tests {
         assert_eq!(store.load_snapshot().unwrap().revision, 0);
         assert_eq!(store.load_health(), VaultLoadHealth::Missing);
 
-        // 初始仅含内置预设（6 套）。
+        // 初始仅含内置样式预设（4 套）。
         let initial_styles = store.list_all_style_presets().unwrap();
-        assert_eq!(initial_styles.len(), 6);
+        assert_eq!(initial_styles.len(), 4);
         assert!(store.find_style_preset("custom").unwrap().is_none());
         assert_eq!(store.list_all_prompt_presets().unwrap().len(), 6);
         assert!(store.list_glossaries().unwrap().is_empty());
@@ -3599,7 +3599,7 @@ mod tests {
 
         // 合并查询：内置 + 自定义，按 id 或名称。
         let styles = store.list_all_style_presets().unwrap();
-        assert_eq!(styles.len(), 7);
+        assert_eq!(styles.len(), 5);
         assert_eq!(
             store.find_style_preset("custom").unwrap(),
             Some(custom_style.clone())
@@ -4408,19 +4408,11 @@ mod tests {
         assert_eq!(migrated.style.margin_v, 44);
 
         let entries = store.list_style_preset_entries().unwrap();
-        assert_eq!(entries.len(), 7);
+        assert_eq!(entries.len(), 5);
         let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                "default",
-                "cinematic",
-                "large",
-                "box",
-                "cinema_4k_harmony",
-                "cinema_1080p_harmony",
-                "custom",
-            ]
+            vec!["default", "cinematic", "large", "box", "custom"]
         );
         assert!(entries[0].is_default);
         assert_eq!(
@@ -4528,6 +4520,69 @@ mod tests {
     }
 
     #[test]
+    fn removed_harmony_default_style_preset_id_falls_back_to_default_on_load() {
+        for removed_default in ["cinema_4k_harmony", "cinema_1080p_harmony"] {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join(APP_PRESETS_SYNC_FILE_NAME);
+            let mut first = sample_custom_style_preset("p1", "我的方案");
+            first.style.margin_v = 61;
+            let second = sample_custom_style_preset("p2", "第二个方案");
+            let raw = json!({
+                "revision": 7,
+                "defaultStylePresetId": removed_default,
+                "customStylePresets": [
+                    serde_json::to_value(&first).unwrap(),
+                    serde_json::to_value(&second).unwrap(),
+                ],
+            });
+            fs::write(&file, serde_json::to_string(&raw).unwrap()).unwrap();
+
+            let store = AppPresetsStore::new(dir.path());
+            assert_eq!(
+                store.load_health(),
+                VaultLoadHealth::Ready,
+                "removed_default={removed_default}"
+            );
+            let snapshot = store.load_snapshot().unwrap();
+            assert_eq!(snapshot.revision, 7);
+            assert_eq!(snapshot.default_style_preset_id, None);
+            assert_eq!(snapshot.custom_style_presets.len(), 2);
+            assert_eq!(snapshot.custom_style_presets[0].id, "p1");
+            assert_eq!(snapshot.custom_style_presets[0].name, "我的方案");
+            assert_eq!(snapshot.custom_style_presets[0].style.margin_v, 61);
+            assert_eq!(snapshot.custom_style_presets[1].id, "p2");
+            assert_eq!(snapshot.custom_style_presets[1].name, "第二个方案");
+
+            let entries = store.list_style_preset_entries().unwrap();
+            let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
+            assert_eq!(
+                ids,
+                vec!["default", "cinematic", "large", "box", "p1", "p2"]
+            );
+            assert_eq!(
+                entries
+                    .iter()
+                    .filter(|entry| entry.is_default)
+                    .map(|entry| entry.id.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["default"]
+            );
+            assert_eq!(
+                store.find_style_preset("我的方案").unwrap().unwrap().margin_v,
+                61
+            );
+            assert_eq!(
+                store
+                    .find_style_preset("第二个方案")
+                    .unwrap()
+                    .unwrap(),
+                second.style
+            );
+            assert_no_temp_files(dir.path());
+        }
+    }
+
+    #[test]
     fn disk_load_rejects_conflicting_custom_style_preset_metadata() {
         let style_value =
             serde_json::to_value(find_ass_style_preset("default").unwrap().clone()).unwrap();
@@ -4627,29 +4682,20 @@ mod tests {
         assert_eq!(ids, vec!["p1", "p2"]);
 
         let entries = store.list_style_preset_entries().unwrap();
-        assert_eq!(entries.len(), 8);
+        assert_eq!(entries.len(), 6);
         let ids: Vec<&str> = entries.iter().map(|entry| entry.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec![
-                "default",
-                "cinematic",
-                "large",
-                "box",
-                "cinema_4k_harmony",
-                "cinema_1080p_harmony",
-                "p1",
-                "p2",
-            ]
+            vec!["default", "cinematic", "large", "box", "p1", "p2"]
         );
         assert!(entries
             .iter()
             .filter(|entry| entry.is_default)
             .map(|entry| entry.id.as_str())
             .eq(["p1"]));
-        assert!(entries[6].built_in == false && entries[7].built_in == false);
-        assert_eq!(entries[6].name, "4K 影院双语");
-        assert_eq!(entries[6].preset.margin_v, 99);
+        assert!(entries[4].built_in == false && entries[5].built_in == false);
+        assert_eq!(entries[4].name, "4K 影院双语");
+        assert_eq!(entries[4].preset.margin_v, 99);
 
         // 重复名称 / 内置 ID 或名称 / 非法 ID / 空名称 / 超长字段必须拒绝。
         let before = store.load_snapshot().unwrap();
@@ -4729,22 +4775,20 @@ mod tests {
             store.find_style_preset("大字号").unwrap().unwrap().zh.font_size,
             38.0
         );
-        assert_eq!(
-            store
-                .find_style_preset("cinema_4k_harmony")
-                .unwrap()
-                .unwrap()
-                .res_x,
-            3840
-        );
-        assert_eq!(
-            store
-                .find_style_preset("4K 影院双语（鸿蒙）")
-                .unwrap()
-                .unwrap()
-                .res_y,
-            2160
-        );
+        // 已移除的鸿蒙内置预设不再可查。
+        assert!(store.find_style_preset("cinema_4k_harmony").unwrap().is_none());
+        assert!(store
+            .find_style_preset("cinema_1080p_harmony")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .find_style_preset("4K 影院双语（鸿蒙）")
+            .unwrap()
+            .is_none());
+        assert!(store
+            .find_style_preset("1080p 影院双语（鸿蒙）")
+            .unwrap()
+            .is_none());
         assert_eq!(
             store.find_style_preset("P1").unwrap().unwrap().margin_v,
             99
@@ -4898,7 +4942,7 @@ mod tests {
         assert!(cleared.custom_style_presets.is_empty());
         assert_eq!(cleared.default_style_preset_id, None);
         let entries = store.list_style_preset_entries().unwrap();
-        assert_eq!(entries.len(), 6);
+        assert_eq!(entries.len(), 4);
         assert_eq!(
             entries
                 .iter()

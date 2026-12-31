@@ -49,8 +49,20 @@ describe('applyZhPunctuationRule - golden cases aligned with Rust', () => {
   it('strip_all replaces pauses and protects numbers', () => {
     const rule: ZhPunctuationRule = { mode: 'strip_all' };
     expect(applyZhPunctuationRule('你好，世界。真的吗？太好了！', rule)).toBe(
-      '你好 世界 真的吗太好了',
+      '你好 世界 真的吗 太好了',
     );
+    expect(applyZhPunctuationRule('喂，布莱恩！“别慌。”', rule)).toBe('喂 布莱恩 别慌');
+    expect(applyZhPunctuationRule('你知道吗？快点。', rule)).toBe('你知道吗 快点');
+    expect(applyZhPunctuationRule('“喂！”', rule)).toBe('喂');
+    expect(applyZhPunctuationRule('你好？！世界', rule)).toBe('你好 世界');
+    expect(applyZhPunctuationRule('你好！', rule)).toBe('你好');
+    expect(applyZhPunctuationRule('喂,布莱恩!"别慌."', rule)).toBe('喂 布莱恩 别慌');
+    expect(applyZhPunctuationRule('你知道吗?快点.', rule)).toBe('你知道吗 快点');
+    expect(applyZhPunctuationRule('<i>“喂！”</i>', rule)).toBe('<i>喂</i>');
+    expect(applyZhPunctuationRule('<i>“喂，布莱恩！”“别慌。”</i>', rule)).toBe(
+      '<i>喂 布莱恩 别慌</i>',
+    );
+    expect(applyZhPunctuationRule('<i>“！喂”</i>', rule)).toBe('<i>喂</i>');
     expect(applyZhPunctuationRule('你好,世界;再见:好的', rule)).toBe('你好 世界 再见 好的');
     expect(applyZhPunctuationRule('圆周率 3.14，时间 12:30，数字 1,000', rule)).toBe(
       '圆周率 3.14 时间 12:30 数字 1,000',
@@ -66,6 +78,13 @@ describe('applyZhPunctuationRule - golden cases aligned with Rust', () => {
     expect(applyZhPunctuationRule('你好，世界？！', full)).toBe('你好，世界？！');
     expect(applyZhPunctuationRule('你好。世界《书》', full)).toBe('你好 世界书');
     expect(applyZhPunctuationRule('你好，', full)).toBe('你好');
+
+    const excludedMarks: ZhPunctuationRule = { mode: 'keep_only', keepChars: '，' };
+    expect(applyZhPunctuationRule('你好？世界！', excludedMarks)).toBe('你好 世界');
+    expect(applyZhPunctuationRule('你好？', excludedMarks)).toBe('你好');
+    expect(applyZhPunctuationRule('{\\i1}（快点?）{\\i0}', excludedMarks)).toBe(
+      '{\\i1}快点{\\i0}',
+    );
 
     const protectedOnly: ZhPunctuationRule = { mode: 'keep_only', keepChars: '？！' };
     expect(applyZhPunctuationRule('3.14，12:30，1,000', protectedOnly)).toBe(

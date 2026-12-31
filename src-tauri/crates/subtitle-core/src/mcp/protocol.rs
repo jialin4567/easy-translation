@@ -22,6 +22,7 @@ use crate::ai_jobs::{
     AiTranslateJobInput, AiTranslateOutputMode, AiTranslateResult,
 };
 use crate::fonts::list_app_fonts;
+use crate::paths::display_path_without_verbatim;
 use crate::pgs::normalize::{
     extract_ass_fonts, find_ass_sections, normalize_style_colors, sanitize_base_name,
     validate_ass_content, AssValidationResult, STANDARD_STYLE_COLUMNS,
@@ -3604,19 +3605,21 @@ fn display_path(path: &std::path::Path) -> String {
 }
 
 fn app_info(ctx: &McpContext) -> Value {
+    let fonts_snapshot = ctx.paths.custom_fonts_dir_snapshot();
     json!({
         "productName": "字幕大师",
         "version": ctx.app_version,
         "appVersion": ctx.app_version,
         "portable": ctx.paths.portable,
         "dataDir": display_path(&ctx.paths.data_dir),
-        "customFontsDir": display_path(&ctx.paths.custom_fonts_dir),
-        "customFontsDirs": ctx
-            .paths
-            .custom_font_dirs()
-            .into_iter()
-            .map(display_path)
+        "customFontsDir": display_path_without_verbatim(&fonts_snapshot.effective_dir),
+        "customFontsDirs": fonts_snapshot
+            .scan_dirs
+            .iter()
+            .map(|path| display_path_without_verbatim(path))
             .collect::<Vec<_>>(),
+        "defaultCustomFontsDir": display_path_without_verbatim(&fonts_snapshot.default_dir),
+        "customFontsDirOverridden": fonts_snapshot.overridden,
         "builtinFontsDir": display_path(&ctx.paths.builtin_fonts_dir),
         "pgsTmpDir": display_path(&ctx.paths.pgs_tmp_dir),
         "webviewDataDir": ctx.paths.webview_data_dir.as_ref().map(|path| display_path(path)),
@@ -11360,11 +11363,11 @@ mod tests {
         let (_dir, ctx) = protocol_test_context_with_renderer(None);
         let control = policy_control(McpPermissions::all(), Vec::new());
 
-        // 样式预设：内置 6 个 + 同步的自定义预设。
+        // 样式预设：内置 4 个 + 同步的自定义预设。
         let listed = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed["count"].as_u64(), Some(6));
+        assert_eq!(listed["count"].as_u64(), Some(4));
         let presets = listed["presets"].as_array().expect("presets array");
         for id in ["box", "cinematic", "default", "large"] {
             let item = presets
@@ -11384,7 +11387,7 @@ mod tests {
         let listed_custom = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed_custom["count"].as_u64(), Some(7));
+        assert_eq!(listed_custom["count"].as_u64(), Some(5));
         let custom_item = listed_custom["presets"]
             .as_array()
             .unwrap()
@@ -11553,7 +11556,7 @@ mod tests {
             )
             .await,
         );
-        assert_eq!(listed["count"].as_u64(), Some(7));
+        assert_eq!(listed["count"].as_u64(), Some(5));
         let custom_item = listed["presets"]
             .as_array()
             .expect("presets array")
@@ -11946,7 +11949,7 @@ mod tests {
             (json!({"id": "cinematic", "align": 2}), "内置"),
             (json!({"id": "默认", "align": 2}), "内置"),
             (json!({"name": "默认", "align": 2}), "内置"),
-            (json!({"name": "4K 影院双语（鸿蒙）", "align": 2}), "内置"),
+            (json!({"name": "大字号", "align": 2}), "内置"),
             (json!({"id": "bad id", "align": 2}), "id"),
             (json!({"id": "bad.id", "align": 2}), "id"),
             (json!({"id": "a".repeat(65), "align": 2}), "id"),
@@ -12100,17 +12103,15 @@ mod tests {
         let listed = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed["count"].as_u64(), Some(6));
+        assert_eq!(listed["count"].as_u64(), Some(4));
         assert_eq!(listed["defaultPresetId"], "default");
         let initial_items = listed["presets"].as_array().expect("presets array");
-        assert_eq!(initial_items.len(), 6);
+        assert_eq!(initial_items.len(), 4);
         for (id, name) in [
             ("default", "默认"),
             ("cinematic", "电影感"),
             ("large", "大字号"),
             ("box", "底框"),
-            ("cinema_4k_harmony", "4K 影院双语（鸿蒙）"),
-            ("cinema_1080p_harmony", "1080p 影院双语（鸿蒙）"),
         ] {
             let item = initial_items
                 .iter()
@@ -12120,14 +12121,6 @@ mod tests {
             assert_eq!(item["builtIn"], true);
             assert_eq!(item["isDefault"], id == "default");
         }
-        let harmony = initial_items
-            .iter()
-            .find(|item| item["id"] == "cinema_4k_harmony")
-            .expect("cinema_4k_harmony");
-        assert_eq!(harmony["primaryMarginV"].as_u64(), Some(120));
-        assert_eq!(harmony["secondaryMarginV"].as_u64(), Some(42));
-        assert_eq!(harmony["zh"]["scaleX"].as_f64(), Some(88.0));
-        assert_eq!(harmony["other"]["scaleX"].as_f64(), Some(96.0));
 
         let created = success_payload(
             &call_tool_result(
@@ -12137,7 +12130,7 @@ mod tests {
                 json!({
                     "id": "cinema_4k_custom",
                     "name": " 4K 自定义 ",
-                    "basePreset": "cinema_4k_harmony",
+                    "basePreset": "cinematic",
                     "isDefault": true,
                     "primaryMarginV": 130,
                     "secondaryMarginV": 44,
@@ -12155,17 +12148,17 @@ mod tests {
         assert_eq!(created["preset"]["name"], "4K 自定义");
         assert_eq!(created["preset"]["builtIn"], false);
         assert_eq!(created["preset"]["isDefault"], true);
-        assert_eq!(created["preset"]["resX"], 3840);
-        assert_eq!(created["preset"]["resY"], 2160);
-        assert_eq!(created["preset"]["marginV"], 42);
+        assert_eq!(created["preset"]["resX"], 1920);
+        assert_eq!(created["preset"]["resY"], 1080);
+        assert_eq!(created["preset"]["marginV"], 30);
         assert_eq!(created["preset"]["primaryMarginV"], 130);
         assert_eq!(created["preset"]["secondaryMarginV"], 44);
         assert_eq!(created["preset"]["autoFitLongLine"], true);
         assert_eq!(created["preset"]["bilingualSeparateLayers"], false);
-        assert_eq!(created["preset"]["zh"]["font"], "HarmonyOS Sans SC");
+        assert_eq!(created["preset"]["zh"]["font"], "Noto Sans SC");
         assert_eq!(created["preset"]["zh"]["scaleX"].as_f64(), Some(90.0));
-        assert_eq!(created["preset"]["other"]["font"], "Open Sans SemiCondensed");
-        assert_eq!(created["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+        assert_eq!(created["preset"]["other"]["font"], "Roboto");
+        assert_eq!(created["preset"]["other"]["scaleX"].as_f64(), Some(100.0));
 
         let auto = success_payload(
             &call_tool_result(
@@ -12212,7 +12205,7 @@ mod tests {
         assert_eq!(updated["preset"]["isDefault"], true);
         assert_eq!(updated["preset"]["zh"]["fontSize"].as_f64(), Some(160.0));
         assert_eq!(updated["preset"]["zh"]["scaleX"].as_f64(), Some(90.0));
-        assert_eq!(updated["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+        assert_eq!(updated["preset"]["other"]["scaleX"].as_f64(), Some(100.0));
         assert!(
             updated["preset"].get("primaryMarginV").is_none(),
             "null 应清除 primaryMarginV：{}",
@@ -12222,10 +12215,10 @@ mod tests {
         let listed_after = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed_after["count"].as_u64(), Some(8));
+        assert_eq!(listed_after["count"].as_u64(), Some(6));
         assert_eq!(listed_after["defaultPresetId"], "cinema_4k_custom");
         let items = listed_after["presets"].as_array().expect("presets array");
-        assert_eq!(items.iter().filter(|item| item["builtIn"] == true).count(), 6);
+        assert_eq!(items.iter().filter(|item| item["builtIn"] == true).count(), 4);
         assert_eq!(items.iter().filter(|item| item["builtIn"] == false).count(), 2);
         let default_items: Vec<&str> = items
             .iter()
@@ -12404,7 +12397,7 @@ mod tests {
             (json!({"id": "default"}), "内置"),
             (json!({"id": "CINEMATIC"}), "内置"),
             (json!({"id": "默认"}), "内置"),
-            (json!({"id": "4K 影院双语（鸿蒙）"}), "内置"),
+            (json!({"id": "底框"}), "内置"),
             (json!({"id": "missing"}), "找不到"),
         ] {
             let (code, message) = call_tool_protocol_error(
@@ -12445,7 +12438,7 @@ mod tests {
         let listed = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed["count"].as_u64(), Some(7));
+        assert_eq!(listed["count"].as_u64(), Some(5));
         assert_eq!(listed["defaultPresetId"], "default");
         let items = listed["presets"].as_array().expect("presets array");
         assert!(items.iter().all(|item| item["id"] != "p1"));
@@ -15838,5 +15831,84 @@ mod tests {
                 }));
             }
         });
+    }
+
+    #[tokio::test]
+    async fn app_info_and_list_fonts_follow_live_custom_fonts_dir_override() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let live = ctx.clone();
+        let custom_dir = tempfile::tempdir().expect("custom fonts dir");
+        let font_src = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../fonts-builtin/Roboto-Medium.ttf");
+        std::fs::copy(&font_src, custom_dir.path().join("Roboto-Medium.ttf"))
+            .expect("copy sample font");
+        let custom_str = custom_dir.path().to_str().unwrap().to_string();
+
+        let control = policy_control(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+        );
+
+        let initial_info =
+            success_payload(&call_tool_result(&live, &control, "subtitle_app_info", json!({})).await);
+        assert_eq!(initial_info["customFontsDirOverridden"], false);
+        assert_eq!(
+            initial_info["customFontsDir"],
+            crate::paths::display_path_without_verbatim(&ctx.paths.custom_fonts_dir)
+        );
+        assert_eq!(
+            initial_info["defaultCustomFontsDir"],
+            crate::paths::display_path_without_verbatim(&ctx.paths.custom_fonts_dir)
+        );
+        assert_eq!(
+            initial_info["customFontsDirs"],
+            json!([crate::paths::display_path_without_verbatim(
+                &ctx.paths.custom_fonts_dir
+            )])
+        );
+        let initial_fonts =
+            success_payload(&call_tool_result(&live, &control, "subtitle_list_fonts", json!({})).await);
+        assert_eq!(initial_fonts["dirs"]["custom_count"], 0);
+
+        // 通过原始 ctx 写入覆盖，现有的 live 克隆（模拟已在运行的 MCP 服务）应立即可见。
+        ctx.paths
+            .set_custom_fonts_dir_override(Some(&custom_str))
+            .expect("set override");
+
+        let info =
+            success_payload(&call_tool_result(&live, &control, "subtitle_app_info", json!({})).await);
+        assert_eq!(info["customFontsDir"], custom_str);
+        assert_eq!(info["customFontsDirs"], json!([custom_str]));
+        assert_eq!(
+            info["defaultCustomFontsDir"],
+            crate::paths::display_path_without_verbatim(&ctx.paths.custom_fonts_dir)
+        );
+        assert_eq!(info["customFontsDirOverridden"], true);
+
+        let fonts =
+            success_payload(&call_tool_result(&live, &control, "subtitle_list_fonts", json!({})).await);
+        assert_eq!(fonts["dirs"]["custom_count"], 1);
+        assert_eq!(fonts["fonts"][0]["source"], "custom");
+        assert_eq!(fonts["fonts"][0]["file"], "Roboto-Medium.ttf");
+
+        // 重置后同样立即反映到已存在的 live 上下文。
+        ctx.paths
+            .set_custom_fonts_dir_override(None)
+            .expect("reset override");
+        let reset_info =
+            success_payload(&call_tool_result(&live, &control, "subtitle_app_info", json!({})).await);
+        assert_eq!(reset_info["customFontsDirOverridden"], false);
+        assert_eq!(
+            reset_info["customFontsDir"],
+            crate::paths::display_path_without_verbatim(&ctx.paths.custom_fonts_dir)
+        );
+        let reset_fonts =
+            success_payload(&call_tool_result(&live, &control, "subtitle_list_fonts", json!({})).await);
+        assert_eq!(reset_fonts["dirs"]["custom_count"], 0);
     }
 }

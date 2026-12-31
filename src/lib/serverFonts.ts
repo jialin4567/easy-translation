@@ -500,11 +500,14 @@ export async function listServerFonts(
   }
   fonts.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN', { sensitivity: 'base' }));
 
+  const builtinCount = fonts.filter((font) => font.source === 'builtin').length;
+  const customCount = fonts.filter((font) => font.source === 'custom').length;
+
   return {
     fonts,
     dirs: {
-      builtinCount: builtinFonts.length,
-      customCount: customFonts.length,
+      builtinCount,
+      customCount,
     },
   };
 }

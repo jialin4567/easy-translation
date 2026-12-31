@@ -651,8 +651,32 @@ describe('assEngine', () => {
     expect(estimateAssLineWidth('{' + '中'.repeat(40), 64)).toBeGreaterThanOrEqual(2560);
     expect(computeAutoFitOverride('{\\an8}' + '{' + '中'.repeat(40), 64, 1920, 30, 30)).not.toBeNull();
   });
-  it('exports harmony cinema presets with explicit primary/secondary margins and TV.709', () => {
-    const uhd = createDefaultAssConfig('cinema_4k_harmony');
+  it('exports cinema-style custom configs with explicit primary/secondary margins and TV.709', () => {
+    const base = createDefaultAssConfig('default');
+    const uhd = {
+      ...base,
+      style: {
+        ...base.style,
+        resX: 3840,
+        resY: 2160,
+        marginV: 120,
+        primaryMarginV: 120,
+        secondaryMarginV: 42,
+        bilingualSeparateLayers: true,
+        zh: {
+          ...base.style.zh,
+          font: 'HarmonyOS Sans SC',
+          fontSize: 156,
+          scaleX: 88,
+        },
+        other: {
+          ...base.style.other,
+          font: 'Open Sans SemiCondensed',
+          fontSize: 96,
+          scaleX: 96,
+        },
+      },
+    };
     const uhdAss = fileToAss(
       {
         name: 'cinema-4k.srt',
@@ -685,7 +709,20 @@ describe('assEngine', () => {
       'Dialogue: 0,0:00:00.00,0:00:02.00,Secondary,,0,0,0,,English',
     ]);
 
-    const fhd = createDefaultAssConfig('cinema_1080p_harmony');
+    const fhd = {
+      ...base,
+      style: {
+        ...base.style,
+        resX: 1920,
+        resY: 1080,
+        marginV: 60,
+        primaryMarginV: 60,
+        secondaryMarginV: 21,
+        bilingualSeparateLayers: true,
+        zh: { ...base.style.zh, fontSize: 78, scaleX: 88 },
+        other: { ...base.style.other, fontSize: 48, scaleX: 96 },
+      },
+    };
     const fhdAss = fileToAss(
       {
         name: 'cinema-1080.srt',

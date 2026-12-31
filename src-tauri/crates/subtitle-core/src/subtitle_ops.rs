@@ -2039,24 +2039,50 @@ fn is_en_digit_protected_punct(chars: &[char], protected: &[bool], i: usize, ch:
     matches!(ch, '.' | ',' | ':') && is_digit_flanked(chars, protected, i)
 }
 
-fn zh_has_visible_text_before(chars: &[char], protected: &[bool], i: usize) -> bool {
+fn zh_is_visible_content_char(
+    chars: &[char],
+    protected: &[bool],
+    i: usize,
+    allowed: Option<&HashSet<char>>,
+) -> bool {
+    let ch = chars[i];
+    if !zh_is_any_punct(ch) || allowed.map_or(false, |set| set.contains(&ch)) {
+        return true;
+    }
+    zh_is_pause_punct(ch) && is_zh_digit_protected_punct(chars, protected, i, ch)
+}
+
+fn zh_has_visible_text_before(
+    chars: &[char],
+    protected: &[bool],
+    i: usize,
+    allowed: Option<&HashSet<char>>,
+) -> bool {
     let mut j = i;
     while j > 0 {
         j -= 1;
-        if protected[j] {
+        if protected[j] || chars[j].is_whitespace() {
             continue;
         }
-        if !chars[j].is_whitespace() {
+        if zh_is_visible_content_char(chars, protected, j, allowed) {
             return true;
         }
     }
     false
 }
 
-fn zh_has_visible_text_after(chars: &[char], protected: &[bool], i: usize) -> bool {
+fn zh_has_visible_text_after(
+    chars: &[char],
+    protected: &[bool],
+    i: usize,
+    allowed: Option<&HashSet<char>>,
+) -> bool {
     let mut j = i + 1;
     while j < chars.len() {
-        if !protected[j] && !chars[j].is_whitespace() {
+        if !protected[j]
+            && !chars[j].is_whitespace()
+            && zh_is_visible_content_char(chars, protected, j, allowed)
+        {
             return true;
         }
         j += 1;
@@ -2067,17 +2093,29 @@ fn zh_has_visible_text_after(chars: &[char], protected: &[bool], i: usize) -> bo
 fn zh_is_pause_punct(ch: char) -> bool {
     matches!(
         ch,
-        '，' | ',' | '、' | '；' | ';' | '：' | ':' | '。' | '.' | '—' | '–' | '…' | '⋯'
+        '，' | ','
+            | '、'
+            | '；'
+            | ';'
+            | '：'
+            | ':'
+            | '。'
+            | '.'
+            | '？'
+            | '?'
+            | '！'
+            | '!'
+            | '—'
+            | '–'
+            | '…'
+            | '⋯'
     )
 }
 
 fn zh_is_removed_punct(ch: char) -> bool {
     matches!(
         ch,
-        '？' | '！'
-            | '?'
-            | '!'
-            | '《'
+        '《'
             | '》'
             | '〈'
             | '〉'
@@ -2213,8 +2251,8 @@ fn zh_strip_all_line(chars: &[char], protected: &[bool]) -> String {
         if zh_is_pause_punct(ch) {
             if is_zh_digit_protected_punct(chars, protected, i, ch) {
                 out.push(ch);
-            } else if zh_has_visible_text_before(chars, protected, i)
-                && zh_has_visible_text_after(chars, protected, i)
+            } else if zh_has_visible_text_before(chars, protected, i, None)
+                && zh_has_visible_text_after(chars, protected, i, None)
             {
                 out.push(' ');
             }
@@ -2253,8 +2291,8 @@ fn zh_keep_only_line(
             continue;
         }
         if zh_is_pause_punct(ch)
-            && zh_has_visible_text_before(chars, protected, i)
-            && zh_has_visible_text_after(chars, protected, i)
+            && zh_has_visible_text_before(chars, protected, i, Some(allowed))
+            && zh_has_visible_text_after(chars, protected, i, Some(allowed))
         {
             out_chars.push(' ');
             out_protected.push(false);
@@ -4100,7 +4138,38 @@ Let's go...
         };
         assert_eq!(
             apply_zh_punctuation_rule("你好，世界。真的吗？太好了！", &rule),
-            "你好 世界 真的吗太好了"
+            "你好 世界 真的吗 太好了"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("喂，布莱恩！“别慌。”", &rule),
+            "喂 布莱恩 别慌"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你知道吗？快点。", &rule),
+            "你知道吗 快点"
+        );
+        assert_eq!(apply_zh_punctuation_rule("“喂！”", &rule), "喂");
+        assert_eq!(apply_zh_punctuation_rule("你好？！世界", &rule), "你好 世界");
+        assert_eq!(apply_zh_punctuation_rule("你好！", &rule), "你好");
+        assert_eq!(
+            apply_zh_punctuation_rule("喂,布莱恩!\"别慌.\"", &rule),
+            "喂 布莱恩 别慌"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你知道吗?快点.", &rule),
+            "你知道吗 快点"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("<i>“喂！”</i>", &rule),
+            "<i>喂</i>"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("<i>“喂，布莱恩！”“别慌。”</i>", &rule),
+            "<i>喂 布莱恩 别慌</i>"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("<i>“！喂”</i>", &rule),
+            "<i>喂</i>"
         );
         assert_eq!(
             apply_zh_punctuation_rule("你好,世界;再见:好的", &rule),
@@ -4135,6 +4204,22 @@ Let's go...
             "你好 世界书"
         );
         assert_eq!(apply_zh_punctuation_rule("你好，", &full), "你好");
+        let excluded_marks = ZhPunctuationRule {
+            mode: PunctuationMode::KeepOnly,
+            keep_chars: Some("，".to_string()),
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("你好？世界！", &excluded_marks),
+            "你好 世界"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好？", &excluded_marks),
+            "你好"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("{\\i1}（快点?）{\\i0}", &excluded_marks),
+            "{\\i1}快点{\\i0}"
+        );
         let protected_only = ZhPunctuationRule {
             mode: PunctuationMode::KeepOnly,
             keep_chars: Some("？！".to_string()),

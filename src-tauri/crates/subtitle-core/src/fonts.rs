@@ -867,11 +867,20 @@ pub fn list_fonts_from_dirs(builtin_dir: &Path, custom_dirs: &[&Path]) -> Server
             .then_with(|| a.file.cmp(&b.file))
     });
 
+    let builtin_count = fonts
+        .iter()
+        .filter(|font| font.source == FontSource::Builtin)
+        .count();
+    let custom_count = fonts
+        .iter()
+        .filter(|font| font.source == FontSource::Custom)
+        .count();
+
     ServerFontCatalog {
         fonts,
         dirs: ServerFontDirCounts {
-            builtin_count: builtin_fonts.len(),
-            custom_count: custom_fonts.len(),
+            builtin_count,
+            custom_count,
         },
     }
 }
@@ -883,7 +892,9 @@ pub fn list_fonts(builtin_dir: &Path, custom_dir: &Path) -> ServerFontCatalog {
 
 /// 按当前 [`AppPaths`] 扫描字体目录（标准模式同时扫描用户目录与安装目录）。
 pub fn list_app_fonts(paths: &AppPaths) -> ServerFontCatalog {
-    list_fonts_from_dirs(&paths.builtin_fonts_dir, &paths.custom_font_dirs())
+    let custom_dirs = paths.custom_font_dirs();
+    let custom_dir_refs: Vec<&Path> = custom_dirs.iter().map(PathBuf::as_path).collect();
+    list_fonts_from_dirs(&paths.builtin_fonts_dir, &custom_dir_refs)
 }
 
 /// 按优先级在给定自定义字体目录集合中解析字体路径。
@@ -911,7 +922,9 @@ fn resolve_custom_font_path_in_dirs(
 
 /// 按优先级在全部自定义字体目录中解析字体路径。
 fn resolve_custom_font_path(paths: &AppPaths, file_name: &str) -> Result<PathBuf, FontFileError> {
-    resolve_custom_font_path_in_dirs(&paths.custom_font_dirs(), file_name).map_err(Into::into)
+    let custom_dirs = paths.custom_font_dirs();
+    let custom_dir_refs: Vec<&Path> = custom_dirs.iter().map(PathBuf::as_path).collect();
+    resolve_custom_font_path_in_dirs(&custom_dir_refs, file_name).map_err(Into::into)
 }
 
 /// 读取字体字节：严格校验来源、扩展名、目录归属，并限制单文件 ≤ 50MB。
@@ -1591,10 +1604,90 @@ mod tests {
         .unwrap();
 
         let catalog = list_fonts(builtin.path(), custom.path());
-        assert_eq!(catalog.dirs.builtin_count, 1);
+        assert_eq!(catalog.dirs.builtin_count, 0);
         assert_eq!(catalog.dirs.custom_count, 1);
         assert_eq!(catalog.fonts.len(), 1);
         assert_eq!(catalog.fonts[0].source, FontSource::Custom);
+    }
+
+    #[test]
+    fn dual_custom_dirs_dedup_same_family_fonts_and_report_deduped_counts() {
+        let builtin = tempfile::tempdir().unwrap();
+        let high = tempfile::tempdir().unwrap();
+        let low = tempfile::tempdir().unwrap();
+        let repo = repo_fonts_dir();
+
+        // 内置目录：Roboto 与自定义同家族（应被自定义遮蔽），另有独立家族。
+        std::fs::copy(
+            repo.join("Roboto-Medium.ttf"),
+            builtin.path().join("BuiltinRoboto.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo.join("RobotoCondensed-Regular.ttf"),
+            builtin.path().join("BuiltinCondensed.ttf"),
+        )
+        .unwrap();
+
+        // 高优先级自定义目录：Shared.ttf 与 UserNoto.ttf。
+        std::fs::copy(
+            repo.join("Roboto-Medium.ttf"),
+            high.path().join("Shared.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo.join("NotoSansSC-Medium.ttf"),
+            high.path().join("UserNoto.ttf"),
+        )
+        .unwrap();
+
+        // 低优先级自定义目录：同名文件 Shared.ttf + 同 OpenType family 不同文件名 InstallNoto.ttf。
+        std::fs::copy(
+            repo.join("Roboto-Medium.ttf"),
+            low.path().join("Shared.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo.join("NotoSansSC-Medium.ttf"),
+            low.path().join("InstallNoto.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_fonts_from_dirs(builtin.path(), &[high.path(), low.path()]);
+        assert_eq!(catalog.fonts.len(), 3);
+        assert_eq!(catalog.dirs.custom_count, 2);
+        assert_eq!(catalog.dirs.builtin_count, 1);
+        assert_eq!(
+            catalog.dirs.custom_count,
+            catalog
+                .fonts
+                .iter()
+                .filter(|font| font.source == FontSource::Custom)
+                .count()
+        );
+        assert_eq!(
+            catalog.dirs.builtin_count + catalog.dirs.custom_count,
+            catalog.fonts.len()
+        );
+        let roboto = catalog
+            .fonts
+            .iter()
+            .find(|font| font.family == "Roboto")
+            .expect("roboto listed");
+        assert_eq!(roboto.source, FontSource::Custom);
+        assert_eq!(roboto.file, "Shared.ttf");
+        let noto = catalog
+            .fonts
+            .iter()
+            .find(|font| font.family == "Noto Sans SC")
+            .expect("noto listed");
+        assert_eq!(noto.source, FontSource::Custom);
+        assert_eq!(noto.file, "UserNoto.ttf");
+        assert!(catalog
+            .fonts
+            .iter()
+            .any(|font| font.file == "BuiltinCondensed.ttf"
+                && font.source == FontSource::Builtin));
     }
 
     #[test]
@@ -1721,8 +1814,10 @@ mod tests {
         .unwrap();
 
         let catalog = list_app_fonts(&paths);
-        // 唯一自定义文件：Shared.ttf + UserNoto.ttf + InstallNoto.ttf（同名安装文件已去重）。
-        assert_eq!(catalog.dirs.custom_count, 3);
+        // 去重后自定义条目：Shared.ttf（Roboto）+ UserNoto.ttf（Noto），
+        // 安装目录的同名文件与同家族 InstallNoto.ttf 均被遮蔽。
+        assert_eq!(catalog.dirs.custom_count, 2);
+        assert_eq!(catalog.dirs.builtin_count, 0);
         assert_eq!(catalog.fonts.len(), 2);
         let shared = catalog
             .fonts

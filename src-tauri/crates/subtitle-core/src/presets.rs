@@ -121,8 +121,6 @@ pub const BUILTIN_ASS_STYLE_PRESET_ORDER: &[&str] = &[
     "cinematic",
     "large",
     "box",
-    "cinema_4k_harmony",
-    "cinema_1080p_harmony",
 ];
 
 /// 内置 ASS 样式预设的中文展示名（与前端 UI 标签一致）。
@@ -132,8 +130,6 @@ pub fn builtin_ass_style_preset_display_name(id: &str) -> Option<&'static str> {
         "cinematic" => Some("电影感"),
         "large" => Some("大字号"),
         "box" => Some("底框"),
-        "cinema_4k_harmony" => Some("4K 影院双语（鸿蒙）"),
-        "cinema_1080p_harmony" => Some("1080p 影院双语（鸿蒙）"),
         _ => None,
     }
 }
@@ -278,17 +274,11 @@ mod tests {
             .keys()
             .map(String::as_str)
             .collect();
-        assert_eq!(
-            ass_ids,
-            vec![
-                "box",
-                "cinema_1080p_harmony",
-                "cinema_4k_harmony",
-                "cinematic",
-                "default",
-                "large",
-            ]
-        );
+        assert_eq!(ass_ids, vec!["box", "cinematic", "default", "large"]);
+        assert!(!catalog.ass_style_presets.contains_key("cinema_4k_harmony"));
+        assert!(!catalog
+            .ass_style_presets
+            .contains_key("cinema_1080p_harmony"));
 
         let prompt_ids: Vec<&str> = builtin_translation_prompt_presets()
             .iter()
@@ -345,64 +335,64 @@ mod tests {
         assert_eq!(boxed.zh.shadow, 0.0);
         assert_eq!(boxed.other.font_size, 18.0);
 
-        let harmony_4k =
-            find_ass_style_preset("cinema_4k_harmony").expect("4k harmony preset");
-        assert_eq!(harmony_4k.align, 2);
-        assert_eq!(harmony_4k.margin_v, 42);
-        assert_eq!(harmony_4k.primary_margin_v, Some(120));
-        assert_eq!(harmony_4k.secondary_margin_v, Some(42));
-        assert_eq!(harmony_4k.margin_l, 120);
-        assert_eq!(harmony_4k.margin_r, 120);
-        assert_eq!(harmony_4k.gap, 12);
-        assert_eq!(harmony_4k.res_x, 3840);
-        assert_eq!(harmony_4k.res_y, 2160);
-        assert_eq!(harmony_4k.encoding, 1);
-        assert_eq!(harmony_4k.bilingual_separate_layers, Some(true));
-        assert_eq!(harmony_4k.zh.font, "HarmonyOS Sans SC");
-        assert_eq!(harmony_4k.zh.font_size, 156.0);
-        assert_eq!(harmony_4k.zh.scale_x, 88.0);
-        assert_eq!(harmony_4k.zh.color, "#DCDCDC");
-        assert_eq!(harmony_4k.zh.outline_width, 3.0);
-        assert_eq!(harmony_4k.zh.shadow, 1.5);
-        assert_eq!(harmony_4k.other.font, "Open Sans SemiCondensed");
-        assert_eq!(harmony_4k.other.font_size, 96.0);
-        assert_eq!(harmony_4k.other.scale_x, 96.0);
-        assert_eq!(harmony_4k.other.color, "#DFC994");
-        assert_eq!(harmony_4k.other.outline_width, 2.6);
-        assert_eq!(harmony_4k.other.shadow, 1.2);
+        // 已移除的两套鸿蒙内置预设不再可按 id 或中文名查找。
+        for legacy in [
+            "cinema_4k_harmony",
+            "cinema_1080p_harmony",
+            "4K 影院双语（鸿蒙）",
+            "1080p 影院双语（鸿蒙）",
+        ] {
+            assert!(find_ass_style_preset(legacy).is_none(), "{legacy}");
+            assert!(!is_builtin_ass_style_preset_id(legacy));
+            assert!(!is_builtin_ass_style_preset_name(legacy));
+        }
 
-        let harmony_1080 =
-            find_ass_style_preset("4K 影院双语（鸿蒙）").expect("4k harmony by chinese name");
-        assert_eq!(harmony_1080.res_x, 3840);
-        let harmony_1080 =
-            find_ass_style_preset("cinema_1080p_harmony").expect("1080p harmony preset");
-        assert_eq!(harmony_1080.align, 2);
-        assert_eq!(harmony_1080.margin_v, 21);
-        assert_eq!(harmony_1080.primary_margin_v, Some(60));
-        assert_eq!(harmony_1080.secondary_margin_v, Some(21));
-        assert_eq!(harmony_1080.margin_l, 60);
-        assert_eq!(harmony_1080.margin_r, 60);
-        assert_eq!(harmony_1080.gap, 6);
-        assert_eq!(harmony_1080.res_x, 1920);
-        assert_eq!(harmony_1080.res_y, 1080);
-        assert_eq!(harmony_1080.bilingual_separate_layers, Some(true));
-        assert_eq!(harmony_1080.zh.font, "HarmonyOS Sans SC");
-        assert_eq!(harmony_1080.zh.font_size, 78.0);
-        assert_eq!(harmony_1080.zh.scale_x, 88.0);
-        assert_eq!(harmony_1080.zh.outline_width, 1.8);
-        assert_eq!(harmony_1080.zh.shadow, 0.8);
-        assert_eq!(harmony_1080.other.font, "Open Sans SemiCondensed");
-        assert_eq!(harmony_1080.other.font_size, 48.0);
-        assert_eq!(harmony_1080.other.scale_x, 96.0);
-        assert_eq!(harmony_1080.other.outline_width, 1.5);
-        assert_eq!(harmony_1080.other.shadow, 0.6);
+        // 可选字段（primaryMarginV / secondaryMarginV / autoFitLongLine /
+        // bilingualSeparateLayers）仍可通过反序列化自定义预设表达。
+        let synthetic: AssStylePreset = serde_json::from_str(
+            r##"{
+                "align": 2,
+                "marginV": 42,
+                "primaryMarginV": 120,
+                "secondaryMarginV": 42,
+                "marginL": 120,
+                "marginR": 120,
+                "gap": 12,
+                "resX": 3840,
+                "resY": 2160,
+                "encoding": 1,
+                "autoFitLongLine": true,
+                "bilingualSeparateLayers": false,
+                "zh": {
+                    "font": "Noto Sans SC",
+                    "fontSize": 156,
+                    "scaleX": 88,
+                    "color": "#DCDCDC",
+                    "outlineColor": "#000000",
+                    "outlineWidth": 3.0,
+                    "shadow": 1.5,
+                    "bold": false,
+                    "italic": false
+                },
+                "other": {
+                    "font": "Roboto",
+                    "fontSize": 96,
+                    "scaleX": 96,
+                    "color": "#DFC994",
+                    "outlineColor": "#000000",
+                    "outlineWidth": 2.6,
+                    "shadow": 1.2,
+                    "bold": false,
+                    "italic": false
+                }
+            }"##,
+        )
+        .expect("synthetic preset deserializes");
+        assert_eq!(synthetic.primary_margin_v, Some(120));
+        assert_eq!(synthetic.secondary_margin_v, Some(42));
+        assert_eq!(synthetic.auto_fit_long_line, Some(true));
+        assert_eq!(synthetic.bilingual_separate_layers, Some(false));
 
-        assert_eq!(
-            find_ass_style_preset("1080p 影院双语（鸿蒙）")
-                .expect("1080p harmony by chinese name")
-                .res_y,
-            1080
-        );
         assert_eq!(find_ass_style_preset("默认").unwrap().res_x, 384);
         assert_eq!(find_ass_style_preset("电影感").unwrap().margin_v, 30);
         assert_eq!(find_ass_style_preset("底框").unwrap().zh.shadow, 0.0);
@@ -415,14 +405,7 @@ mod tests {
     fn builtin_ass_style_preset_helpers_are_consistent() {
         assert_eq!(
             BUILTIN_ASS_STYLE_PRESET_ORDER,
-            &[
-                "default",
-                "cinematic",
-                "large",
-                "box",
-                "cinema_4k_harmony",
-                "cinema_1080p_harmony",
-            ]
+            &["default", "cinematic", "large", "box"]
         );
         for (index, id) in BUILTIN_ASS_STYLE_PRESET_ORDER.iter().enumerate() {
             let display = builtin_ass_style_preset_display_name(id)
@@ -518,38 +501,68 @@ mod tests {
         assert_eq!(boxed_options.secondary_margin_v, None);
         assert!(!boxed_options.auto_fit_long_line);
 
-        let harmony_4k = find_ass_style_preset("cinema_4k_harmony").expect("4k harmony");
-        let harmony_4k_options = harmony_4k.to_srt_to_ass_options();
-        assert_eq!(harmony_4k_options.play_res_x, 3840);
-        assert_eq!(harmony_4k_options.play_res_y, 2160);
-        assert_eq!(harmony_4k_options.primary_scale_x, 88.0);
-        assert_eq!(harmony_4k_options.secondary_scale_x, Some(96.0));
-        assert_eq!(harmony_4k_options.primary_margin_v, Some(120));
-        assert_eq!(harmony_4k_options.secondary_margin_v, Some(42));
-        assert_eq!(harmony_4k_options.margin_v, 42);
-        assert_eq!(harmony_4k_options.margin_l, 120);
-        assert_eq!(harmony_4k_options.margin_r, 120);
-        assert!(harmony_4k_options.bilingual_split);
-        assert!(!harmony_4k_options.auto_fit_long_line);
+        // 合成 4K 预设验证主/次 MarginV 精确覆盖与双语拆分层可选字段映射。
+        let synthetic_4k = AssStylePreset {
+            name: None,
+            align: 2,
+            margin_v: 42,
+            primary_margin_v: Some(120),
+            secondary_margin_v: Some(42),
+            margin_l: 120,
+            margin_r: 120,
+            gap: 12,
+            res_x: 3840,
+            res_y: 2160,
+            encoding: 1,
+            auto_fit_long_line: Some(false),
+            bilingual_separate_layers: Some(true),
+            zh: AssLineStyle {
+                font: "Noto Sans SC".to_string(),
+                font_size: 156.0,
+                scale_x: 88.0,
+                color: "#DCDCDC".to_string(),
+                outline_color: "#000000".to_string(),
+                outline_width: 3.0,
+                shadow: 1.5,
+                bold: false,
+                italic: false,
+            },
+            other: AssLineStyle {
+                font: "Roboto".to_string(),
+                font_size: 96.0,
+                scale_x: 96.0,
+                color: "#DFC994".to_string(),
+                outline_color: "#000000".to_string(),
+                outline_width: 2.6,
+                shadow: 1.2,
+                bold: false,
+                italic: false,
+            },
+        };
+        let synthetic_4k_options = synthetic_4k.to_srt_to_ass_options();
+        assert_eq!(synthetic_4k_options.play_res_x, 3840);
+        assert_eq!(synthetic_4k_options.play_res_y, 2160);
+        assert_eq!(synthetic_4k_options.primary_scale_x, 88.0);
+        assert_eq!(synthetic_4k_options.secondary_scale_x, Some(96.0));
+        assert_eq!(synthetic_4k_options.primary_margin_v, Some(120));
+        assert_eq!(synthetic_4k_options.secondary_margin_v, Some(42));
+        assert_eq!(synthetic_4k_options.margin_v, 42);
+        assert_eq!(synthetic_4k_options.margin_l, 120);
+        assert_eq!(synthetic_4k_options.margin_r, 120);
+        assert!(synthetic_4k_options.bilingual_split);
+        assert!(!synthetic_4k_options.auto_fit_long_line);
 
-        let harmony_1080 = find_ass_style_preset("cinema_1080p_harmony").expect("1080p harmony");
-        let harmony_1080_options = harmony_1080.to_srt_to_ass_options();
-        assert_eq!(harmony_1080_options.primary_margin_v, Some(60));
-        assert_eq!(harmony_1080_options.secondary_margin_v, Some(21));
-        assert_eq!(harmony_1080_options.primary_scale_x, 88.0);
-        assert_eq!(harmony_1080_options.secondary_scale_x, Some(96.0));
-
-        let mut auto_fit = harmony_1080.clone();
+        let mut auto_fit = synthetic_4k.clone();
         auto_fit.auto_fit_long_line = Some(true);
         assert!(auto_fit.to_srt_to_ass_options().auto_fit_long_line);
 
-        // 4K 影院预设应直接生成 120/42 的精确 MarginV，而非被默认公式覆盖。
-        let harmony_ass = srt_to_ass(
+        // 精确 MarginV 覆盖应直接生成 120/42，而非被默认公式覆盖。
+        let synthetic_ass = srt_to_ass(
             "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n",
-            &harmony_4k_options,
+            &synthetic_4k_options,
         );
-        let default_columns = style_columns(&harmony_ass.ass, "Default");
-        let secondary_columns = style_columns(&harmony_ass.ass, "Secondary");
+        let default_columns = style_columns(&synthetic_ass.ass, "Default");
+        let secondary_columns = style_columns(&synthetic_ass.ass, "Secondary");
         assert_eq!(default_columns[21], "120");
         assert_eq!(secondary_columns[21], "42");
 

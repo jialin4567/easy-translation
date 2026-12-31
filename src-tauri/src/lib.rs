@@ -19,7 +19,9 @@ use subtitle_core::mcp::{
     NetworkInterfaceDto,
 };
 use subtitle_core::media::{MediaCapabilities, MediaServer};
-use subtitle_core::paths::{AppPaths, AppPathsInput};
+use subtitle_core::paths::{
+    display_path_without_verbatim, AppPaths, AppPathsInput, CustomFontsDirSnapshot,
+};
 use subtitle_core::pgs::{
     CreatePgsJobRequest, PgsApiError, PgsCancelResult, PgsCapabilities, PgsFontCheckResult,
     PgsJobManager, PgsJobSnapshot, SupReadResult,
@@ -246,38 +248,96 @@ pub struct AppInfo {
     pub data_dir: String,
     pub custom_fonts_dir: String,
     pub custom_fonts_dirs: Vec<String>,
+    pub default_custom_fonts_dir: String,
+    pub custom_fonts_dir_overridden: bool,
     pub builtin_fonts_dir: String,
     pub pgs_tmp_dir: String,
     pub webview_data_dir: Option<String>,
 }
 
-#[tauri::command]
-fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
-    let paths = &state.paths;
+fn build_app_info(app: &AppHandle, paths: &AppPaths) -> AppInfo {
+    let fonts_snapshot = paths.custom_fonts_dir_snapshot();
     AppInfo {
         product_name: "字幕大师".to_string(),
         version: app.package_info().version.to_string(),
         portable: paths.portable,
         data_dir: display(&paths.data_dir),
-        custom_fonts_dir: display(&paths.custom_fonts_dir),
-        custom_fonts_dirs: paths
-            .custom_font_dirs()
-            .into_iter()
-            .map(display)
+        custom_fonts_dir: display_path_without_verbatim(&fonts_snapshot.effective_dir),
+        custom_fonts_dirs: fonts_snapshot
+            .scan_dirs
+            .iter()
+            .map(|path| display_path_without_verbatim(path))
             .collect(),
+        default_custom_fonts_dir: display_path_without_verbatim(&fonts_snapshot.default_dir),
+        custom_fonts_dir_overridden: fonts_snapshot.overridden,
         builtin_fonts_dir: display(&paths.builtin_fonts_dir),
         pgs_tmp_dir: display(&paths.pgs_tmp_dir),
         webview_data_dir: paths.webview_data_dir.as_ref().map(|path| display(path)),
     }
 }
 
+/// 基于已获取的配置快照准备自定义字体目录；绝不在持有锁时做目录 I/O 或调用 opener。
+fn prepare_custom_fonts_dir_for_open(
+    snapshot: &CustomFontsDirSnapshot,
+) -> Result<PathBuf, String> {
+    if snapshot.overridden {
+        if !snapshot.effective_dir.is_dir() {
+            return Err(format!(
+                "自定义字体目录不存在或不是文件夹：{}",
+                display(&snapshot.effective_dir)
+            ));
+        }
+    } else {
+        std::fs::create_dir_all(&snapshot.effective_dir).map_err(|error| error.to_string())?;
+    }
+    Ok(snapshot.effective_dir.clone())
+}
+
+#[tauri::command]
+fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
+    build_app_info(&app, &state.paths)
+}
+
 #[tauri::command]
 fn open_custom_fonts_dir(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let dir = state.paths.custom_fonts_dir.clone();
-    std::fs::create_dir_all(&dir).map_err(|error| error.to_string())?;
+    let snapshot = state.paths.custom_fonts_dir_snapshot();
+    let dir = prepare_custom_fonts_dir_for_open(&snapshot)?;
     app.opener()
         .open_path(display(&dir), None::<&str>)
         .map_err(|error| error.to_string())
+}
+
+#[tauri::command]
+async fn set_custom_fonts_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<AppInfo, String> {
+    let paths = state.paths.clone();
+    let info_paths = paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        paths
+            .set_custom_fonts_dir_override(Some(&path))
+            .map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(build_app_info(&app, &info_paths))
+}
+
+#[tauri::command]
+async fn reset_custom_fonts_dir(
+    app: AppHandle,
+    state: State<'_, AppState>,
+) -> Result<AppInfo, String> {
+    let paths = state.paths.clone();
+    let info_paths = paths.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        paths.set_custom_fonts_dir_override(None).map(|_| ())
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    Ok(build_app_info(&app, &info_paths))
 }
 
 #[tauri::command]
@@ -534,6 +594,7 @@ pub fn run() {
         .setup(|app| {
             let paths = resolve_app_paths(app)?;
             paths.ensure_runtime_dirs()?;
+            paths.load_custom_fonts_dir_override();
             let exe_dir = std::env::current_exe()?
                 .parent()
                 .map(std::path::Path::to_path_buf)
@@ -606,6 +667,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             app_info,
             open_custom_fonts_dir,
+            set_custom_fonts_dir,
+            reset_custom_fonts_dir,
             list_fonts,
             read_font_file,
             llm_request,
@@ -1244,5 +1307,44 @@ mod tests {
         pgs.set_font_dir_hooks_for_test(None, None);
         watchdog_done.store(true, Ordering::SeqCst);
         let _ = watchdog.join();
+    }
+
+    #[test]
+    fn open_custom_fonts_dir_preparation_respects_snapshot_after_concurrent_reset() {
+        let root = TestDir::new();
+        let paths = AppPaths::portable(root.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let override_dir = root.path().join("override-fonts");
+        std::fs::create_dir_all(&override_dir).unwrap();
+        paths
+            .set_custom_fonts_dir_override(Some(override_dir.to_str().unwrap()))
+            .expect("set override");
+        std::fs::remove_dir_all(&override_dir).unwrap();
+
+        // 获取快照时仍指向 override_dir（已删除），随后并发重置为默认目录。
+        let snapshot = paths.custom_fonts_dir_snapshot();
+        assert!(snapshot.overridden);
+        assert_eq!(snapshot.effective_dir, override_dir);
+        paths
+            .set_custom_fonts_dir_override(None)
+            .expect("reset override");
+
+        let error = prepare_custom_fonts_dir_for_open(&snapshot)
+            .expect_err("已删除的覆盖目录不得被重新创建");
+        assert!(error.contains("自定义字体目录不存在或不是文件夹"), "{error}");
+        assert!(
+            !override_dir.exists(),
+            "基于旧快照准备目录时绝不能创建幻影覆盖目录"
+        );
+
+        // 未覆盖时允许创建默认目录。
+        let default_dir = paths.custom_fonts_dir.clone();
+        std::fs::remove_dir_all(&default_dir).unwrap();
+        let default_snapshot = paths.custom_fonts_dir_snapshot();
+        assert!(!default_snapshot.overridden);
+        let prepared = prepare_custom_fonts_dir_for_open(&default_snapshot)
+            .expect("默认目录应自动创建");
+        assert_eq!(prepared, default_dir);
+        assert!(default_dir.is_dir());
     }
 }

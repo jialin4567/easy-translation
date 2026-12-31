@@ -12,6 +12,17 @@ export interface ServerFontCatalogResponse {
 let cachedCatalog: ServerFontCatalogResponse | null = null;
 let inflightCatalog: Promise<ServerFontCatalogResponse> | null = null;
 let catalogGeneration = 0;
+const catalogInvalidationListeners = new Set<() => void>();
+
+function notifyCatalogInvalidation(): void {
+  for (const listener of [...catalogInvalidationListeners]) {
+    try {
+      listener();
+    } catch {
+      // 单个监听器异常不应影响其余消费者
+    }
+  }
+}
 
 function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
@@ -122,6 +133,26 @@ export async function fetchServerFonts(force = false): Promise<ServerFontCatalog
 
 export function getCachedServerFonts(): ServerFontCatalogResponse | null {
   return cachedCatalog;
+}
+
+export function getServerFontCatalogGeneration(): number {
+  return catalogGeneration;
+}
+
+/** 订阅服务器字体清单失效事件；取消订阅时返回清理函数。 */
+export function subscribeServerFontCatalogInvalidation(listener: () => void): () => void {
+  catalogInvalidationListeners.add(listener);
+  return () => {
+    catalogInvalidationListeners.delete(listener);
+  };
+}
+
+/** 清除服务器字体清单缓存并递增 generation，使在途旧请求无法回填缓存。 */
+export function clearServerFontCatalogCache(): void {
+  catalogGeneration += 1;
+  cachedCatalog = null;
+  inflightCatalog = null;
+  notifyCatalogInvalidation();
 }
 
 export async function refreshServerFonts(): Promise<ServerFontCatalogResponse> {

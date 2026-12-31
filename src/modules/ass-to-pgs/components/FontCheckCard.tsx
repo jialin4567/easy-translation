@@ -1,9 +1,15 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { copyTextToClipboard } from '@/lib/clipboard';
-import { openCustomFontsDir } from '@/lib/tauri';
+import {
+  openCustomFontsDir,
+  pickCustomFontsDir,
+  resetCustomFontsDir,
+  setCustomFontsDir,
+} from '@/lib/tauri';
 import { useAppInfo } from '@/lib/useAppInfo';
+import { clearServerFontCatalogCache } from '@/modules/ass-converter/fontLoader';
 import type { PgsFontCheckResult } from '../lib/api';
 import type { FontCheckSource, FontCheckStatus } from '../hooks/useFontCheck';
 
@@ -53,11 +59,26 @@ export function FontCheckCard({
   ignoreConfirmed,
   onIgnoreConfirmedChange,
 }: FontCheckCardProps) {
-  const { fontDirs: customFontDirs, isTauri, loading: appInfoLoading } = useAppInfo();
+  const {
+    fontDirs: customFontDirs,
+    isCustomFontsDirOverridden,
+    defaultCustomFontsDir,
+    updateAppInfo,
+    isTauri,
+    loading: appInfoLoading,
+  } = useAppInfo();
   const [copiedPath, setCopiedPath] = useState<string | null>(null);
-  const [openingFontsDir, setOpeningFontsDir] = useState(false);
+  const [fontDirAction, setFontDirAction] = useState<'open' | 'change' | 'reset' | null>(null);
   const [openFontsDirError, setOpenFontsDirError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
   const missing = result?.missing ?? [];
+
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const handleCopyPath = (path: string) => {
     void copyTextToClipboard(path).then((ok) => {
@@ -70,14 +91,68 @@ export function FontCheckCard({
   };
 
   const handleOpenFontsDir = () => {
-    if (!isTauri) return;
-    setOpeningFontsDir(true);
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('open');
     setOpenFontsDirError(null);
     void openCustomFontsDir()
       .catch((error: unknown) => {
-        setOpenFontsDirError(error instanceof Error ? error.message : String(error));
+        if (!mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setOpenFontsDirError(`打开字体目录失败：${message}`);
       })
-      .finally(() => setOpeningFontsDir(false));
+      .finally(() => {
+        if (mountedRef.current) {
+          setFontDirAction((current) => (current === 'open' ? null : current));
+        }
+      });
+  };
+
+  const handleChangeFontsDir = () => {
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('change');
+    setOpenFontsDirError(null);
+    void (async () => {
+      try {
+        const selected = await pickCustomFontsDir(customFontDirs[0]);
+        if (selected === null) return;
+        const nextInfo = await setCustomFontsDir(selected);
+        clearServerFontCatalogCache();
+        updateAppInfo(nextInfo);
+        if (!mountedRef.current) return;
+        onRecheck();
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setOpenFontsDirError(`更改字体目录失败：${message}`);
+      } finally {
+        if (mountedRef.current) {
+          setFontDirAction((current) => (current === 'change' ? null : current));
+        }
+      }
+    })();
+  };
+
+  const handleResetFontsDir = () => {
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('reset');
+    setOpenFontsDirError(null);
+    void (async () => {
+      try {
+        const nextInfo = await resetCustomFontsDir();
+        clearServerFontCatalogCache();
+        updateAppInfo(nextInfo);
+        if (!mountedRef.current) return;
+        onRecheck();
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        setOpenFontsDirError(`恢复默认字体目录失败：${message}`);
+      } finally {
+        if (mountedRef.current) {
+          setFontDirAction((current) => (current === 'reset' ? null : current));
+        }
+      }
+    })();
   };
   const matched = result?.matched ?? [];
   const customFonts = (result?.availableFonts ?? []).filter((font) => font.source === 'custom');
@@ -106,7 +181,7 @@ export function FontCheckCard({
             </span>
           )}
         </h2>
-        <div className="flex items-center gap-1.5">
+        <div className="flex flex-wrap items-center gap-1.5">
           <button
             type="button"
             onClick={onRecheck}
@@ -124,21 +199,47 @@ export function FontCheckCard({
             {rescanning ? '扫描中…' : '重新扫描字体'}
           </button>
           {isTauri && (
-            <button
-              type="button"
-              onClick={handleOpenFontsDir}
-              disabled={openingFontsDir}
-              className="rounded-md border border-line bg-transparent px-2.5 py-1 text-[0.72rem] font-semibold text-fg-dim transition-colors enabled:hover:border-accent/60 enabled:hover:text-accent disabled:opacity-50"
-            >
-              {openingFontsDir ? '打开中…' : '打开字体目录'}
-            </button>
+            <>
+              <button
+                type="button"
+                onClick={handleOpenFontsDir}
+                disabled={fontDirAction !== null}
+                className="rounded-md border border-line bg-transparent px-2.5 py-1 text-[0.72rem] font-semibold text-fg-dim transition-colors enabled:hover:border-accent/60 enabled:hover:text-accent disabled:opacity-50"
+              >
+                {fontDirAction === 'open' ? '打开中…' : '打开字体目录'}
+              </button>
+              <button
+                type="button"
+                title="选择或更改自定义字体目录"
+                onClick={handleChangeFontsDir}
+                disabled={fontDirAction !== null}
+                className="rounded-md border border-line bg-transparent px-2.5 py-1 text-[0.72rem] font-semibold text-fg-dim transition-colors enabled:hover:border-accent/60 enabled:hover:text-accent disabled:opacity-50"
+              >
+                {fontDirAction === 'change' ? '更改中…' : '更改目录'}
+              </button>
+              {isCustomFontsDirOverridden && (
+                <button
+                  type="button"
+                  title={
+                    defaultCustomFontsDir
+                      ? `恢复默认目录：${defaultCustomFontsDir}`
+                      : '恢复默认字体目录'
+                  }
+                  onClick={handleResetFontsDir}
+                  disabled={fontDirAction !== null}
+                  className="rounded-md border border-line bg-transparent px-2.5 py-1 text-[0.72rem] font-semibold text-fg-dim transition-colors enabled:hover:border-accent/60 enabled:hover:text-accent disabled:opacity-50"
+                >
+                  {fontDirAction === 'reset' ? '恢复中…' : '恢复默认'}
+                </button>
+              )}
+            </>
           )}
         </div>
       </div>
 
       {openFontsDirError && (
         <p role="alert" className="mt-2 text-[0.72rem] leading-relaxed text-danger-strong">
-          打开字体目录失败：{openFontsDirError}
+          {openFontsDirError}
         </p>
       )}
 
@@ -338,7 +439,9 @@ export function FontCheckCard({
                         {customFontDirs.map((dir, index) => {
                           const label =
                             index === 0
-                              ? '用户目录（优先）'
+                              ? isCustomFontsDirOverridden
+                                ? '当前自定义目录（优先）'
+                                : '用户目录（优先）'
                               : index === 1
                                 ? '安装目录（兼容）'
                                 : `兼容目录 ${index}`;

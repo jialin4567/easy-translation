@@ -69,13 +69,7 @@ export interface AssConversionConfig {
   lyric: AssLyricConfig;
 }
 
-export type BuiltinAssPresetId =
-  | 'default'
-  | 'cinematic'
-  | 'large'
-  | 'box'
-  | 'cinema_4k_harmony'
-  | 'cinema_1080p_harmony';
+export type BuiltinAssPresetId = 'default' | 'cinematic' | 'large' | 'box';
 
 /** 内置 ASS 样式预设的固定展示顺序（与 Rust `BUILTIN_ASS_STYLE_PRESET_ORDER` 一致）。 */
 export const BUILTIN_ASS_PRESET_IDS: readonly BuiltinAssPresetId[] = [
@@ -83,8 +77,6 @@ export const BUILTIN_ASS_PRESET_IDS: readonly BuiltinAssPresetId[] = [
   'cinematic',
   'large',
   'box',
-  'cinema_4k_harmony',
-  'cinema_1080p_harmony',
 ];
 
 /** 内置 ASS 样式预设的中文展示名（与 Rust `builtin_ass_style_preset_display_name` 一致）。 */
@@ -93,8 +85,6 @@ export const BUILTIN_ASS_PRESET_LABELS: Readonly<Record<BuiltinAssPresetId, stri
   cinematic: '电影感',
   large: '大字号',
   box: '底框',
-  cinema_4k_harmony: '4K 影院双语（鸿蒙）',
-  cinema_1080p_harmony: '1080p 影院双语（鸿蒙）',
 };
 
 /** 内置预设 id、旧版保留别名 `custom` 或任意自定义预设 id。 */
@@ -686,17 +676,37 @@ export function normalizeAssSettings(raw: unknown): AssSettingsSnapshot | null {
 
   const activeBuiltin = resolveBuiltinPresetId(activePreset);
   const activeCustom = customPresets.find((preset) => preset.id === activePreset);
-  // 草稿必须以自身的冻结样式为准，绝不能被同 id 已保存方案的字段污染。
-  const baseStyle = isDraft
-    ? DEFAULT_ASS_STYLE
-    : activeBuiltin
-      ? ASS_PRESETS[activeBuiltin]
-      : activeCustom?.style ?? DEFAULT_ASS_STYLE;
-  const style = mergeStyleConfig(baseStyle, parsed.style);
-  const baseLyric = isDraft
-    ? applyLyricHint(DEFAULT_LYRIC_CONFIG, style)
-    : baseLyricForPreset(activeBuiltin, activeCustom, style);
-  const lyric = mergeLyricConfig(baseLyric, parsed.lyric);
+  const staleActiveReference =
+    !isDraft &&
+    resolvedActive === null &&
+    typeof parsed.activePreset === 'string' &&
+    trimRustWhitespace(parsed.activePreset).length > 0;
+  let style: AssStyleConfig;
+  let lyric: AssLyricConfig;
+  if (staleActiveReference) {
+    // 旧 activePreset 已失效（例如升级后移除的内置预设）：直接从回退目标重建样式与歌词，
+    // 避免继续合并旧预设缓存的 style/lyric 导致 UI 预设名与导出画幅不一致。
+    if (activeCustom) {
+      style = structuredClone(activeCustom.style);
+      lyric = applyLyricHint(DEFAULT_LYRIC_CONFIG, style);
+    } else {
+      const fallback = createDefaultAssConfig(activeBuiltin ?? 'default');
+      style = fallback.style;
+      lyric = fallback.lyric;
+    }
+  } else {
+    // 草稿必须以自身的冻结样式为准，绝不能被同 id 已保存方案的字段污染。
+    const baseStyle = isDraft
+      ? DEFAULT_ASS_STYLE
+      : activeBuiltin
+        ? ASS_PRESETS[activeBuiltin]
+        : activeCustom?.style ?? DEFAULT_ASS_STYLE;
+    style = mergeStyleConfig(baseStyle, parsed.style);
+    const baseLyric = isDraft
+      ? applyLyricHint(DEFAULT_LYRIC_CONFIG, style)
+      : baseLyricForPreset(activeBuiltin, activeCustom, style);
+    lyric = mergeLyricConfig(baseLyric, parsed.lyric);
+  }
 
   const snapshot: AssSettingsSnapshot = {
     activePreset,
@@ -709,15 +719,22 @@ export function normalizeAssSettings(raw: unknown): AssSettingsSnapshot | null {
   return snapshot;
 }
 
-export function loadAssSettingsSnapshot(): AssSettingsSnapshot | null {
+function readPersistedAssSettingsRecord(): Record<string, unknown> | null {
   if (typeof window === 'undefined') return null;
   try {
     const raw = window.localStorage.getItem(ASS_SETTINGS_STORAGE_KEY);
     if (!raw) return null;
-    return normalizeAssSettings(JSON.parse(raw));
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
   } catch {
     return null;
   }
+}
+
+export function loadAssSettingsSnapshot(): AssSettingsSnapshot | null {
+  return normalizeAssSettings(readPersistedAssSettingsRecord());
 }
 
 function dispatchAssPresetsSynced(snapshot: AssSettingsSnapshot): void {
@@ -827,7 +844,17 @@ export function hydrateAssPresetsFromBackend(
 ): AssSettingsSnapshot | null {
   const sanitized = sanitizeCustomPresets(customPresets, { preserveAuthoritative: true });
   const canonicalDefault = resolveDefaultPresetReference(defaultPresetId, sanitized);
-  const existing = loadAssSettingsSnapshot();
+  const rawPersisted = readPersistedAssSettingsRecord();
+  const rawActivePreset = rawPersisted?.activePreset;
+  const rawActivePresetText = typeof rawActivePreset === 'string' ? rawActivePreset : null;
+  const rawActivePresetIsNonEmpty =
+    rawActivePresetText !== null && trimRustWhitespace(rawActivePresetText).length > 0;
+  const rawResolvedActive =
+    rawActivePresetIsNonEmpty && rawActivePresetText !== null
+      ? resolvePresetReference(rawActivePresetText, sanitized)
+      : null;
+  const rawActiveUnresolved = rawActivePresetIsNonEmpty && rawResolvedActive === null;
+  const existing = normalizeAssSettings(rawPersisted);
 
   let snapshot: AssSettingsSnapshot;
   if (existing) {
@@ -845,29 +872,48 @@ export function hydrateAssPresetsFromBackend(
         isDraft: true,
       };
     } else {
-      const existingIsBuiltin = isBuiltinAssPresetId(existing.activePreset);
-      const activeResolved = resolvePresetReference(existing.activePreset, sanitized);
       let activePreset: AssPresetId;
-      if (!existingIsBuiltin && activeResolved === null) {
-        // 当前自定义方案已被后端（如 MCP）删除：回退到默认预设。
+      let style: AssStyleConfig;
+      let lyric: AssLyricConfig;
+      if (rawActiveUnresolved) {
+        // 原始 activePreset 在后端权威预设与内置预设中均不存在（如升级移除的内置预设）：
+        // 落到权威默认预设，并完全重建其样式与歌词，避免保留旧缓存字段。
         activePreset = canonicalDefault ?? 'default';
+        const fallbackCustom = sanitized.find((preset) => preset.id === activePreset);
+        if (fallbackCustom) {
+          style = structuredClone(fallbackCustom.style);
+          lyric = applyLyricHint(DEFAULT_LYRIC_CONFIG, style);
+        } else {
+          const fallbackBuiltin = resolveBuiltinPresetId(activePreset);
+          const fallback = createDefaultAssConfig(fallbackBuiltin ?? 'default');
+          style = structuredClone(fallback.style);
+          lyric = fallback.lyric;
+        }
       } else {
-        activePreset = activeResolved ?? canonicalDefault ?? 'default';
-      }
-      let style = existing.style;
-      let lyric = existing.lyric;
-      const activeCustom = sanitized.find((preset) => preset.id === activePreset);
-      if (activeCustom) {
-        style = structuredClone(activeCustom.style);
-        lyric =
-          activePreset === existing.activePreset
-            ? applyLyricHint(existing.lyric, style)
-            : applyLyricHint(DEFAULT_LYRIC_CONFIG, style);
-      } else if (activePreset !== existing.activePreset) {
-        const builtin = resolveBuiltinPresetId(activePreset);
-        const base = createDefaultAssConfig(builtin ?? 'default');
-        style = structuredClone(base.style);
-        lyric = base.lyric;
+        const candidateActive = rawResolvedActive ?? existing.activePreset;
+        const existingIsBuiltin = isBuiltinAssPresetId(candidateActive);
+        const activeResolved = resolvePresetReference(candidateActive, sanitized);
+        if (!existingIsBuiltin && activeResolved === null) {
+          // 当前自定义方案已被后端（如 MCP）删除：回退到默认预设。
+          activePreset = canonicalDefault ?? 'default';
+        } else {
+          activePreset = activeResolved ?? canonicalDefault ?? 'default';
+        }
+        style = existing.style;
+        lyric = existing.lyric;
+        const activeCustom = sanitized.find((preset) => preset.id === activePreset);
+        if (activeCustom) {
+          style = structuredClone(activeCustom.style);
+          lyric =
+            activePreset === existing.activePreset
+              ? applyLyricHint(existing.lyric, style)
+              : applyLyricHint(DEFAULT_LYRIC_CONFIG, style);
+        } else if (activePreset !== existing.activePreset) {
+          const builtin = resolveBuiltinPresetId(activePreset);
+          const base = createDefaultAssConfig(builtin ?? 'default');
+          style = structuredClone(base.style);
+          lyric = base.lyric;
+        }
       }
       snapshot = {
         activePreset,

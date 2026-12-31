@@ -23,8 +23,11 @@ vi.mock('@/lib/llm/desktopVaultBridge', () => ({
 }));
 
 import {
+  ASS_SETTINGS_STORAGE_KEY,
   BUILTIN_ASS_PRESET_IDS,
   BUILTIN_ASS_PRESET_LABELS,
+  DEFAULT_LYRIC_CONFIG,
+  applyLyricHint,
   createDefaultAssConfig,
   hydrateAssPresetsFromBackend,
   loadAssSettingsSnapshot,
@@ -113,6 +116,18 @@ function customPreset(id: string, name: string, marginV: number): CustomAssPrese
   return { id, name, style: { ...defaultStyle(), marginV } };
 }
 
+function staleHarmonyStyle() {
+  const base = defaultStyle();
+  return {
+    ...base,
+    resX: 3840,
+    resY: 2160,
+    primaryMarginV: 120,
+    secondaryMarginV: 42,
+    zh: { ...base.zh, scaleX: 88 },
+  };
+}
+
 beforeEach(() => {
   bridgeMocks.syncAppPresetsToBackend.mockClear();
   bridgeMocks.recordPendingAssPresetDelta.mockClear();
@@ -124,31 +139,27 @@ afterEach(() => {
 });
 
 describe('ASS preset catalog & CRUD helpers', () => {
-  it('resolves all 6 built-in presets including 4K/1080p HarmonyOS vertical margins', () => {
+  it('resolves all 4 built-in presets and preserves custom preset lookup', () => {
     installWindow();
-    expect([...BUILTIN_ASS_PRESET_IDS]).toEqual([
-      'default',
-      'cinematic',
-      'large',
-      'box',
-      'cinema_4k_harmony',
-      'cinema_1080p_harmony',
-    ]);
-    expect(BUILTIN_ASS_PRESET_LABELS.cinema_4k_harmony).toBe('4K 影院双语（鸿蒙）');
-    expect(BUILTIN_ASS_PRESET_LABELS.cinema_1080p_harmony).toBe('1080p 影院双语（鸿蒙）');
+    expect([...BUILTIN_ASS_PRESET_IDS]).toEqual(['default', 'cinematic', 'large', 'box']);
+    expect(BUILTIN_ASS_PRESET_LABELS).toEqual({
+      default: '默认',
+      cinematic: '电影感',
+      large: '大字号',
+      box: '底框',
+    });
+    expect(BUILTIN_ASS_PRESET_LABELS.cinematic).toBe('电影感');
+    expect(BUILTIN_ASS_PRESET_LABELS.box).toBe('底框');
 
-    const style4k = resolveAssPresetStyle('cinema_4k_harmony', []);
-    expect(style4k?.resX).toBe(3840);
-    expect(style4k?.resY).toBe(2160);
-    expect(style4k?.primaryMarginV).toBe(120);
-    expect(style4k?.secondaryMarginV).toBe(42);
-    expect(style4k?.bilingualSeparateLayers).toBe(true);
+    const cinematic = resolveAssPresetStyle('cinematic', []);
+    expect(cinematic?.resX).toBe(1920);
+    expect(cinematic?.resY).toBe(1080);
+    expect(cinematic?.marginV).toBe(30);
+    expect(cinematic?.zh.fontSize).toBe(28);
+    expect(cinematic?.other.fontSize).toBe(20);
 
-    const style1080 = resolveAssPresetStyle('cinema_1080p_harmony', []);
-    expect(style1080?.resX).toBe(1920);
-    expect(style1080?.resY).toBe(1080);
-    expect(style1080?.primaryMarginV).toBe(60);
-    expect(style1080?.secondaryMarginV).toBe(21);
+    expect(resolveAssPresetStyle('cinema_4k_harmony', [])).toBeNull();
+    expect(resolveAssPresetStyle('cinema_1080p_harmony', [])).toBeNull();
 
     const custom = customPreset('p1', '方案 A', 50);
     const resolvedCustom = resolveAssPresetStyle('p1', [custom]);
@@ -156,6 +167,166 @@ describe('ASS preset catalog & CRUD helpers', () => {
     resolvedCustom!.marginV = 999;
     expect(custom.style.marginV).toBe(50);
     expect(resolveAssPresetStyle('missing', [custom])).toBeNull();
+  });
+
+  it('falls back cleanly when old localStorage or backend hydration references removed harmony presets without losing custom presets', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'cinema_4k_harmony',
+        style: defaultStyle(),
+        lyric: defaultLyric(),
+        customPresets: [p1],
+      }),
+    );
+
+    const loaded = loadAssSettingsSnapshot();
+    expect(loaded?.activePreset).toBe('default');
+    expect(loaded?.defaultPresetId).toBeUndefined();
+    expect(loaded?.customPresets?.map((preset) => preset.id)).toEqual(['p1']);
+    expect(loaded?.customPresets?.[0].style.marginV).toBe(45);
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], 'cinema_4k_harmony');
+    expect(hydrated?.activePreset).toBe('default');
+    expect(hydrated?.defaultPresetId).toBeUndefined();
+    expect(hydrated?.customPresets?.map((preset) => preset.id)).toEqual(['p1']);
+    expect(hydrated?.customPresets?.[0].style.marginV).toBe(45);
+  });
+
+  it('rebuilds default style from fallback when a non-draft snapshot references a removed preset with stale cached style', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'cinema_4k_harmony',
+        style: staleHarmonyStyle(),
+        lyric: defaultLyric(),
+        customPresets: [p1],
+      }),
+    );
+
+    const loaded = loadAssSettingsSnapshot();
+    expect(loaded?.activePreset).toBe('default');
+    expect(loaded?.isDraft).toBe(false);
+    expect(loaded?.style).toEqual(createDefaultAssConfig('default').style);
+    expect(loaded?.customPresets).toEqual([p1]);
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], 'cinema_4k_harmony');
+    expect(hydrated?.activePreset).toBe('default');
+    expect(hydrated?.isDraft).toBe(false);
+    expect(hydrated?.style).toEqual(createDefaultAssConfig('default').style);
+    expect(hydrated?.customPresets).toEqual([p1]);
+  });
+
+  it('preserves stale cached style for explicit drafts referencing a removed preset', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'cinema_4k_harmony',
+        style: staleHarmonyStyle(),
+        lyric: defaultLyric(),
+        customPresets: [p1],
+        isDraft: true,
+      }),
+    );
+
+    const loaded = loadAssSettingsSnapshot();
+    expect(loaded?.isDraft).toBe(true);
+    expect(loaded?.style.resX).toBe(3840);
+    expect(loaded?.style.primaryMarginV).toBe(120);
+    expect(loaded?.style.zh.scaleX).toBe(88);
+    expect(loaded?.customPresets).toEqual([p1]);
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], null);
+    expect(hydrated?.isDraft).toBe(true);
+    expect(hydrated?.style.resX).toBe(3840);
+    expect(hydrated?.style.primaryMarginV).toBe(120);
+    expect(hydrated?.style.zh.scaleX).toBe(88);
+    expect(hydrated?.customPresets).toEqual([p1]);
+  });
+
+  it('falls back to a valid custom default preset and rebuilds its style when active preset was removed', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'p1',
+        style: staleHarmonyStyle(),
+        lyric: defaultLyric(),
+        customPresets: [p1],
+      }),
+    );
+
+    const loaded = loadAssSettingsSnapshot();
+    expect(loaded?.activePreset).toBe('p1');
+    expect(loaded?.defaultPresetId).toBe('p1');
+    expect(loaded?.isDraft).toBe(false);
+    expect(loaded?.style).toEqual(p1.style);
+    expect(loaded?.customPresets).toEqual([p1]);
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], 'p1');
+    expect(hydrated?.activePreset).toBe('p1');
+    expect(hydrated?.isDraft).toBe(false);
+    expect(hydrated?.style).toEqual(p1.style);
+    expect(hydrated?.customPresets).toEqual([p1]);
+  });
+
+  it('hydrates authoritative custom default when persisted active preset was removed', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'cinema_4k_harmony',
+        style: staleHarmonyStyle(),
+        lyric: { ...defaultLyric(), enabled: false },
+        customPresets: [p1],
+        isDraft: false,
+      }),
+    );
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], 'p1');
+    expect(hydrated?.activePreset).toBe('p1');
+    expect(hydrated?.defaultPresetId).toBe('p1');
+    expect(hydrated?.isDraft).toBe(false);
+    expect(hydrated?.style).toEqual(p1.style);
+    expect(hydrated?.lyric).toEqual(applyLyricHint(DEFAULT_LYRIC_CONFIG, p1.style));
+    expect(hydrated?.customPresets).toEqual([p1]);
+  });
+
+  it('keeps frozen draft style and lyric when persisted active preset was removed during hydration', () => {
+    const fakeWindow = installWindow();
+    const p1 = customPreset('p1', '方案 A', 45);
+    fakeWindow.localStorage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'cinema_4k_harmony',
+        defaultPresetId: 'cinema_4k_harmony',
+        style: staleHarmonyStyle(),
+        lyric: { ...defaultLyric(), enabled: false },
+        customPresets: [p1],
+        isDraft: true,
+      }),
+    );
+
+    const hydrated = hydrateAssPresetsFromBackend([p1], 'p1');
+    expect(hydrated?.isDraft).toBe(true);
+    expect(hydrated?.style.resX).toBe(3840);
+    expect(hydrated?.style.primaryMarginV).toBe(120);
+    expect(hydrated?.style.zh.scaleX).toBe(88);
+    expect(hydrated?.lyric.enabled).toBe(false);
+    expect(hydrated?.customPresets).toEqual([p1]);
   });
 
   it('validates and creates new custom presets via Save As while triggering backend sync', () => {

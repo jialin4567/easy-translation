@@ -9,7 +9,15 @@ import { CONFIG_IMPORTED_EVENT } from '@/lib/configExportImport';
 import { decodeSubtitleBytes, DetectedSubtitleEncoding } from '@/lib/encoding';
 import { createId } from '@/lib/id';
 import { refreshAppPresetsFromBackend } from '@/lib/llm/desktopVaultBridge';
-import { openCustomFontsDir, trimRustWhitespace } from '@/lib/tauri';
+import {
+  getEffectiveCustomFontDirs,
+  openCustomFontsDir,
+  pickCustomFontsDir,
+  resetCustomFontsDir,
+  setCustomFontsDir,
+  trimRustWhitespace,
+  type AppInfo,
+} from '@/lib/tauri';
 import { useAppInfo } from '@/lib/useAppInfo';
 import {
   acknowledgeRelayFiles,
@@ -55,9 +63,12 @@ import {
   validateCustomPresetName,
 } from './presets';
 import {
+  clearServerFontCatalogCache,
   ensureServerFontLoadedWithResult,
   fetchServerFonts,
+  getServerFontCatalogGeneration,
   refreshServerFonts,
+  subscribeServerFontCatalogInvalidation,
   type ServerFontCatalogResponse,
 } from './fontLoader';
 import {
@@ -1237,11 +1248,21 @@ export function AssWorkspace() {
   const navigate = useNavigate();
   const {
     fontDirs: customFontDirs,
+    isCustomFontsDirOverridden,
+    defaultCustomFontsDir,
+    updateAppInfo,
     isTauri,
     loading: appInfoLoading,
   } = useAppInfo();
-  const [openingFontsDir, setOpeningFontsDir] = useState(false);
+  const [fontDirAction, setFontDirAction] = useState<'open' | 'change' | 'reset' | null>(null);
   const [openFontsDirError, setOpenFontsDirError] = useState<string | null>(null);
+  const mountedRef = useRef(true);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
+  }, []);
 
   const [files, setFiles] = useState<ImportedAssFile[]>([]);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
@@ -1349,7 +1370,8 @@ export function AssWorkspace() {
     message: string;
   } | null>(null);
   const [fontRenderVersion, setFontRenderVersion] = useState(0);
-  const fontCatalogRequestRef = useRef(0);
+  const serverFontRequestIdRef = useRef(0);
+  const suppressCatalogInvalidationRef = useRef(0);
 
   const applyServerFontCatalog = useCallback((catalog: ServerFontCatalogResponse) => {
     setServerFonts(catalog.fonts);
@@ -1358,67 +1380,215 @@ export function AssWorkspace() {
     setFontLoadErrorState(null);
   }, []);
 
+  const invalidateServerFontCatalogLocally = useCallback(() => {
+    suppressCatalogInvalidationRef.current += 1;
+    try {
+      clearServerFontCatalogCache();
+    } finally {
+      suppressCatalogInvalidationRef.current -= 1;
+    }
+  }, []);
+
   const loadServerFonts = useCallback(
-    async (options?: { force?: boolean; notify?: boolean }) => {
-      const requestId = ++fontCatalogRequestRef.current;
-      const isCurrent = () => requestId === fontCatalogRequestRef.current;
-      setLoadingServerFonts(true);
+    async (options?: {
+      force?: boolean;
+      clearOnFailure?: boolean;
+      showToast?: boolean;
+    }): Promise<
+      | { ok: true; catalog: ServerFontCatalogResponse }
+      | { ok: false; stale: boolean; error: string }
+    > => {
+      const requestId = ++serverFontRequestIdRef.current;
+      const request = options?.force ? refreshServerFonts() : fetchServerFonts();
+      // fetchServerFonts 会让 generation 同步自增；记录本次请求所属 generation，
+      // 后续若被 clearServerFontCatalogCache 或更新请求推进，则视为过期。
+      const startedCatalogGen = getServerFontCatalogGeneration();
+      const isStale = () =>
+        !mountedRef.current ||
+        requestId !== serverFontRequestIdRef.current ||
+        startedCatalogGen !== getServerFontCatalogGeneration();
+      if (mountedRef.current) setLoadingServerFonts(true);
       try {
-        const catalog = options?.force
-          ? await refreshServerFonts()
-          : await fetchServerFonts();
-        if (!isCurrent()) return;
+        const catalog = await request;
+        if (isStale()) return { ok: false, stale: true, error: '' };
         applyServerFontCatalog(catalog);
-        if (options?.notify) {
+        if (options?.showToast) {
           pushToast(
             `字体已刷新：内置 ${catalog.dirs.builtinCount} · 自定义 ${catalog.dirs.customCount}`,
             'ok',
           );
         }
+        return { ok: true, catalog };
       } catch (error) {
-        if (!isCurrent()) return;
         const message = error instanceof Error ? error.message : String(error);
+        if (isStale()) return { ok: false, stale: true, error: message };
         setServerFontsError(message);
-        if (options?.notify) pushToast(`刷新字体失败：${message}`, 'err');
+        if (options?.clearOnFailure) {
+          setServerFonts([]);
+          setServerFontCounts({ builtinCount: 0, customCount: 0 });
+        }
+        if (options?.showToast) pushToast(`刷新字体失败：${message}`, 'err');
+        return { ok: false, stale: false, error: message };
       } finally {
-        if (isCurrent()) setLoadingServerFonts(false);
+        if (!isStale()) setLoadingServerFonts(false);
       }
     },
     [applyServerFontCatalog, pushToast],
   );
 
   const handleOpenCustomFontsDir = useCallback(async () => {
-    if (!isTauri) return;
-    setOpeningFontsDir(true);
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('open');
     setOpenFontsDirError(null);
     try {
       await openCustomFontsDir();
     } catch (error) {
+      if (!mountedRef.current) return;
       const message = error instanceof Error ? error.message : String(error);
       setOpenFontsDirError(message);
       pushToast(`打开字体目录失败：${message}`, 'err');
     } finally {
-      setOpeningFontsDir(false);
+      if (mountedRef.current) {
+        setFontDirAction((current) => (current === 'open' ? null : current));
+      }
     }
-  }, [isTauri, pushToast]);
+  }, [fontDirAction, isTauri, pushToast]);
+
+  const handleChangeCustomFontsDir = useCallback(async () => {
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('change');
+    setOpenFontsDirError(null);
+    try {
+      const selected = await pickCustomFontsDir(customFontDirs[0]);
+      if (selected === null) return;
+      let nextInfo: AppInfo;
+      try {
+        nextInfo = await setCustomFontsDir(selected);
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        pushToast(`更改字体目录失败：${message}`, 'err');
+        return;
+      }
+      invalidateServerFontCatalogLocally();
+      updateAppInfo(nextInfo);
+      if (!mountedRef.current) return;
+      const activeDir = getEffectiveCustomFontDirs(nextInfo)[0] ?? selected;
+      const refresh = await loadServerFonts({ force: true, clearOnFailure: true });
+      if (!mountedRef.current) return;
+      if (refresh.ok) {
+        pushToast(
+          `字体目录已更改：${activeDir}（内置 ${refresh.catalog.dirs.builtinCount} · 自定义 ${refresh.catalog.dirs.customCount}）`,
+          'ok',
+        );
+      } else if (!refresh.stale) {
+        pushToast(
+          `字体目录已更新为 ${activeDir}，但刷新字体清单失败：${refresh.error}`,
+          'err',
+        );
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      pushToast(`更改字体目录失败：${message}`, 'err');
+    } finally {
+      if (mountedRef.current) {
+        setFontDirAction((current) => (current === 'change' ? null : current));
+      }
+    }
+  }, [
+    customFontDirs,
+    fontDirAction,
+    invalidateServerFontCatalogLocally,
+    isTauri,
+    loadServerFonts,
+    pushToast,
+    updateAppInfo,
+  ]);
+
+  const handleResetCustomFontsDir = useCallback(async () => {
+    if (!isTauri || fontDirAction !== null) return;
+    setFontDirAction('reset');
+    setOpenFontsDirError(null);
+    try {
+      let nextInfo: AppInfo;
+      try {
+        nextInfo = await resetCustomFontsDir();
+      } catch (error) {
+        if (!mountedRef.current) return;
+        const message = error instanceof Error ? error.message : String(error);
+        pushToast(`恢复默认字体目录失败：${message}`, 'err');
+        return;
+      }
+      invalidateServerFontCatalogLocally();
+      updateAppInfo(nextInfo);
+      if (!mountedRef.current) return;
+      const activeDir = getEffectiveCustomFontDirs(nextInfo)[0] ?? defaultCustomFontsDir;
+      const refresh = await loadServerFonts({ force: true, clearOnFailure: true });
+      if (!mountedRef.current) return;
+      if (refresh.ok) {
+        pushToast(
+          `已恢复默认字体目录${activeDir ? `：${activeDir}` : ''}（内置 ${refresh.catalog.dirs.builtinCount} · 自定义 ${refresh.catalog.dirs.customCount}）`,
+          'ok',
+        );
+      } else if (!refresh.stale) {
+        pushToast(
+          `已恢复默认字体目录${activeDir ? `：${activeDir}` : ''}，但刷新字体清单失败：${refresh.error}`,
+          'err',
+        );
+      }
+    } catch (error) {
+      if (!mountedRef.current) return;
+      const message = error instanceof Error ? error.message : String(error);
+      pushToast(`恢复默认字体目录失败：${message}`, 'err');
+    } finally {
+      if (mountedRef.current) {
+        setFontDirAction((current) => (current === 'reset' ? null : current));
+      }
+    }
+  }, [
+    defaultCustomFontsDir,
+    fontDirAction,
+    invalidateServerFontCatalogLocally,
+    isTauri,
+    loadServerFonts,
+    pushToast,
+    updateAppInfo,
+  ]);
 
   useEffect(() => {
     let cancelled = false;
-    const requestId = ++fontCatalogRequestRef.current;
-    const isCurrent = () => !cancelled && requestId === fontCatalogRequestRef.current;
-    void fetchServerFonts()
+    const requestId = ++serverFontRequestIdRef.current;
+    const request = fetchServerFonts();
+    const startedCatalogGen = getServerFontCatalogGeneration();
+    const isStale = () =>
+      cancelled ||
+      !mountedRef.current ||
+      requestId !== serverFontRequestIdRef.current ||
+      startedCatalogGen !== getServerFontCatalogGeneration();
+    void request
       .then((catalog) => {
-        if (!isCurrent()) return;
+        if (isStale()) return;
         applyServerFontCatalog(catalog);
       })
       .catch((error: unknown) => {
-        if (!isCurrent()) return;
+        if (isStale()) return;
         setServerFontsError(error instanceof Error ? error.message : String(error));
       });
     return () => {
       cancelled = true;
     };
   }, [applyServerFontCatalog]);
+
+  useEffect(
+    () =>
+      subscribeServerFontCatalogInvalidation(() => {
+        if (suppressCatalogInvalidationRef.current > 0) return;
+        if (!mountedRef.current) return;
+        void loadServerFonts({ force: true, clearOnFailure: true });
+      }),
+    [loadServerFonts],
+  );
 
   // 选中的服务器字体按需加载；仅真实完成下载时才 bump 版本号强制预览重新排版。
   const requestedFontFamilies = useMemo(
@@ -3310,7 +3480,7 @@ export function AssWorkspace() {
             <button
               type="button"
               disabled={loadingServerFonts}
-              onClick={() => void loadServerFonts({ force: true, notify: true })}
+              onClick={() => void loadServerFonts({ force: true, showToast: true })}
               className="rounded border border-line bg-elevated px-2 py-0.5 text-[0.75rem] text-fg transition-colors hover:border-line-strong disabled:opacity-50"
             >
               {loadingServerFonts ? '刷新中…' : '刷新字体'}
@@ -3356,12 +3526,36 @@ export function AssWorkspace() {
               )}
               <button
                 type="button"
-                disabled={openingFontsDir}
+                disabled={fontDirAction !== null}
                 onClick={() => void handleOpenCustomFontsDir()}
                 className="rounded border border-line bg-elevated px-2 py-0.5 text-[0.75rem] text-fg transition-colors hover:border-line-strong disabled:opacity-50"
               >
-                {openingFontsDir ? '打开中…' : '打开字体目录'}
+                {fontDirAction === 'open' ? '打开中…' : '打开字体目录'}
               </button>
+              <button
+                type="button"
+                title="选择或更改自定义字体目录"
+                disabled={fontDirAction !== null}
+                onClick={() => void handleChangeCustomFontsDir()}
+                className="rounded border border-line bg-elevated px-2 py-0.5 text-[0.75rem] text-fg transition-colors hover:border-line-strong disabled:opacity-50"
+              >
+                {fontDirAction === 'change' ? '更改中…' : '更改目录'}
+              </button>
+              {isCustomFontsDirOverridden && (
+                <button
+                  type="button"
+                  title={
+                    defaultCustomFontsDir
+                      ? `恢复默认目录：${defaultCustomFontsDir}`
+                      : '恢复默认字体目录'
+                  }
+                  disabled={fontDirAction !== null}
+                  onClick={() => void handleResetCustomFontsDir()}
+                  className="rounded border border-line bg-elevated px-2 py-0.5 text-[0.75rem] text-fg transition-colors hover:border-line-strong disabled:opacity-50"
+                >
+                  {fontDirAction === 'reset' ? '恢复中…' : '恢复默认'}
+                </button>
+              )}
               {openFontsDirError && (
                 <span
                   role="alert"

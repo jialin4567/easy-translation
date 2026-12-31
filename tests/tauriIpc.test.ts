@@ -7,6 +7,7 @@ const coreMocks = vi.hoisted(() => ({
 
 const dialogMocks = vi.hoisted(() => ({
   save: vi.fn(),
+  open: vi.fn(),
 }));
 
 vi.mock('@tauri-apps/api/core', () => ({
@@ -16,6 +17,7 @@ vi.mock('@tauri-apps/api/core', () => ({
 
 vi.mock('@tauri-apps/plugin-dialog', () => ({
   save: dialogMocks.save,
+  open: dialogMocks.open,
 }));
 
 function enableTauri(enable: boolean): void {
@@ -142,6 +144,70 @@ describe('src/lib/tauri.ts', () => {
 
     coreMocks.invoke.mockRejectedValueOnce(new Error('无法打开目录'));
     await expect(openCustomFontsDir()).rejects.toThrow('无法打开目录');
+  });
+
+  it('sets and resets custom fonts dir through IPC and returns updated AppInfo', async () => {
+    const { setCustomFontsDir, resetCustomFontsDir } = await import('@/lib/tauri');
+    const base = {
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: false,
+      dataDir: '/data',
+      customFontsDir: '/default/fonts',
+      customFontsDirs: ['/default/fonts'],
+      defaultCustomFontsDir: '/default/fonts',
+      customFontsDirOverridden: false,
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    };
+    const updated = {
+      ...base,
+      customFontsDir: '/custom/fonts',
+      customFontsDirs: ['/custom/fonts'],
+      customFontsDirOverridden: true,
+    };
+
+    coreMocks.invoke.mockResolvedValueOnce(updated);
+    await expect(setCustomFontsDir('/custom/fonts')).resolves.toEqual(updated);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('set_custom_fonts_dir', {
+      path: '/custom/fonts',
+    });
+
+    coreMocks.invoke.mockResolvedValueOnce(base);
+    await expect(resetCustomFontsDir()).resolves.toEqual(base);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('reset_custom_fonts_dir', undefined);
+  });
+
+  it('picks custom fonts dir via dialog preserving trailing spaces and handling cancel', async () => {
+    const { pickCustomFontsDir } = await import('@/lib/tauri');
+
+    dialogMocks.open.mockResolvedValueOnce('/fonts/trailing space ');
+    await expect(pickCustomFontsDir('/current/fonts')).resolves.toBe('/fonts/trailing space ');
+    expect(dialogMocks.open).toHaveBeenCalledWith({
+      directory: true,
+      multiple: false,
+      title: '选择自定义字体目录',
+      defaultPath: '/current/fonts',
+    });
+
+    dialogMocks.open.mockResolvedValueOnce(null);
+    await expect(pickCustomFontsDir()).resolves.toBeNull();
+    expect(dialogMocks.open).toHaveBeenLastCalledWith({
+      directory: true,
+      multiple: false,
+      title: '选择自定义字体目录',
+    });
+
+    dialogMocks.open.mockResolvedValueOnce('   ');
+    await expect(pickCustomFontsDir()).resolves.toBeNull();
+
+    dialogMocks.open.mockResolvedValueOnce(['/wrong/shape']);
+    await expect(pickCustomFontsDir()).resolves.toBeNull();
+
+    coreMocks.isTauri.mockReturnValue(false);
+    await expect(pickCustomFontsDir()).rejects.toThrow('桌面端');
+    expect(dialogMocks.open).toHaveBeenCalledTimes(4);
   });
 
   it('resolves effective custom font dirs from customFontsDirs or legacy customFontsDir', async () => {
@@ -329,6 +395,148 @@ describe('src/lib/tauri.ts', () => {
     expect(coreMocks.invoke).toHaveBeenCalledTimes(1);
     resetAppInfoCache();
   });
+
+  it('prevents stale in-flight getAppInfo from clobbering updateAppInfoCache and supports refreshAppInfo', async () => {
+    vi.resetModules();
+    const { loadAppInfoOnce, resetAppInfoCache, refreshAppInfo, updateAppInfoCache } =
+      await import('@/lib/useAppInfo');
+    resetAppInfoCache();
+    const makeInfo = (dir: string) => ({
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: false,
+      dataDir: '/data',
+      customFontsDir: dir,
+      customFontsDirs: [dir],
+      defaultCustomFontsDir: '/default/fonts',
+      customFontsDirOverridden: dir !== '/default/fonts',
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    });
+    const stale = makeInfo('/stale/fonts');
+    const fresh = makeInfo('/fresh/fonts');
+
+    let resolveStale: ((value: unknown) => void) | undefined;
+    coreMocks.invoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+    const pending = loadAppInfoOnce();
+    updateAppInfoCache(fresh);
+    resolveStale?.(stale);
+
+    await expect(pending).resolves.toEqual(fresh);
+    await expect(loadAppInfoOnce()).resolves.toEqual(fresh);
+    expect(coreMocks.invoke).toHaveBeenCalledTimes(1);
+
+    const refreshed = makeInfo('/refreshed/fonts');
+    coreMocks.invoke.mockResolvedValueOnce(refreshed);
+    await expect(refreshAppInfo()).resolves.toEqual(refreshed);
+    expect(coreMocks.invoke).toHaveBeenCalledTimes(2);
+    expect(coreMocks.invoke).toHaveBeenLastCalledWith('app_info', undefined);
+    await expect(loadAppInfoOnce()).resolves.toEqual(refreshed);
+
+    coreMocks.invoke.mockRejectedValueOnce(new Error('boom'));
+    await expect(refreshAppInfo()).resolves.toBeNull();
+    resetAppInfoCache();
+  });
+
+  it('invalidates in-flight loadAppInfoOnce after resetAppInfoCache', async () => {
+    vi.resetModules();
+    const { loadAppInfoOnce, resetAppInfoCache } = await import('@/lib/useAppInfo');
+    resetAppInfoCache();
+    const stale = {
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: false,
+      dataDir: '/data',
+      customFontsDir: '/stale/fonts',
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    };
+    let resolveStale: ((value: unknown) => void) | undefined;
+    coreMocks.invoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveStale = resolve;
+        }),
+    );
+    const pending = loadAppInfoOnce();
+    resetAppInfoCache();
+    resolveStale?.(stale);
+    await expect(pending).resolves.toBeNull();
+
+    const next = { ...stale, customFontsDir: '/next/fonts' };
+    coreMocks.invoke.mockResolvedValueOnce(next);
+    await expect(loadAppInfoOnce()).resolves.toEqual(next);
+    resetAppInfoCache();
+  });
+
+  it.each(['resolve', 'reject'] as const)(
+    'does not publish stale snapshot when initial load A %ss before refresh B',
+    async (settle) => {
+      vi.resetModules();
+      const { getAppInfoSnapshot, loadAppInfoOnce, refreshAppInfo, resetAppInfoCache } =
+        await import('@/lib/useAppInfo');
+      resetAppInfoCache();
+      const initialSnapshot = getAppInfoSnapshot();
+      expect(initialSnapshot.loadedOnce).toBe(false);
+
+      const makeInfo = (dir: string) => ({
+        productName: '字幕大师',
+        version: '1.3.0',
+        portable: false,
+        dataDir: '/data',
+        customFontsDir: dir,
+        customFontsDirs: [dir],
+        defaultCustomFontsDir: '/default/fonts',
+        customFontsDirOverridden: dir !== '/default/fonts',
+        builtinFontsDir: '/builtin/fonts',
+        pgsTmpDir: '/tmp/pgs',
+        webviewDataDir: null,
+      });
+      const infoA = makeInfo('/a/fonts');
+      const infoB = makeInfo('/b/fonts');
+
+      let resolveA: ((value: unknown) => void) | undefined;
+      let rejectA: ((reason: unknown) => void) | undefined;
+      let resolveB: ((value: unknown) => void) | undefined;
+      coreMocks.invoke.mockImplementationOnce(
+        () =>
+          new Promise((resolve, reject) => {
+            resolveA = resolve;
+            rejectA = reject;
+          }),
+      );
+      coreMocks.invoke.mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveB = resolve;
+          }),
+      );
+      const pendingA = loadAppInfoOnce();
+      const pendingB = refreshAppInfo();
+
+      if (settle === 'resolve') {
+        resolveA?.(infoA);
+      } else {
+        rejectA?.(new Error('stale failure'));
+      }
+      await expect(pendingA).resolves.toBeNull();
+      expect(getAppInfoSnapshot()).toBe(initialSnapshot);
+      expect(getAppInfoSnapshot().loadedOnce).toBe(false);
+
+      resolveB?.(infoB);
+      await expect(pendingB).resolves.toEqual(infoB);
+      expect(getAppInfoSnapshot().appInfo).toEqual(infoB);
+      expect(getAppInfoSnapshot().loadedOnce).toBe(true);
+      resetAppInfoCache();
+    },
+  );
 });
 
 describe('fontLoader - Tauri IPC', () => {
@@ -387,6 +595,53 @@ describe('fontLoader - Tauri IPC', () => {
     expect(coreMocks.invoke).toHaveBeenCalledWith('list_fonts', undefined);
     expect(catalog.dirs).toEqual({ builtinCount: 5, customCount: 2 });
     expect(catalog.fonts).toHaveLength(2);
+  });
+
+  it('invalidates in-flight server font catalog and notifies subscribers on clear', async () => {
+    vi.resetModules();
+    const fontLoader = await import('@/modules/ass-converter/fontLoader');
+    const listener = vi.fn();
+    const unsubscribe = fontLoader.subscribeServerFontCatalogInvalidation(listener);
+    const initialGeneration = fontLoader.getServerFontCatalogGeneration();
+
+    const catalogA = {
+      fonts: [],
+      dirs: { builtin_count: 1, custom_count: 1 },
+    };
+    const catalogB = {
+      fonts: [],
+      dirs: { builtin_count: 2, custom_count: 3 },
+    };
+    let resolveA: ((value: unknown) => void) | undefined;
+    coreMocks.invoke.mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveA = resolve;
+        }),
+    );
+    const pendingA = fontLoader.fetchServerFonts();
+
+    fontLoader.clearServerFontCatalogCache();
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(fontLoader.getServerFontCatalogGeneration()).toBeGreaterThan(initialGeneration);
+    expect(fontLoader.getCachedServerFonts()).toBeNull();
+
+    resolveA?.(catalogA);
+    await expect(pendingA).resolves.toMatchObject({
+      dirs: { builtinCount: 1, customCount: 1 },
+    });
+    expect(fontLoader.getCachedServerFonts()).toBeNull();
+
+    coreMocks.invoke.mockResolvedValueOnce(catalogB);
+    const fresh = await fontLoader.fetchServerFonts();
+    expect(coreMocks.invoke).toHaveBeenCalledTimes(2);
+    expect(fresh.dirs).toEqual({ builtinCount: 2, customCount: 3 });
+    expect(fontLoader.getCachedServerFonts()).toEqual(fresh);
+
+    unsubscribe();
+    const callsBeforeUnsubscribedClear = listener.mock.calls.length;
+    fontLoader.clearServerFontCatalogCache();
+    expect(listener).toHaveBeenCalledTimes(callsBeforeUnsubscribedClear);
   });
 
   it('loads a font via read_font_file and registers it', async () => {

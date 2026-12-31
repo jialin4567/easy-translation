@@ -1,5 +1,6 @@
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
+import { open as openDialog } from '@tauri-apps/plugin-dialog';
 
 /** 与 `src-tauri/src/lib.rs` 中 `AppInfo`（camelCase 序列化）保持一致。 */
 export interface AppInfo {
@@ -9,6 +10,8 @@ export interface AppInfo {
   dataDir: string;
   customFontsDir: string;
   customFontsDirs?: string[];
+  defaultCustomFontsDir?: string;
+  customFontsDirOverridden?: boolean;
   builtinFontsDir: string;
   pgsTmpDir: string;
   webviewDataDir: string | null;
@@ -277,6 +280,33 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function openCustomFontsDir(): Promise<void> {
   return invokeTauri<void>('open_custom_fonts_dir');
+}
+
+export function setCustomFontsDir(path: string): Promise<AppInfo> {
+  return invokeTauri<AppInfo>('set_custom_fonts_dir', { path });
+}
+
+export function resetCustomFontsDir(): Promise<AppInfo> {
+  return invokeTauri<AppInfo>('reset_custom_fonts_dir');
+}
+
+/**
+ * 调用桌面端目录选择对话框选择自定义字体目录；非 Tauri 环境明确拒绝。
+ * 注意：选中的路径原样返回（不裁剪首尾空白），避免破坏合法目录名。
+ */
+export async function pickCustomFontsDir(defaultPath?: string): Promise<string | null> {
+  if (!isTauriRuntime()) {
+    throw new Error('选择字体目录仅在桌面端可用');
+  }
+  const selected = await openDialog({
+    directory: true,
+    multiple: false,
+    title: '选择自定义字体目录',
+    ...(defaultPath ? { defaultPath } : {}),
+  });
+  if (typeof selected !== 'string') return null;
+  if (selected.trim().length === 0) return null;
+  return selected;
 }
 
 /**

@@ -1963,7 +1963,7 @@ describe('desktopVaultBridge', () => {
   });
   it('refreshes backend presets on bootstrap without redundant sync and hydrates MCP custom presets', async () => {
     const { storage } = installWindow();
-    const mcpStyle = createDefaultAssConfig('cinema_4k_harmony').style;
+    const mcpStyle = createDefaultAssConfig('cinematic').style;
     storage.setItem(
       ASS_SETTINGS_STORAGE_KEY,
       JSON.stringify({
@@ -2015,8 +2015,8 @@ describe('desktopVaultBridge', () => {
     expect(cached.activePreset).toBe('mcp-4k');
     expect(cached.defaultPresetId).toBe('mcp-4k');
     expect(cached.customPresets.map((preset) => preset.id)).toEqual(['mcp-4k']);
-    expect(cached.style.resX).toBe(3840);
-    expect(cached.style.primaryMarginV).toBe(120);
+    expect(cached.style.resX).toBe(1920);
+    expect(cached.style.primaryMarginV).toBeUndefined();
   });
 
   it('preserves local legacy custom preset when backend revision is zero and empty on bootstrap', async () => {
@@ -2072,8 +2072,8 @@ describe('desktopVaultBridge', () => {
   it('hydrates latest authoritative presets on revision conflict instead of overwriting MCP presets with stale local data', async () => {
     const { storage } = installWindow();
     const staleStyle = { ...createDefaultAssConfig('default').style, marginV: 77 };
-    const mcp1080Style = createDefaultAssConfig('cinema_1080p_harmony').style;
-    const mcp4kStyle = createDefaultAssConfig('cinema_4k_harmony').style;
+    const mcp1080Style = { ...createDefaultAssConfig('cinematic').style, marginV: 55 };
+    const mcp4kStyle = { ...createDefaultAssConfig('large').style, marginV: 70 };
     storage.setItem(
       ASS_SETTINGS_STORAGE_KEY,
       JSON.stringify({

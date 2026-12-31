@@ -199,29 +199,53 @@ function isEnDigitProtectedPunct(
   );
 }
 
-function zhHasVisibleTextBefore(chars: string[], protectedMask: boolean[], i: number): boolean {
+function zhIsVisibleContentChar(
+  chars: string[],
+  protectedMask: boolean[],
+  i: number,
+  allowed: Set<string> | null,
+): boolean {
+  const ch = chars[i];
+  if (!zhIsAnyPunct(ch) || (allowed !== null && allowed.has(ch))) return true;
+  return zhIsPausePunct(ch) && isZhDigitProtectedPunct(chars, protectedMask, i, ch);
+}
+
+function zhHasVisibleTextBefore(
+  chars: string[],
+  protectedMask: boolean[],
+  i: number,
+  allowed: Set<string> | null,
+): boolean {
   let j = i;
   while (j > 0) {
     j -= 1;
-    if (protectedMask[j]) continue;
-    if (!isWhitespace(chars[j])) return true;
+    if (protectedMask[j] || isWhitespace(chars[j])) continue;
+    if (zhIsVisibleContentChar(chars, protectedMask, j, allowed)) return true;
   }
   return false;
 }
 
-function zhHasVisibleTextAfter(chars: string[], protectedMask: boolean[], i: number): boolean {
+function zhHasVisibleTextAfter(
+  chars: string[],
+  protectedMask: boolean[],
+  i: number,
+  allowed: Set<string> | null,
+): boolean {
   let j = i + 1;
   while (j < chars.length) {
-    if (!protectedMask[j] && !isWhitespace(chars[j])) return true;
+    if (!protectedMask[j]) {
+      const ch = chars[j];
+      if (!isWhitespace(ch) && zhIsVisibleContentChar(chars, protectedMask, j, allowed)) {
+        return true;
+      }
+    }
     j += 1;
   }
   return false;
 }
 
-const ZH_PAUSE_PUNCT = new Set(Array.from('，,、；;：:。.—–…⋯'));
-const ZH_REMOVED_PUNCT = new Set(
-  Array.from(`？！?!《》〈〉“”‘’（）()【】「」『』~～·"'`),
-);
+const ZH_PAUSE_PUNCT = new Set(Array.from('，,、；;：:。.？?！!—–…⋯'));
+const ZH_REMOVED_PUNCT = new Set(Array.from(`《》〈〉“”‘’（）()【】「」『』~～·"'`));
 
 function zhIsPausePunct(ch: string): boolean {
   return ZH_PAUSE_PUNCT.has(ch);
@@ -329,8 +353,8 @@ function zhStripAllLine(chars: string[], protectedMask: boolean[]): string {
       if (isZhDigitProtectedPunct(chars, protectedMask, i, ch)) {
         out += ch;
       } else if (
-        zhHasVisibleTextBefore(chars, protectedMask, i) &&
-        zhHasVisibleTextAfter(chars, protectedMask, i)
+        zhHasVisibleTextBefore(chars, protectedMask, i, null) &&
+        zhHasVisibleTextAfter(chars, protectedMask, i, null)
       ) {
         out += ' ';
       }
@@ -370,8 +394,8 @@ function zhKeepOnlyLine(
     }
     if (
       zhIsPausePunct(ch) &&
-      zhHasVisibleTextBefore(chars, protectedMask, i) &&
-      zhHasVisibleTextAfter(chars, protectedMask, i)
+      zhHasVisibleTextBefore(chars, protectedMask, i, allowed) &&
+      zhHasVisibleTextAfter(chars, protectedMask, i, allowed)
     ) {
       outChars.push(' ');
       outProtected.push(false);

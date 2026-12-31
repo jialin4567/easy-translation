@@ -135,7 +135,8 @@ fn scan_engine_font_dir(dir: &Path, source: PgsFontSource) -> Vec<ScannedFont> {
 /// 扫描内置 + 自定义（用户目录 → 安装目录）+ 额外目录，并计算引擎家族名重命名表。
 pub fn get_pgs_font_catalog(paths: &AppPaths, extra_font_dirs: &[PathBuf]) -> PgsFontCatalog {
     let custom_dirs = paths.custom_font_dirs();
-    let server_catalog = list_fonts_from_dirs(&paths.builtin_fonts_dir, &custom_dirs);
+    let custom_dir_refs: Vec<&Path> = custom_dirs.iter().map(PathBuf::as_path).collect();
+    let server_catalog = list_fonts_from_dirs(&paths.builtin_fonts_dir, &custom_dir_refs);
     let builtin_fonts = scan_engine_font_dir(&paths.builtin_fonts_dir, PgsFontSource::Builtin);
     let custom_groups: Vec<Vec<ScannedFont>> = custom_dirs
         .iter()

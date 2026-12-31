@@ -1,8 +1,17 @@
 # Changelog
 
-本项目遵循语义化版本。当前发布版本为 `1.3.0`。
+本项目遵循语义化版本。当前发布版本为 `1.3.1`。
 
 ## [Unreleased]
+
+### 后续规划
+
+- **批量 MKV 混流 / 封装**：调研并合并集成 [`yaser01/mkv-muxing-batch-gui`](https://github.com/yaser01/mkv-muxing-batch-gui)，补齐字幕处理与 PGS 导出后的批量 MKV 封装闭环。
+- **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}`），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
+- **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
+- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例，以及 Windows / macOS 实机回归验证。
+
+## [1.3.1] - 2026-12-31
 
 ### 新增
 
@@ -24,13 +33,6 @@
   - Windows MCP 路径白名单统一剥离 `\\?\` 长路径前缀并忽略盘符大小写（已于 `2d51db1` 落地）；
   - 修复 Windows `subtitle_export_file` 与 `subtitle_pgs_save_job_sup` 的 `os error 87` 与跨盘误报“硬链接不可用”问题（改用 `NtSetInformationFile(FileRenameInformation)` 句柄相对原子提交）；
   - 修复 `subtitle_ai_create_review_job` 传入 `profile` 未命中或重名歧义时静默回退旧模型的问题（改为明确报错）。
-
-### 后续规划
-
-- **批量 MKV 混流 / 封装**：调研并合并集成 [`yaser01/mkv-muxing-batch-gui`](https://github.com/yaser01/mkv-muxing-batch-gui)，补齐字幕处理与 PGS 导出后的批量 MKV 封装闭环。
-- **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}`），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
-- **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
-- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例，以及 Windows / macOS 实机回归验证。
 
 ## [1.3.0] - 2026-12-30
 

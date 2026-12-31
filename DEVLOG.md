@@ -2,6 +2,7 @@
 
 ## 2026-12-31 工作日志（v1.3.0 实测修复 + 排版/标点引擎 + 多套 ASS 样式预设与字体中文名升级）
 
+- **v1.3.1 正式版发布**：同步全仓版本号至 `1.3.1`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.1` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布。
 - **Windows / MCP 实测 Bug 修复**：
   - **Bug 1（`2d51db1`）**：Windows MCP 路径白名单统一剥离 `\\?\` 长路径前缀并忽略盘符大小写，修复授权目录匹配、存储与 UI 展示不一致问题。
   - **Bug 2**：修复 Windows `subtitle_export_file` 与 `subtitle_pgs_save_job_sup` 的 `os error 87` 与跨盘误报“硬链接不可用”问题，改用 `NtSetInformationFile(FileRenameInformation)` 句柄相对原子提交。

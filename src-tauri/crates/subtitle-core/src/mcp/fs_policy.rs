@@ -252,6 +252,17 @@ fn validate_path_lexical(path: &Path) -> Result<(), FsPolicyError> {
 
 /// 去除绝对路径中的多余 `.` 与尾部斜杠，纯词法规范化（不跟随符号链接）。
 fn lexical_normalize_path(path: &Path) -> Result<PathBuf, FsPolicyError> {
+    #[cfg(windows)]
+    {
+        if let Some(raw) = path.to_str() {
+            if raw.starts_with(r"\\?\") && parse_windows_lexical_path(raw).is_none() {
+                return Err(FsPolicyError::InvalidPath(format!(
+                    "Windows verbatim 路径包含非法分隔符、空分量或点分量：{}",
+                    path.display()
+                )));
+            }
+        }
+    }
     validate_path_lexical(path)?;
     let mut normalized = PathBuf::new();
     for component in path.components() {
@@ -271,46 +282,448 @@ fn lexical_normalize_path(path: &Path) -> Result<PathBuf, FsPolicyError> {
     Ok(normalized)
 }
 
-/// 纯词法剥离白名单根目录前缀（要求 `normalized_root` 不是文件系统根目录）。
-fn strip_lexical_root(normalized_root: &Path, normalized_target: &Path) -> Option<PathBuf> {
+/// Win32 标准（非 `\\?\`）路径的最大 UTF-16 长度阈值（`MAX_PATH - 12` 的保守上限）。
+#[cfg(any(windows, test))]
+const WINDOWS_STANDARD_PATH_MAX_UTF16_LEN: usize = 248;
+
+#[cfg(any(not(unix), test))]
+fn is_windows_path_separator(ch: char) -> bool {
+    ch == '\\' || ch == '/'
+}
+
+#[cfg(any(not(unix), test))]
+fn is_windows_path_separator_byte(byte: u8) -> bool {
+    byte == b'\\' || byte == b'/'
+}
+
+#[cfg(any(windows, test))]
+fn is_safe_windows_standard_component(segment: &str) -> bool {
+    if segment.is_empty()
+        || segment == "."
+        || segment == ".."
+        || segment.ends_with('.')
+        || segment.ends_with(' ')
+    {
+        return false;
+    }
+    if segment.chars().any(|ch| {
+        ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return false;
+    }
+    let stem = segment.split('.').next().unwrap_or(segment).trim();
+    !is_windows_reserved_dos_device_name(stem)
+}
+
+#[cfg(any(windows, test))]
+fn is_windows_reserved_dos_device_name(stem: &str) -> bool {
+    let upper = stem.to_ascii_uppercase();
+    if matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL") {
+        return true;
+    }
+    let suffix = upper
+        .strip_prefix("COM")
+        .or_else(|| upper.strip_prefix("LPT"));
+    let Some(suffix) = suffix else {
+        return false;
+    };
+    let mut chars = suffix.chars();
+    match (chars.next(), chars.next()) {
+        (
+            Some(
+                '0'..='9' | '\u{00B9}' | '\u{00B2}' | '\u{00B3}',
+            ),
+            None,
+        ) => true,
+        _ => false,
+    }
+}
+
+/// 安全地把 Windows verbatim 路径（`\\?\F:\...` / `\\?\UNC\srv\sh\...`）简化为标准 Win32 路径。
+///
+/// 仅在满足以下全部条件时才剥离 `\\?\` 前缀并大写盘符：
+/// - 目标路径是合法的盘符绝对路径（`X:\...`）或 UNC 路径（`UNC\srv\sh...`）；
+/// - 路径中不包含 `/`、不存在连续 `\\`、不包含 `.` / `..` 分量且不以 `.` 或空格结尾；
+/// - 简化后的 UTF-16 长度严格小于 248；
+/// - 所有路径分量均不匹配 Windows 保留设备名（含 `COM0`..`COM9`/`COM¹`/`COM²`/`COM³`
+///   与 `LPT0`..`LPT9`/`LPT¹`/`LPT²`/`LPT³`），也不包含控制字符或 Win32 非法字符。
+///
+/// 任何不确定或可能触发 Win32 特殊语义的情况都原样返回，避免引入行为回归。
+#[cfg(any(windows, test))]
+pub(crate) fn simplify_windows_verbatim_path(path: &str) -> String {
+    let Some(parsed) = parse_windows_verbatim_path(path) else {
+        return path.to_string();
+    };
+    if path.ends_with('.') || path.ends_with(' ') {
+        return path.to_string();
+    }
+    let components_safe = match &parsed {
+        ParsedWindowsLexicalPath::Drive {
+            normal_components, ..
+        } => normal_components
+            .iter()
+            .all(|segment| is_safe_windows_standard_component(segment)),
+        ParsedWindowsLexicalPath::Unc {
+            server,
+            share,
+            normal_components,
+        } => {
+            is_safe_windows_standard_component(server)
+                && is_safe_windows_standard_component(share)
+                && normal_components
+                    .iter()
+                    .all(|segment| is_safe_windows_standard_component(segment))
+        }
+    };
+    if !components_safe {
+        return path.to_string();
+    }
+    let rest = &path[4..];
+    let candidate = match &parsed {
+        ParsedWindowsLexicalPath::Drive { drive, .. } => {
+            let tail = &rest[3..];
+            format!("{drive}:\\{tail}")
+        }
+        ParsedWindowsLexicalPath::Unc { .. } => {
+            let tail = &rest[4..];
+            format!(r"\\{tail}")
+        }
+    };
+    if candidate.encode_utf16().count() < WINDOWS_STANDARD_PATH_MAX_UTF16_LEN {
+        candidate
+    } else {
+        path.to_string()
+    }
+}
+
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ParsedWindowsLexicalPath {
+    Drive {
+        drive: char,
+        normal_components: Vec<String>,
+    },
+    Unc {
+        server: String,
+        share: String,
+        normal_components: Vec<String>,
+    },
+}
+
+#[cfg(any(not(unix), test))]
+impl ParsedWindowsLexicalPath {
+    fn normal_components(&self) -> &[String] {
+        match self {
+            Self::Drive {
+                normal_components, ..
+            }
+            | Self::Unc {
+                normal_components, ..
+            } => normal_components.as_slice(),
+        }
+    }
+
+    fn normalized_key(&self) -> String {
+        match self {
+            Self::Drive {
+                drive,
+                normal_components,
+            } => {
+                let mut key = String::new();
+                key.push(*drive);
+                key.push_str(":\\");
+                for (index, component) in normal_components.iter().enumerate() {
+                    if index > 0 {
+                        key.push('\\');
+                    }
+                    key.push_str(&component.to_ascii_lowercase());
+                }
+                key
+            }
+            Self::Unc {
+                server,
+                share,
+                normal_components,
+            } => {
+                let mut key = String::from(r"\\");
+                key.push_str(&server.to_ascii_lowercase());
+                key.push('\\');
+                key.push_str(&share.to_ascii_lowercase());
+                for component in normal_components {
+                    key.push('\\');
+                    key.push_str(&component.to_ascii_lowercase());
+                }
+                key
+            }
+        }
+    }
+}
+
+#[cfg(any(not(unix), test))]
+fn collect_windows_normal_components<'a>(
+    segments: impl Iterator<Item = &'a str>,
+) -> Option<Vec<String>> {
+    let mut components = Vec::new();
+    for segment in segments {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return None;
+        }
+        components.push(segment.to_string());
+    }
+    Some(components)
+}
+
+/// 严格解析 verbatim 路径中根之后的分量：只按 `\` 拆分，不剥离尾部分隔符、
+/// 不跳过空分量、`.` 或 `..`；任何空分量（含非根路径末尾的 `\`）都会导致失败。
+#[cfg(any(not(unix), test))]
+fn collect_windows_verbatim_components(tail: &str) -> Option<Vec<String>> {
+    if tail.contains('/') {
+        return None;
+    }
+    if tail.is_empty() {
+        return Some(Vec::new());
+    }
+    let mut components = Vec::new();
+    for segment in tail.split('\\') {
+        if segment.is_empty() || segment == "." || segment == ".." {
+            return None;
+        }
+        components.push(segment.to_string());
+    }
+    Some(components)
+}
+
+/// 共享的 verbatim 路径结构解析：盘符根 `\\?\X:\` 与 UNC 共享根
+/// `\\?\UNC\srv\share\` 允许根自身（0 个普通分量），根之后的非根路径
+/// 不允许尾随 `\` 或任何空分量。
+#[cfg(any(not(unix), test))]
+fn parse_windows_verbatim_path(path: &str) -> Option<ParsedWindowsLexicalPath> {
+    let rest = path.strip_prefix(r"\\?\")?;
+    if rest.contains('/') {
+        return None;
+    }
+    let rest_bytes = rest.as_bytes();
+    if rest_bytes.len() >= 3
+        && rest_bytes[0].is_ascii_alphabetic()
+        && rest_bytes[1] == b':'
+        && rest_bytes[2] == b'\\'
+    {
+        let drive = rest_bytes[0].to_ascii_uppercase() as char;
+        let normal_components = collect_windows_verbatim_components(&rest[3..])?;
+        return Some(ParsedWindowsLexicalPath::Drive {
+            drive,
+            normal_components,
+        });
+    }
+    if rest_bytes.len() >= 4
+        && rest_bytes[..3].eq_ignore_ascii_case(b"UNC")
+        && rest_bytes[3] == b'\\'
+    {
+        let tail = &rest[4..];
+        if tail.is_empty() {
+            return None;
+        }
+        let (server, after_server) = tail.split_once('\\')?;
+        if server.is_empty() || matches!(server, "." | "..") {
+            return None;
+        }
+        if after_server.is_empty() {
+            return None;
+        }
+        let (share, normal_components) = match after_server.split_once('\\') {
+            Some((share, remainder)) => {
+                if share.is_empty() || matches!(share, "." | "..") {
+                    return None;
+                }
+                let components = if remainder.is_empty() {
+                    Vec::new()
+                } else {
+                    collect_windows_verbatim_components(remainder)?
+                };
+                (share, components)
+            }
+            None => {
+                if matches!(after_server, "." | "..") {
+                    return None;
+                }
+                (after_server, Vec::new())
+            }
+        };
+        return Some(ParsedWindowsLexicalPath::Unc {
+            server: server.to_string(),
+            share: share.to_string(),
+            normal_components,
+        });
+    }
+    None
+}
+
+#[cfg(any(not(unix), test))]
+fn parse_windows_lexical_path(path: &str) -> Option<ParsedWindowsLexicalPath> {
+    if path.is_empty() {
+        return None;
+    }
+    let bytes = path.as_bytes();
+    let starts_with_two_separators = bytes.len() >= 2
+        && is_windows_path_separator_byte(bytes[0])
+        && is_windows_path_separator_byte(bytes[1]);
+    if path.starts_with(r"\\?\") {
+        return parse_windows_verbatim_path(path);
+    }
+    if starts_with_two_separators && bytes.len() >= 3 && bytes[2] == b'?' {
+        return None;
+    }
+    if starts_with_two_separators
+        && bytes.len() >= 4
+        && bytes[2] == b'.'
+        && is_windows_path_separator_byte(bytes[3])
+    {
+        return None;
+    }
+    if starts_with_two_separators {
+        let rest = &path[2..];
+        let mut segments = rest.split(is_windows_path_separator);
+        let server = segments.next()?;
+        let share = segments.next()?;
+        if server.is_empty()
+            || share.is_empty()
+            || matches!(server, "." | "..")
+            || matches!(share, "." | "..")
+        {
+            return None;
+        }
+        let normal_components = collect_windows_normal_components(segments)?;
+        return Some(ParsedWindowsLexicalPath::Unc {
+            server: server.to_string(),
+            share: share.to_string(),
+            normal_components,
+        });
+    }
+    if bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && is_windows_path_separator_byte(bytes[2])
+    {
+        let drive = bytes[0].to_ascii_uppercase() as char;
+        let normal_components =
+            collect_windows_normal_components(path[3..].split(is_windows_path_separator))?;
+        return Some(ParsedWindowsLexicalPath::Drive {
+            drive,
+            normal_components,
+        });
+    }
+    None
+}
+
+/// Windows 词法根目录匹配结果：包含归一化后的特异度与目标剩余相对分量。
+#[cfg(any(not(unix), test))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WindowsRootMatch {
+    pub root_normal_component_count: usize,
+    pub normalized_root_key_len: usize,
+    pub relative_components: Vec<String>,
+}
+
+#[cfg(any(not(unix), test))]
+impl WindowsRootMatch {
+    pub(crate) fn specificity(&self) -> (usize, usize) {
+        (self.root_normal_component_count, self.normalized_root_key_len)
+    }
+
+    pub(crate) fn relative_path(&self) -> PathBuf {
+        let mut path = PathBuf::new();
+        for component in &self.relative_components {
+            path.push(component);
+        }
+        path
+    }
+}
+
+/// 纯词法剥离 Windows 白名单根目录前缀（同时兼容 `F:\...`、`\\?\F:\...`、
+/// `\\server\share\...`、`\\?\UNC\server\share\...` 与 `/`/`\` 混用）。
+///
+/// 根目录与目标均须为绝对盘符或 UNC 路径，任意 `..` 分量直接拒绝；
+/// 根目录必须至少包含一个普通分量（禁止根目录白名单）；verbatim 路径严格仅按 `\\`
+/// 分隔且不归一化 `/` 或 `.`；盘符/UNC 根/分量比较使用 ASCII 大小写不敏感匹配
+/// （`eq_ignore_ascii_case`，避免 Unicode 大小写多字符展开）并严格按分量边界匹配。
+#[cfg(any(not(unix), test))]
+pub(crate) fn strip_windows_lexical_root_str(
+    root: &str,
+    target: &str,
+) -> Option<WindowsRootMatch> {
+    let root_parsed = parse_windows_lexical_path(root)?;
+    let target_parsed = parse_windows_lexical_path(target)?;
+    match (&root_parsed, &target_parsed) {
+        (
+            ParsedWindowsLexicalPath::Drive { drive: rd, .. },
+            ParsedWindowsLexicalPath::Drive { drive: td, .. },
+        ) if rd == td => {}
+        (
+            ParsedWindowsLexicalPath::Unc {
+                server: rs,
+                share: rsh,
+                ..
+            },
+            ParsedWindowsLexicalPath::Unc {
+                server: ts,
+                share: tsh,
+                ..
+            },
+        ) if rs.eq_ignore_ascii_case(ts) && rsh.eq_ignore_ascii_case(tsh) => {}
+        _ => return None,
+    }
+    let root_components = root_parsed.normal_components();
+    if root_components.is_empty() {
+        return None;
+    }
+    let target_components = target_parsed.normal_components();
+    if target_components.len() < root_components.len() {
+        return None;
+    }
+    for (root_component, target_component) in root_components
+        .iter()
+        .zip(target_components.iter())
+    {
+        if !root_component.eq_ignore_ascii_case(target_component) {
+            return None;
+        }
+    }
+    Some(WindowsRootMatch {
+        root_normal_component_count: root_components.len(),
+        normalized_root_key_len: root_parsed.normalized_key().len(),
+        relative_components: target_components[root_components.len()..].to_vec(),
+    })
+}
+
+/// 纯词法剥离白名单根目录前缀（要求 `normalized_root` 不是文件系统根目录），
+/// 同时返回 `(根普通分量数, 归一化根键长度)` 特异度用于最长根选择。
+fn strip_lexical_root(
+    normalized_root: &Path,
+    normalized_target: &Path,
+) -> Option<(PathBuf, (usize, usize))> {
     if normalized_root.parent().is_none() {
         return None;
     }
     #[cfg(unix)]
     {
-        normalized_target
-            .strip_prefix(normalized_root)
-            .ok()
-            .map(Path::to_path_buf)
+        let relative = normalized_target.strip_prefix(normalized_root).ok()?.to_path_buf();
+        let normal_component_count = normalized_root
+            .components()
+            .filter(|component| matches!(component, Component::Normal(_)))
+            .count();
+        let normalized_key_len = normalized_root.to_str()?.len();
+        Some((relative, (normal_component_count, normalized_key_len)))
     }
     #[cfg(not(unix))]
     {
-        let root_comps: Vec<Component<'_>> = normalized_root.components().collect();
-        let target_comps: Vec<Component<'_>> = normalized_target.components().collect();
-        if target_comps.len() < root_comps.len() {
-            return None;
-        }
-        for (rc, tc) in root_comps.iter().zip(target_comps.iter()) {
-            let eq = match (rc, tc) {
-                (Component::RootDir, Component::RootDir) => true,
-                (Component::Prefix(a), Component::Prefix(b)) => a
-                    .as_os_str()
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&b.as_os_str().to_string_lossy()),
-                (Component::Normal(a), Component::Normal(b)) => a
-                    .to_string_lossy()
-                    .eq_ignore_ascii_case(&b.to_string_lossy()),
-                _ => false,
-            };
-            if !eq {
-                return None;
-            }
-        }
-        let mut rel = PathBuf::new();
-        for comp in &target_comps[root_comps.len()..] {
-            rel.push(comp.as_os_str());
-        }
-        Some(rel)
+        let root_str = normalized_root.to_str()?;
+        let target_str = normalized_target.to_str()?;
+        let root_match = strip_windows_lexical_root_str(root_str, target_str)?;
+        let relative = root_match.relative_path();
+        Some((relative, root_match.specificity()))
     }
 }
 
@@ -376,25 +789,28 @@ fn find_matching_raw_allowed_root(
     policy: &McpPolicySnapshot,
     normalized_target: &Path,
 ) -> Result<(PathBuf, PathBuf), FsPolicyError> {
-    let mut matched: Option<(PathBuf, PathBuf)> = None;
+    let mut matched: Option<(PathBuf, PathBuf, (usize, usize))> = None;
     for allowed_root in policy.allowed_directories.iter() {
         let Ok(norm_root) = lexical_normalize_path(allowed_root) else {
             continue;
         };
-        let Some(relative) = strip_lexical_root(&norm_root, normalized_target) else {
+        let Some((relative, specificity)) = strip_lexical_root(&norm_root, normalized_target)
+        else {
             continue;
         };
         let replace = matched
             .as_ref()
-            .map(|(current_root, _)| norm_root.as_os_str().len() > current_root.as_os_str().len())
+            .map(|(_, _, current_specificity)| specificity > *current_specificity)
             .unwrap_or(true);
         if replace {
-            matched = Some((norm_root, relative));
+            matched = Some((norm_root, relative, specificity));
         }
     }
-    matched.ok_or_else(|| {
-        FsPolicyError::OutsideAllowedDirectories(normalized_target.display().to_string())
-    })
+    matched
+        .map(|(raw_root, relative, _)| (raw_root, relative))
+        .ok_or_else(|| {
+            FsPolicyError::OutsideAllowedDirectories(normalized_target.display().to_string())
+        })
 }
 
 fn extension_matches_allowed(extension: &str, allowed_extensions: &[&str]) -> Option<String> {
@@ -753,6 +1169,21 @@ fn validate_existing_directory_without_symlinks(dir: &Path) -> Result<PathBuf, F
     Ok(canonical)
 }
 
+#[cfg(windows)]
+fn simplify_windows_export_path(path: PathBuf) -> PathBuf {
+    match path.to_str() {
+        Some(text) => {
+            let simplified = simplify_windows_verbatim_path(text);
+            if simplified == text {
+                path
+            } else {
+                PathBuf::from(simplified)
+            }
+        }
+        None => path,
+    }
+}
+
 /// 解析并校验受控导出目标。
 ///
 /// - `output_dir == None`：使用应用托管目录 `<data_dir>/exports/`，仅要求
@@ -831,6 +1262,11 @@ pub fn resolve_export_target(
                 )
             };
             let target_path = canonical_dir.join(&validated_name);
+            #[cfg(windows)]
+            let (canonical_dir, target_path) = (
+                simplify_windows_export_path(canonical_dir),
+                simplify_windows_export_path(target_path),
+            );
             Ok(ResolvedExportTarget {
                 target_path,
                 canonical_dir,
@@ -864,6 +1300,11 @@ pub fn resolve_export_target(
                 (canonical, raw_root)
             };
             let target_path = canonical_dir.join(&validated_name);
+            #[cfg(windows)]
+            let (canonical_dir, target_path) = (
+                simplify_windows_export_path(canonical_dir),
+                simplify_windows_export_path(target_path),
+            );
             Ok(ResolvedExportTarget {
                 target_path,
                 canonical_dir,
@@ -3184,6 +3625,18 @@ mod tests {
         snapshot(true, true, vec![allowed_root.to_path_buf()])
     }
 
+    fn expected_export_path(path: PathBuf) -> PathBuf {
+        #[cfg(windows)]
+        {
+            let text = path.to_string_lossy();
+            PathBuf::from(simplify_windows_verbatim_path(text.as_ref()))
+        }
+        #[cfg(not(windows))]
+        {
+            path
+        }
+    }
+
     #[test]
     fn read_requires_file_access_permission() {
         let dir = tempdir().unwrap();
@@ -3505,11 +3958,15 @@ mod tests {
         let target =
             resolve_export_target(&policy, &data_dir, None, "EP01", EXPORT_EXTENSIONS, ".sup")
                 .unwrap();
-        let exports_dir = fs::canonicalize(data_dir.join("exports")).unwrap();
+        let canonical_exports_dir = fs::canonicalize(data_dir.join("exports")).unwrap();
+        let exports_dir = expected_export_path(canonical_exports_dir.clone());
         assert_eq!(target.canonical_dir(), exports_dir);
         assert_eq!(target.file_name(), "EP01.sup");
         assert_eq!(target.extension(), ".sup");
-        assert_eq!(target.target_path(), exports_dir.join("EP01.sup"));
+        assert_eq!(
+            target.target_path(),
+            expected_export_path(canonical_exports_dir.join("EP01.sup"))
+        );
 
         write_controlled_export_file(&target, b"SUP-DATA", false, |publish| publish()).unwrap();
         assert_eq!(fs::read(target.target_path()).unwrap(), b"SUP-DATA");
@@ -3580,10 +4037,13 @@ mod tests {
         )
         .unwrap();
         let canonical_allowed = fs::canonicalize(&allowed).unwrap();
-        assert_eq!(root_target.canonical_dir(), canonical_allowed);
+        assert_eq!(
+            root_target.canonical_dir(),
+            expected_export_path(canonical_allowed.clone())
+        );
         assert_eq!(
             root_target.target_path(),
-            canonical_allowed.join("root-file.srt")
+            expected_export_path(canonical_allowed.join("root-file.srt"))
         );
         write_controlled_export_file(&root_target, b"ROOT", false, |publish| publish()).unwrap();
         assert_eq!(fs::read(root_target.target_path()).unwrap(), b"ROOT");
@@ -3599,7 +4059,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             nested_target.target_path(),
-            fs::canonicalize(&nested).unwrap().join("nested.ass")
+            expected_export_path(fs::canonicalize(&nested).unwrap().join("nested.ass"))
         );
         write_controlled_export_file(&nested_target, b"NESTED", false, |publish| publish())
             .unwrap();
@@ -4298,6 +4758,457 @@ mod tests {
             b"NORMAL-SUP"
         );
         assert_no_export_temp_leftovers(&normal_data.join("exports"));
+    }
+
+    #[test]
+    fn windows_simplify_verbatim_path_safe_and_unsafe_cases() {
+        assert_eq!(
+            simplify_windows_verbatim_path(r"\\?\F:\临时目录\字幕"),
+            r"F:\临时目录\字幕"
+        );
+        assert_eq!(simplify_windows_verbatim_path(r"\\?\f:\a"), r"F:\a");
+        assert_eq!(
+            simplify_windows_verbatim_path(r"\\?\UNC\srv\sh\a"),
+            r"\\srv\sh\a"
+        );
+        assert_eq!(simplify_windows_verbatim_path(r"\\?\UNC\srv\sh"), r"\\srv\sh");
+        assert_eq!(simplify_windows_verbatim_path(r"\\?\F:\"), r"F:\");
+        assert_eq!(
+            simplify_windows_verbatim_path(r"\\?\F:\.hidden"),
+            r"F:\.hidden"
+        );
+        for reserved in [
+            r"\\?\F:\COM¹.srt",
+            r"\\?\F:\COM².srt",
+            r"\\?\F:\COM³.srt",
+            r"\\?\F:\LPT¹.srt",
+            r"\\?\F:\LPT².srt",
+            r"\\?\F:\LPT³.srt",
+            r"\\?\F:\COM0.srt",
+            r"\\?\F:\LPT0.srt",
+        ] {
+            assert_eq!(simplify_windows_verbatim_path(reserved), reserved);
+        }
+
+        for unchanged in [
+            r"F:\a",
+            r"f:/a",
+            r"\\server\share\a",
+            r"\\?\F:\字幕/sub\a.srt",
+            r"\\?\F:\字幕\.\a.srt",
+            r"\\?\F:\字幕\\a.srt",
+            r"\\?\F:\字幕\a\\b.srt",
+            r"\\?\F:\字幕\a/",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo",
+            r"\\?\GLOBALROOT\Device\None",
+            r"\\?\F:relative",
+            r"\\?\UNC\srv",
+            r"\\?\",
+            r"\\?\F:\CON\a",
+            r"\\?\F:\NUL.txt\a",
+            r"\\?\F:\con.srt",
+            r"\\?\F:\COM1\a",
+            r"\\?\F:\LPT9.log\a",
+            r"\\?\F:\dir.\a",
+            r"\\?\F:\dir \a",
+            r"\\?\F:\.\a",
+            r"\\?\F:\..\a",
+            r"\\?\F:\a:b",
+            r"\\?\F:\a?b",
+        ] {
+            assert_eq!(
+                simplify_windows_verbatim_path(unchanged),
+                unchanged,
+                "应保持原样：{unchanged}"
+            );
+        }
+
+        let long_candidate = format!(r"F:\{}", "a".repeat(300));
+        let long_verbatim = format!(r"\\?\{long_candidate}");
+        assert_eq!(
+            simplify_windows_verbatim_path(&long_verbatim),
+            long_verbatim
+        );
+
+        let make = |total_utf16: usize| -> (String, String) {
+            let rest = "a".repeat(total_utf16 - 3);
+            let candidate = format!(r"F:\{rest}");
+            let verbatim = format!(r"\\?\{candidate}");
+            (verbatim, candidate)
+        };
+        let (verbatim_247, candidate_247) = make(247);
+        assert_eq!(
+            simplify_windows_verbatim_path(&verbatim_247),
+            candidate_247
+        );
+        let (verbatim_248, _) = make(248);
+        assert_eq!(simplify_windows_verbatim_path(&verbatim_248), verbatim_248);
+
+        let short_dir = format!(r"F:\{}", "a".repeat(230));
+        assert!(short_dir.encode_utf16().count() < 248);
+        let short_verbatim = format!(r"\\?\{short_dir}");
+        assert_eq!(
+            simplify_windows_verbatim_path(&short_verbatim),
+            short_dir
+        );
+        let joined_target = format!(
+            r"{short_dir}\long_subtitle_export_target_name.srt"
+        );
+        assert!(joined_target.encode_utf16().count() >= 248);
+        let joined_verbatim = format!(r"\\?\{joined_target}");
+        assert_eq!(
+            simplify_windows_verbatim_path(&joined_verbatim),
+            joined_verbatim
+        );
+    }
+
+    #[test]
+    fn windows_lexical_root_matches_verbatim_normal_case_and_separators() {
+        let m = strip_windows_lexical_root_str(
+            r"\\?\F:\临时目录\字幕",
+            r"F:\临时目录\字幕\a.srt",
+        )
+        .expect("verbatim root 应匹配普通目标路径");
+        assert_eq!(m.root_normal_component_count, 2);
+        assert_eq!(m.relative_components, vec!["a.srt"]);
+        assert_eq!(m.relative_path(), PathBuf::from("a.srt"));
+
+        let m = strip_windows_lexical_root_str(
+            r"F:\临时目录\字幕",
+            r"\\?\F:\临时目录\字幕\sub\b.srt",
+        )
+        .expect("普通 root 应匹配 verbatim 目标路径");
+        assert_eq!(m.root_normal_component_count, 2);
+        assert_eq!(m.relative_components, vec!["sub", "b.srt"]);
+
+        let m = strip_windows_lexical_root_str(
+            r"f:/临时目录/字幕",
+            r"\\?\F:\临时目录\字幕\c.srt",
+        )
+        .expect("盘符大小写与正斜杠应兼容");
+        assert_eq!(m.relative_components, vec!["c.srt"]);
+
+        assert!(
+            strip_windows_lexical_root_str(r"F:\Äpfel", r"f:\äpfel\d.srt").is_none(),
+            "ASCII 折叠不得匹配 Unicode 大小写差异"
+        );
+        assert!(
+            strip_windows_lexical_root_str("F:\\İ", "F:\\i\u{0307}\\x.srt").is_none(),
+            "不得因 Unicode 多字符小写展开而误匹配"
+        );
+
+        let m = strip_windows_lexical_root_str(r"F:\字幕\", r"F:\字幕\e.srt")
+            .expect("普通 Win32 路径尾部斜杠应被忽略");
+        assert_eq!(m.relative_components, vec!["e.srt"]);
+
+        let m = strip_windows_lexical_root_str(
+            r"\\?\UNC\Server\Share\Dir",
+            r"\\server\share\dir\a.srt",
+        )
+        .expect("UNC verbatim root 应匹配普通 UNC 目标");
+        assert_eq!(m.root_normal_component_count, 1);
+        assert_eq!(m.relative_components, vec!["a.srt"]);
+
+        let m = strip_windows_lexical_root_str(
+            r"\\server\share\Dir",
+            r"\\?\UNC\SERVER\SHARE\DIR\b.srt",
+        )
+        .expect("普通 UNC root 应匹配 verbatim UNC 目标");
+        assert_eq!(m.relative_components, vec!["b.srt"]);
+
+        let m = strip_windows_lexical_root_str(
+            r"//server/share/dir",
+            r"\\server\SHARE\Dir\c.srt",
+        )
+        .expect("正斜杠 UNC 应兼容");
+        assert_eq!(m.relative_components, vec!["c.srt"]);
+
+        // `.` 与 lexical_normalize_path 一致归一化丢弃。
+        let m = strip_windows_lexical_root_str(r"F:\.\字幕", r"F:\字幕\a.srt")
+            .expect("根目录中的 . 应被归一化");
+        assert_eq!(m.relative_components, vec!["a.srt"]);
+        let m = strip_windows_lexical_root_str(r"F:\字幕", r"F:\.\字幕\a.srt")
+            .expect("目标路径中的 . 应被归一化");
+        assert_eq!(m.relative_components, vec!["a.srt"]);
+    }
+
+    #[test]
+    fn windows_verbatim_rejects_trailing_separator_on_non_root_paths() {
+        for (root, target) in [
+            (r"\\?\F:\字幕\", r"F:\字幕\sub\a.srt"),
+            (r"\\?\UNC\srv\share\字幕\", r"\\srv\share\字幕\sub\a.srt"),
+        ] {
+            assert!(
+                strip_windows_lexical_root_str(root, target).is_none(),
+                "verbatim 非根路径尾随分隔符必须拒绝：{root}"
+            );
+            assert_eq!(simplify_windows_verbatim_path(root), root);
+        }
+
+        for (root, target, simplified) in [
+            (r"\\?\F:\字幕", r"F:\字幕\sub\a.srt", r"F:\字幕"),
+            (
+                r"\\?\UNC\srv\share\字幕",
+                r"\\srv\share\字幕\sub\a.srt",
+                r"\\srv\share\字幕",
+            ),
+        ] {
+            assert!(
+                strip_windows_lexical_root_str(root, target).is_some(),
+                "无尾随分隔符的 verbatim 路径仍应匹配：{root}"
+            );
+            assert_eq!(simplify_windows_verbatim_path(root), simplified);
+        }
+    }
+
+    #[test]
+    fn windows_lexical_root_rejects_verbatim_slash_dot_and_consecutive_separators() {
+        for target in [
+            r"\\?\F:\字幕/sub\a.srt",
+            r"\\?\F:\字幕\.\a.srt",
+            r"\\?\F:\字幕\\a.srt",
+        ] {
+            assert!(
+                strip_windows_lexical_root_str(r"F:\字幕", target).is_none(),
+                "verbatim 目标不得被归一化：{target}"
+            );
+            assert_eq!(simplify_windows_verbatim_path(target), target);
+        }
+        for root in [
+            r"\\?\F:\字幕/sub",
+            r"\\?\F:\字幕\.\sub",
+            r"\\?\F:\字幕\\sub",
+        ] {
+            assert!(
+                strip_windows_lexical_root_str(root, r"\\?\F:\字幕\sub\a.srt").is_none(),
+                "verbatim 根不得被归一化：{root}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_lexical_root_rejects_root_only_boundaries_and_invalid_prefixes() {
+        // 严格分量边界：F:\字幕 不得匹配 F:\字幕2 或 F:\字幕-other。
+        for target in [
+            r"F:\字幕2\x.srt",
+            r"F:\字幕-other\x.srt",
+            r"F:\字幕\x.srt", // 深度反向：root 比目标更深
+        ] {
+            let root = if target == r"F:\字幕\x.srt" {
+                r"F:\字幕\sub"
+            } else {
+                r"F:\字幕"
+            };
+            assert!(
+                strip_windows_lexical_root_str(root, target).is_none(),
+                "不应跨分量匹配：root={root}, target={target}"
+            );
+        }
+
+        // 根目录自身（0 个普通分量）禁止作为白名单根。
+        assert!(strip_windows_lexical_root_str(r"F:\", r"F:\a.srt").is_none());
+        assert!(strip_windows_lexical_root_str(r"\\?\F:\", r"F:\a.srt").is_none());
+        assert!(strip_windows_lexical_root_str(r"\\server\share\", r"\\server\share\a.srt").is_none());
+        assert!(strip_windows_lexical_root_str(r"\\?\UNC\server\share\", r"\\server\share\a.srt").is_none());
+        assert!(strip_windows_lexical_root_str(r"\\server\share", r"\\server\share\a.srt").is_none());
+        assert!(strip_windows_lexical_root_str(r"\\?\UNC\server\share", r"\\server\share\a.srt").is_none());
+
+        // 无效前缀、相对盘符、设备命名空间、非盘符/UNC verbatim 与 `..` 均拒绝。
+        for bad in [
+            r"F:foo",
+            r"F:",
+            r"\\.\C:\foo",
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\foo",
+            r"relative\path",
+            r"\rooted-only\path",
+            r"\\server",
+            r"\\?\UNC\server",
+            r"F:\a\..\b",
+            r"F:\a\.\..\b",
+            "",
+        ] {
+            assert!(
+                strip_windows_lexical_root_str(bad, r"F:\a\b.srt").is_none(),
+                "root 应被拒绝：{bad:?}"
+            );
+            assert!(
+                strip_windows_lexical_root_str(r"F:\a", bad).is_none(),
+                "target 应被拒绝：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_lexical_root_longest_specificity_wins_over_raw_prefix_len() {
+        let target = r"F:\a\b\x.srt";
+        let verbatim_root = r"\\?\F:\a";
+        let deeper_root = r"F:\a\b";
+        assert!(
+            verbatim_root.len() > deeper_root.len(),
+            "原始字节长度会误判 verbatim 根更长"
+        );
+        let verbatim_match = strip_windows_lexical_root_str(verbatim_root, target).unwrap();
+        let deeper_match = strip_windows_lexical_root_str(deeper_root, target).unwrap();
+        assert_eq!(verbatim_match.root_normal_component_count, 1);
+        assert_eq!(deeper_match.root_normal_component_count, 2);
+        assert!(deeper_match.specificity() > verbatim_match.specificity());
+
+        let target = r"F:\字幕\sub\x.srt";
+        let best = [r"\\?\F:\字幕", r"F:\字幕\sub"]
+            .into_iter()
+            .filter_map(|root| strip_windows_lexical_root_str(root, target))
+            .max_by_key(|matched| matched.specificity())
+            .expect("应匹配至少一个根");
+        assert_eq!(best.root_normal_component_count, 2);
+        assert_eq!(best.relative_components, vec!["x.srt"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lexical_normalize_rejects_trailing_separator_on_non_root_verbatim_paths() {
+        for raw in [r"\\?\F:\字幕\", r"\\?\UNC\srv\share\字幕\"] {
+            assert!(
+                lexical_normalize_path(Path::new(raw)).is_err(),
+                "lexical_normalize_path 必须拒绝非根 verbatim 尾随分隔符：{raw}"
+            );
+        }
+        assert!(lexical_normalize_path(Path::new(r"F:\字幕\")).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_lexical_root_fails_closed_on_unpaired_surrogate() {
+        use std::ffi::OsString;
+        use std::os::windows::ffi::OsStringExt;
+
+        let mut wide: Vec<u16> = r"F:\字幕\".encode_utf16().collect();
+        wide.push(0xD800);
+        let unpaired_target = PathBuf::from(OsString::from_wide(&wide));
+        let replacement_root = PathBuf::from("F:\\字幕\\\u{FFFD}");
+        let normal_root = PathBuf::from(r"F:\字幕");
+        let replacement_target = PathBuf::from("F:\\字幕\\\u{FFFD}\\a.srt");
+
+        assert!(strip_lexical_root(&normal_root, &unpaired_target).is_none());
+        assert!(strip_lexical_root(&replacement_root, &unpaired_target).is_none());
+        assert!(strip_lexical_root(&unpaired_target, &replacement_target).is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_accepts_normal_and_verbatim_paths_and_rejects_outside_paths() {
+        use crate::mcp::manager::validate_and_normalize_allowed_directories;
+
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("字幕");
+        let sub = allowed.join("sub");
+        let outside = dir.path().join("outside");
+        fs::create_dir_all(&sub).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let file = sub.join("a.srt");
+        let content = "1\n00:00:00,000 --> 00:00:01,000\nhello\n";
+        fs::write(&file, content).unwrap();
+        let outside_file = outside.join("evil.srt");
+        fs::write(&outside_file, "evil").unwrap();
+
+        let normal_str = allowed.to_string_lossy().into_owned();
+        let verbatim_str = format!(r"\\?\{normal_str}");
+        let canonical_allowed = fs::canonicalize(&allowed).unwrap();
+        let expected_root = {
+            let canonical_str = canonical_allowed.to_string_lossy();
+            simplify_windows_verbatim_path(canonical_str.as_ref())
+        };
+
+        let normalized_verbatim =
+            validate_and_normalize_allowed_directories(&[verbatim_str.clone()]).unwrap();
+        let normalized_normal =
+            validate_and_normalize_allowed_directories(&[normal_str.clone()]).unwrap();
+        assert_eq!(normalized_verbatim, normalized_normal);
+        assert_eq!(normalized_verbatim, vec![expected_root.clone()]);
+
+        let normal_policy = snapshot(true, true, vec![PathBuf::from(&normalized_verbatim[0])]);
+        let legacy_verbatim_policy = snapshot(true, true, vec![PathBuf::from(&verbatim_str)]);
+        let file_normal = file.to_string_lossy().into_owned();
+        let file_verbatim = format!(r"\\?\{file_normal}");
+        for policy in [&normal_policy, &legacy_verbatim_policy] {
+            for path in [&file_normal, &file_verbatim] {
+                let read = read_whitelisted_subtitle_text(policy, Path::new(path)).unwrap();
+                assert_eq!(read.content, content);
+                validate_whitelisted_read_path(policy, Path::new(path), SUBTITLE_READ_EXTENSIONS)
+                    .unwrap();
+            }
+        }
+
+        let outside_normal = outside_file.to_string_lossy().into_owned();
+        let outside_verbatim = format!(r"\\?\{outside_normal}");
+        for path in [&outside_normal, &outside_verbatim] {
+            assert!(matches!(
+                read_whitelisted_subtitle_text(&normal_policy, Path::new(path)),
+                Err(FsPolicyError::OutsideAllowedDirectories(_))
+            ));
+        }
+
+        let target_normal = resolve_export_target(
+            &normal_policy,
+            dir.path(),
+            Some(Path::new(&normal_str)),
+            "out",
+            EXPORT_EXTENSIONS,
+            ".srt",
+        )
+        .unwrap();
+        let target_verbatim = resolve_export_target(
+            &normal_policy,
+            dir.path(),
+            Some(Path::new(&verbatim_str)),
+            "out2",
+            EXPORT_EXTENSIONS,
+            ".srt",
+        )
+        .unwrap();
+        let expected_target_normal = expected_export_path(canonical_allowed.join("out.srt"));
+        let expected_target_verbatim = expected_export_path(canonical_allowed.join("out2.srt"));
+        assert_eq!(target_normal.canonical_dir(), Path::new(&expected_root));
+        assert_eq!(target_verbatim.canonical_dir(), Path::new(&expected_root));
+        assert_eq!(target_normal.target_path(), expected_target_normal);
+        assert_eq!(target_verbatim.target_path(), expected_target_verbatim);
+        write_controlled_export_file(&target_normal, b"DATA", false, |publish| publish()).unwrap();
+        write_controlled_export_file(&target_verbatim, b"DATA2", false, |publish| publish())
+            .unwrap();
+        assert_eq!(fs::read(target_normal.target_path()).unwrap(), b"DATA");
+        assert_eq!(fs::read(target_verbatim.target_path()).unwrap(), b"DATA2");
+    }
+
+    #[test]
+    fn windows_simplify_verbatim_path_dir_and_joined_file_utf16_boundary() {
+        let dir_240 = format!(r"F:\{}", "a".repeat(240 - 3));
+        assert_eq!(dir_240.encode_utf16().count(), 240);
+        let dir_240_verbatim = format!(r"\\?\{dir_240}");
+        let file_248 = format!(r"{dir_240}\out.srt");
+        assert_eq!(file_248.encode_utf16().count(), 248);
+        let file_248_verbatim = format!(r"\\?\{file_248}");
+
+        let simplified_dir_240 = simplify_windows_verbatim_path(&dir_240_verbatim);
+        assert_eq!(simplified_dir_240, dir_240);
+        assert!(!simplified_dir_240.starts_with(r"\\?\"));
+
+        let simplified_file_248 = simplify_windows_verbatim_path(&file_248_verbatim);
+        assert_eq!(simplified_file_248, file_248_verbatim);
+        assert!(simplified_file_248.starts_with(r"\\?\"));
+
+        let dir_239 = format!(r"F:\{}", "a".repeat(239 - 3));
+        assert_eq!(dir_239.encode_utf16().count(), 239);
+        let dir_239_verbatim = format!(r"\\?\{dir_239}");
+        let file_247 = format!(r"{dir_239}\out.srt");
+        assert_eq!(file_247.encode_utf16().count(), 247);
+        let file_247_verbatim = format!(r"\\?\{file_247}");
+
+        let simplified_dir_239 = simplify_windows_verbatim_path(&dir_239_verbatim);
+        assert_eq!(simplified_dir_239, dir_239);
+        assert!(!simplified_dir_239.starts_with(r"\\?\"));
+
+        let simplified_file_247 = simplify_windows_verbatim_path(&file_247_verbatim);
+        assert_eq!(simplified_file_247, file_247);
+        assert!(!simplified_file_247.starts_with(r"\\?\"));
     }
 
     fn assert_no_export_temp_leftovers(dir: &Path) {

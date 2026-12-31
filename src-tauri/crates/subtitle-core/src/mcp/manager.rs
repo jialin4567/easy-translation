@@ -252,15 +252,42 @@ fn atomic_write_private_file(dir: &Path, file_name: &str, bytes: &[u8]) -> Resul
     Ok(())
 }
 
+/// 仅用于 Windows 旧版 v1.3.0 持久化配置/守护记录兼容的身份键：
+/// 将安全的 `\\?\F:\...` 化简为 `F:\...`，使旧格式与新版规范化结果保持比较一致。
+#[cfg(any(windows, test))]
+fn windows_allowed_directory_identity(dir: &str) -> String {
+    super::fs_policy::simplify_windows_verbatim_path(dir)
+}
+
+/// 目录白名单字符串的身份归一化键。
+///
+/// 仅在 Windows 上对 verbatim 路径做简化；Unix/macOS 保持逐字节精确比较，
+/// 绝不改写或大小写折叠路径。
+#[cfg(windows)]
+fn allowed_directory_identity(dir: &str) -> String {
+    windows_allowed_directory_identity(dir)
+}
+
+#[cfg(not(windows))]
+fn allowed_directory_identity(dir: &str) -> String {
+    dir.to_string()
+}
+
 /// 读取撤权守护记录；缺失视为无额外限制，损坏/不可读/符号链接/旧版不完整按最保守全开处理。
 pub fn load_revocation_guard(data_dir: &Path) -> McpRevocationGuard {
     let path = revocation_guard_path(data_dir);
-    match read_regular_file_no_follow(&path) {
+    let mut guard = match read_regular_file_no_follow(&path) {
         Ok(None) => McpRevocationGuard::default(),
         Ok(Some(bytes)) => serde_json::from_slice::<McpRevocationGuard>(&bytes)
             .unwrap_or_else(|_| McpRevocationGuard::conservative()),
         Err(_) => McpRevocationGuard::conservative(),
+    };
+    if let Some(directories) = guard.allowed_directories.as_mut() {
+        for dir in directories.iter_mut() {
+            *dir = allowed_directory_identity(dir);
+        }
     }
+    guard
 }
 
 /// 原子保存撤权守护记录（临时文件 `create_new` + Unix `0o600` + fsync + rename + 目录 fsync）。
@@ -395,6 +422,12 @@ pub fn validate_and_normalize_allowed_directories(
         if canonical.parent().is_none() {
             return Err(format!("不允许将文件系统根目录加入 MCP 允许访问目录：{raw}"));
         }
+        #[cfg(windows)]
+        let normalized_dir = {
+            let canonical_str = canonical.to_string_lossy();
+            super::fs_policy::simplify_windows_verbatim_path(canonical_str.as_ref())
+        };
+        #[cfg(not(windows))]
         let normalized_dir = canonical.to_string_lossy().into_owned();
         if !normalized.iter().any(|existing| existing == &normalized_dir) {
             normalized.push(normalized_dir);
@@ -405,13 +438,23 @@ pub fn validate_and_normalize_allowed_directories(
 
 fn intersect_strings(left: &[String], right: &[String]) -> Vec<String> {
     left.iter()
-        .filter(|item| right.iter().any(|other| other == *item))
-        .cloned()
+        .filter(|item| {
+            let item_key = allowed_directory_identity(item);
+            right
+                .iter()
+                .any(|other| allowed_directory_identity(other) == item_key)
+        })
+        .map(|item| allowed_directory_identity(item))
         .collect()
 }
 
 fn has_removed_directory(old: &[String], next: &[String]) -> bool {
-    old.iter().any(|dir| !next.iter().any(|next_dir| next_dir == dir))
+    old.iter().any(|dir| {
+        let dir_key = allowed_directory_identity(dir);
+        !next
+            .iter()
+            .any(|next_dir| allowed_directory_identity(next_dir) == dir_key)
+    })
 }
 
 fn apply_guard_clamps(config: &mut McpConfig, guard: &McpRevocationGuard) {
@@ -420,9 +463,14 @@ fn apply_guard_clamps(config: &mut McpConfig, guard: &McpRevocationGuard) {
     }
     config.permissions = config.permissions.intersect(guard.permissions);
     if let Some(allowed) = guard.allowed_directories.as_ref() {
-        config
-            .allowed_directories
-            .retain(|dir| allowed.iter().any(|allowed_dir| allowed_dir == dir));
+        let allowed_keys: Vec<String> = allowed
+            .iter()
+            .map(|dir| allowed_directory_identity(dir))
+            .collect();
+        config.allowed_directories.retain(|dir| {
+            let dir_key = allowed_directory_identity(dir);
+            allowed_keys.iter().any(|allowed_key| *allowed_key == dir_key)
+        });
     }
 }
 
@@ -1407,11 +1455,12 @@ impl McpManager {
                 file_access: guard.permissions.file_access || !next.permissions.file_access,
             };
             if let Some(allowed) = guard.allowed_directories.as_ref() {
-                if next
-                    .allowed_directories
-                    .iter()
-                    .all(|dir| allowed.iter().any(|allowed_dir| allowed_dir == dir))
-                {
+                if next.allowed_directories.iter().all(|dir| {
+                    let dir_key = allowed_directory_identity(dir);
+                    allowed
+                        .iter()
+                        .any(|allowed_dir| allowed_directory_identity(allowed_dir) == dir_key)
+                }) {
                     guard.allowed_directories = None;
                 }
             }
@@ -3090,10 +3139,16 @@ mod tests {
     }
 
     fn canonical_string(path: &Path) -> String {
-        fs::canonicalize(path)
-            .unwrap()
-            .to_string_lossy()
-            .into_owned()
+        let canonical = fs::canonicalize(path).unwrap();
+        #[cfg(windows)]
+        {
+            let text = canonical.to_string_lossy();
+            crate::mcp::fs_policy::simplify_windows_verbatim_path(text.as_ref())
+        }
+        #[cfg(not(windows))]
+        {
+            canonical.to_string_lossy().into_owned()
+        }
     }
 
     fn free_port() -> u16 {
@@ -3625,9 +3680,20 @@ mod tests {
             assert_eq!(accepted, vec![canonical_string(&child)]);
         }
 
-        let root_arg = "/".to_string();
+        let temp_canonical = PathBuf::from(canonical_string(root));
+        let fs_root: PathBuf = temp_canonical
+            .components()
+            .take_while(|component| matches!(component, Component::Prefix(_) | Component::RootDir))
+            .collect();
+        let root_arg = fs_root.to_string_lossy().into_owned();
         let err = validate_and_normalize_allowed_directories(&[root_arg]).unwrap_err();
         assert!(err.contains("根目录"), "{err}");
+
+        #[cfg(windows)]
+        {
+            let err = validate_and_normalize_allowed_directories(&["/".to_string()]).unwrap_err();
+            assert!(err.contains("必须为绝对路径"), "{err}");
+        }
 
         let parent_segment = nested.join("..").to_string_lossy().into_owned();
         let err = validate_and_normalize_allowed_directories(&[parent_segment]).unwrap_err();
@@ -3676,6 +3742,85 @@ mod tests {
             read_settings_json(&ctx)["allowedDirectories"],
             json!([beta_canonical, alpha_canonical])
         );
+    }
+
+    #[test]
+    fn windows_allowed_directory_identity_normalizes_legacy_verbatim_paths() {
+        let simplified = r"F:\临时目录\字幕".to_string();
+        let verbatim = r"\\?\F:\临时目录\字幕".to_string();
+        assert_eq!(windows_allowed_directory_identity(&verbatim), simplified);
+
+        #[cfg(not(windows))]
+        assert_eq!(allowed_directory_identity(&verbatim), verbatim);
+
+        #[cfg(windows)]
+        {
+            assert_eq!(allowed_directory_identity(&verbatim), simplified);
+            assert_eq!(
+                intersect_strings(&[verbatim.clone()], &[simplified.clone()]),
+                vec![simplified.clone()]
+            );
+            assert!(!has_removed_directory(
+                &[verbatim.clone()],
+                &[simplified.clone()]
+            ));
+
+            let mut clamped = McpConfig::default();
+            clamped.allowed_directories = vec![simplified.clone()];
+            let guard = McpRevocationGuard {
+                allowed_directories: Some(vec![verbatim.clone()]),
+                ..Default::default()
+            };
+            apply_guard_clamps(&mut clamped, &guard);
+            assert_eq!(clamped.allowed_directories, vec![simplified.clone()]);
+
+            let (_dir, ctx) = test_context();
+            fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+            save_revocation_guard(
+                &ctx.paths.data_dir,
+                &McpRevocationGuard {
+                    allowed_directories: Some(vec![verbatim]),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let loaded = load_revocation_guard(&ctx.paths.data_dir);
+            assert_eq!(loaded.allowed_directories, Some(vec![simplified]));
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn non_windows_guard_identity_preserves_verbatim_and_exact_case_sensitive_paths() {
+        let verbatim = r"\\?\F:\字幕".to_string();
+        assert_eq!(allowed_directory_identity(&verbatim), verbatim);
+
+        let (_dir, ctx) = test_context();
+        fs::create_dir_all(&ctx.paths.data_dir).unwrap();
+        save_revocation_guard(
+            &ctx.paths.data_dir,
+            &McpRevocationGuard {
+                allowed_directories: Some(vec![verbatim.clone()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let loaded = load_revocation_guard(&ctx.paths.data_dir);
+        assert_eq!(loaded.allowed_directories, Some(vec![verbatim]));
+
+        let upper = "/tmp/字幕/A".to_string();
+        let lower = "/tmp/字幕/a".to_string();
+        assert!(intersect_strings(&[upper.clone()], &[lower.clone()]).is_empty());
+        assert!(has_removed_directory(&[upper.clone()], &[lower.clone()]));
+
+        let mut clamped = McpConfig::default();
+        clamped.allowed_directories = vec![upper];
+        let guard = McpRevocationGuard {
+            allowed_directories: Some(vec![lower]),
+            ..Default::default()
+        };
+        apply_guard_clamps(&mut clamped, &guard);
+        assert!(clamped.allowed_directories.is_empty());
     }
 
     #[tokio::test]

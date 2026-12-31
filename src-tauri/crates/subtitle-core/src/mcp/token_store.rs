@@ -104,6 +104,7 @@ fn validate_token_format(token: &str) -> Result<(), String> {
 }
 
 pub(crate) const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+#[cfg(test)]
 const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
 
 /// 纯分类校验：同时拒绝符号链接、任意重解析点与非普通文件。
@@ -494,6 +495,7 @@ where
     publish_new_token_with(dir, token, durable_ancestor, &mut sync_dir, before_publish)
 }
 
+#[cfg(test)]
 fn write_token_if_missing_hooked<S, H>(
     dir: &Path,
     token: &str,

@@ -11,6 +11,7 @@ import {
   McpSettingsModal,
   McpSingleFlightGate,
   addAllowedDirectory,
+  allowedDirectoryDedupKey,
   attemptMcpDialogClose,
   buildMcpClientConfig,
   buildMcpListenUrl,
@@ -20,6 +21,7 @@ import {
   createDraftRaceController,
   createStatusPushSequencer,
   createTokenOpRaceController,
+  formatAllowedDirectoryDisplay,
   groupMcpToolsByTier,
   isMcpConfigEqual,
   normalizeAllowedDirectories,
@@ -312,6 +314,149 @@ describe('buildMcpClientConfig', () => {
       mcpServers: Record<string, { headers: { Authorization: string } }>;
     };
     expect(parsed.mcpServers['subtitle-master'].headers.Authorization).toBe('Bearer token-abc');
+  });
+});
+
+describe('Windows verbatim path display and deduplication', () => {
+  it('formats verbatim drive and UNC paths for display without touching other paths', () => {
+    expect(formatAllowedDirectoryDisplay('\\\\?\\F:\\临时目录\\字幕')).toBe(
+      'F:\\临时目录\\字幕',
+    );
+    expect(formatAllowedDirectoryDisplay('\\\\?\\f:\\sub')).toBe('F:\\sub');
+    expect(formatAllowedDirectoryDisplay('\\\\?\\UNC\\srv\\share\\dir')).toBe(
+      '\\\\srv\\share\\dir',
+    );
+    expect(formatAllowedDirectoryDisplay('\\\\?\\unc\\srv\\share\\dir')).toBe(
+      '\\\\srv\\share\\dir',
+    );
+    expect(formatAllowedDirectoryDisplay('F:\\normal')).toBe('F:\\normal');
+    expect(formatAllowedDirectoryDisplay('/Users/me/subs')).toBe('/Users/me/subs');
+    expect(formatAllowedDirectoryDisplay('/home/me/subs')).toBe('/home/me/subs');
+  });
+
+  it('deduplicates verbatim and standard Windows drive paths', () => {
+    expect(
+      normalizeAllowedDirectories([
+        '\\\\?\\F:\\临时目录\\字幕',
+        'F:\\临时目录\\字幕',
+        'f:/临时目录/字幕/',
+      ]),
+    ).toEqual(['\\\\?\\F:\\临时目录\\字幕']);
+    expect(allowedDirectoryDedupKey('\\\\?\\F:\\临时目录\\字幕')).toBe(
+      allowedDirectoryDedupKey('F:\\临时目录\\字幕'),
+    );
+    expect(allowedDirectoryDedupKey('f:/临时目录/字幕/')).toBe('f:\\临时目录\\字幕');
+    expect(allowedDirectoryDedupKey('C:\\')).toBe('c:\\');
+    expect(allowedDirectoryDedupKey('C:\\\\foo\\\\bar\\\\')).toBe('c:\\foo\\bar');
+  });
+
+  it('deduplicates verbatim and standard UNC paths', () => {
+    expect(
+      normalizeAllowedDirectories([
+        '\\\\?\\UNC\\Srv\\Share\\Dir',
+        '\\\\srv\\share\\dir\\',
+      ]),
+    ).toEqual(['\\\\?\\UNC\\Srv\\Share\\Dir']);
+    expect(allowedDirectoryDedupKey('\\\\?\\UNC\\Srv\\Share\\Dir')).toBe(
+      allowedDirectoryDedupKey('\\\\srv\\share\\dir\\'),
+    );
+    expect(allowedDirectoryDedupKey('//Srv/Share/Dir//', true)).toBe(
+      '\\\\srv\\share\\dir',
+    );
+    expect(allowedDirectoryDedupKey('\\\\srv\\share\\')).toBe('\\\\srv\\share');
+  });
+
+  it('preserves exact case-sensitivity for Unix paths', () => {
+    expect(normalizeAllowedDirectories(['/tmp/A', '/tmp/a'])).toEqual([
+      '/tmp/A',
+      '/tmp/a',
+    ]);
+    expect(allowedDirectoryDedupKey('/tmp/A')).toBe('/tmp/A');
+    expect(allowedDirectoryDedupKey('/tmp/a')).toBe('/tmp/a');
+    expect(allowedDirectoryDedupKey('  /tmp/A  ')).toBe('/tmp/A');
+  });
+
+  it('leaves unsafe verbatim paths untouched for display and keeps them distinct', () => {
+    const forwardSlash = '\\\\?\\F:\\a/b';
+    const missingShare = '\\\\?\\UNC\\srv';
+    const trailingDot = '\\\\?\\F:\\sub.';
+    const trailingBackslash = '\\\\?\\F:\\sub\\';
+    const reserved = '\\\\?\\F:\\CON';
+    const parentSegment = '\\\\?\\F:\\a\\..\\b';
+    const standardWord = 'F:\\a\\b';
+    const standardSub = 'F:\\sub';
+    const standardTrailingDot = 'F:\\sub.';
+
+    expect(formatAllowedDirectoryDisplay(forwardSlash)).toBe(forwardSlash);
+    expect(formatAllowedDirectoryDisplay(missingShare)).toBe(missingShare);
+    expect(formatAllowedDirectoryDisplay(reserved)).toBe(reserved);
+    expect(formatAllowedDirectoryDisplay(parentSegment)).toBe(parentSegment);
+
+    expect(allowedDirectoryDedupKey(forwardSlash)).not.toBe(
+      allowedDirectoryDedupKey(standardWord),
+    );
+    expect(allowedDirectoryDedupKey(trailingDot)).not.toBe(
+      allowedDirectoryDedupKey(standardTrailingDot),
+    );
+    expect(allowedDirectoryDedupKey(trailingBackslash)).not.toBe(
+      allowedDirectoryDedupKey(standardSub),
+    );
+    expect(
+      normalizeAllowedDirectories([forwardSlash, standardWord]),
+    ).toEqual([forwardSlash, standardWord]);
+  });
+
+  it('does not trim verbatim paths before validation or preservation', () => {
+    const verbatim = '\\\\?\\F:\\sub ';
+    const standard = 'F:\\sub';
+    expect(formatAllowedDirectoryDisplay(verbatim)).toBe(verbatim);
+    expect(allowedDirectoryDedupKey(verbatim)).not.toBe(
+      allowedDirectoryDedupKey(standard),
+    );
+    expect(normalizeAllowedDirectories([verbatim, standard])).toEqual([
+      verbatim,
+      standard,
+    ]);
+    expect(removeAllowedDirectory([verbatim, standard], standard)).toEqual([
+      verbatim,
+    ]);
+  });
+
+  it('only treats forward-slash UNC as Windows paths on Windows hosts', () => {
+    expect(
+      normalizeAllowedDirectories(['//tmp/A', '//tmp/a'], false),
+    ).toEqual(['//tmp/A', '//tmp/a']);
+    expect(removeAllowedDirectory(['//tmp/A', '//tmp/a'], '//tmp/A', false)).toEqual([
+      '//tmp/a',
+    ]);
+    expect(allowedDirectoryDedupKey('//tmp/A', false)).toBe('//tmp/A');
+
+    expect(
+      normalizeAllowedDirectories(
+        [
+          '//Srv/Share/Dir',
+          '\\\\?\\UNC\\Srv\\Share\\Dir',
+          '\\\\srv\\share\\dir\\',
+        ],
+        true,
+      ),
+    ).toEqual(['//Srv/Share/Dir']);
+    expect(allowedDirectoryDedupKey('//Srv/Share/Dir', true)).toBe(
+      allowedDirectoryDedupKey('\\\\?\\UNC\\Srv\\Share\\Dir', true),
+    );
+  });
+
+  it('treats verbatim and simplified backend paths as equal in isMcpConfigEqual', () => {
+    const base = makeConfig({ allowedDirectories: ['\\\\?\\F:\\sub'] });
+    expect(
+      isMcpConfigEqual(base, makeConfig({ allowedDirectories: ['F:\\sub'] })),
+    ).toBe(true);
+    expect(
+      isMcpConfigEqual(base, makeConfig({ allowedDirectories: ['f:/sub/'] })),
+    ).toBe(true);
+    expect(
+      isMcpConfigEqual(base, makeConfig({ allowedDirectories: ['F:\\other'] })),
+    ).toBe(false);
   });
 });
 

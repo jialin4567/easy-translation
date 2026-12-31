@@ -128,28 +128,191 @@ function clonePermissions(input: Partial<McpPermissions> | null | undefined): Mc
   };
 }
 
+function asciiLowercase(value: string): string {
+  return value.replace(/[A-Z]/g, (char) =>
+    String.fromCharCode(char.charCodeAt(0) + 32),
+  );
+}
+
+function isWindowsHost(): boolean {
+  if (typeof navigator === 'undefined') return false;
+  const platform =
+    typeof navigator.platform === 'string' && navigator.platform.length > 0
+      ? navigator.platform
+      : typeof navigator.userAgent === 'string'
+        ? navigator.userAgent
+        : '';
+  return /Win/i.test(platform);
+}
+
+function isWindowsReservedDosDeviceName(stem: string): boolean {
+  const lower = asciiLowercase(stem);
+  if (lower === 'con' || lower === 'prn' || lower === 'aux' || lower === 'nul') {
+    return true;
+  }
+  return /^(?:com|lpt)[0-9\u00b9\u00b2\u00b3]$/.test(lower);
+}
+
+function isSafeWindowsStandardComponent(segment: string): boolean {
+  if (
+    segment.length === 0 ||
+    segment === '.' ||
+    segment === '..' ||
+    segment.endsWith('.') ||
+    segment.endsWith(' ')
+  ) {
+    return false;
+  }
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(segment)) return false;
+  if (/[<>:"|?*]/.test(segment)) return false;
+  const stem = segment.split('.')[0].trim();
+  return !isWindowsReservedDosDeviceName(stem);
+}
+
+function areSafeWindowsComponents(components: string[]): boolean {
+  return components.every(isSafeWindowsStandardComponent);
+}
+
+/**
+ * 解析可安全简化回标准 Win32 路径的 verbatim 路径；与 Rust
+ * `simplify_windows_verbatim_path` 的结构与分量安全规则保持一致。
+ */
+function parseSafeWindowsVerbatimPath(raw: string): string | null {
+  if (!raw.startsWith('\\\\?\\')) return null;
+  const rest = raw.slice(4);
+  if (rest.includes('/')) return null;
+  if (rest.length >= 3 && /^[A-Za-z]:\\/.test(rest)) {
+    const drive = rest[0].toUpperCase();
+    const tail = rest.slice(3);
+    const components = tail === '' ? [] : tail.split('\\');
+    if (!areSafeWindowsComponents(components)) return null;
+    return `${drive}:\\${tail}`;
+  }
+  if (
+    rest.length >= 4 &&
+    asciiLowercase(rest.slice(0, 3)) === 'unc' &&
+    rest[3] === '\\'
+  ) {
+    const tail = rest.slice(4);
+    if (!tail) return null;
+    const segments = tail.split('\\');
+    if (segments.length < 2) return null;
+    const server = segments[0];
+    const share = segments[1];
+    let components = segments.slice(2);
+    if (components.length === 1 && components[0] === '') {
+      components = [];
+    }
+    if (
+      !isSafeWindowsStandardComponent(server) ||
+      !isSafeWindowsStandardComponent(share) ||
+      !areSafeWindowsComponents(components)
+    ) {
+      return null;
+    }
+    return `\\\\${tail}`;
+  }
+  return null;
+}
+
+/** 仅用于展示：安全去掉 Windows verbatim（\\?\）前缀，不修改存储值。 */
+export function formatAllowedDirectoryDisplay(raw: string): string {
+  const simplified = parseSafeWindowsVerbatimPath(raw);
+  return simplified ?? raw;
+}
+
+/**
+ * 仅用于去重/比较的键：Windows 路径按形态做分隔符与 ASCII 大小写归一化，
+ * 非 Windows 路径（如 Unix）保留 trim 后的原样大小写。
+ * 前导 `//` 仅在 Windows 主机上按 UNC 处理，避免合并 Unix `//tmp/A` 与 `//tmp/a`。
+ */
+export function allowedDirectoryDedupKey(
+  raw: string,
+  isWindows: boolean = isWindowsHost(),
+): string {
+  if (raw.startsWith('\\\\?\\')) {
+    const simplified = parseSafeWindowsVerbatimPath(raw);
+    if (simplified === null) return `verbatim:${raw}`;
+    const key =
+      simplified.startsWith('\\\\') && simplified.endsWith('\\')
+        ? simplified.replace(/\\+$/, '')
+        : simplified;
+    return asciiLowercase(key);
+  }
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('\\\\?\\')) {
+    const simplified = parseSafeWindowsVerbatimPath(trimmed);
+    if (simplified === null) return `verbatim:${trimmed}`;
+    const key =
+      simplified.startsWith('\\\\') && simplified.endsWith('\\')
+        ? simplified.replace(/\\+$/, '')
+        : simplified;
+    return asciiLowercase(key);
+  }
+  if (/^[A-Za-z]:[\\/]/.test(trimmed)) {
+    let normalized = trimmed.replace(/\//g, '\\').replace(/\\{2,}/g, '\\');
+    if (normalized.length > 3 && normalized.endsWith('\\')) {
+      normalized = normalized.replace(/\\+$/, '');
+    }
+    return asciiLowercase(normalized);
+  }
+  const isBackslashUnc =
+    trimmed.startsWith('\\\\') &&
+    /^\\\\[^\\/]+[\\/][^\\/]+/.test(trimmed);
+  const isForwardSlashUnc =
+    isWindows &&
+    trimmed.startsWith('//') &&
+    /^\/\/[^\\/]+[\\/][^\\/]+/.test(trimmed);
+  if (isBackslashUnc || isForwardSlashUnc) {
+    const withBackslashes = trimmed.replace(/\//g, '\\');
+    const tail = withBackslashes
+      .slice(2)
+      .replace(/\\{2,}/g, '\\')
+      .replace(/\\+$/, '');
+    return asciiLowercase(`\\\\${tail}`);
+  }
+  return trimmed;
+}
+
 /** 归一化目录白名单：丢弃非字符串/空白项，去除首尾空白并按原顺序去重。 */
-export function normalizeAllowedDirectories(directories: unknown): string[] {
+export function normalizeAllowedDirectories(
+  directories: unknown,
+  isWindows: boolean = isWindowsHost(),
+): string[] {
   if (!Array.isArray(directories)) return [];
   const result: string[] = [];
+  const seenKeys = new Set<string>();
   for (const item of directories) {
     if (typeof item !== 'string') continue;
-    const trimmed = item.trim();
-    if (!trimmed) continue;
-    if (!result.includes(trimmed)) result.push(trimmed);
+    const candidate = item.startsWith('\\\\?\\') ? item : item.trim();
+    if (!candidate) continue;
+    const key = allowedDirectoryDedupKey(candidate, isWindows);
+    if (seenKeys.has(key)) continue;
+    seenKeys.add(key);
+    result.push(candidate);
   }
   return result;
 }
 
 /** 向白名单追加目录：去空白、去重并保持原顺序。 */
-export function addAllowedDirectory(directories: string[], directory: string): string[] {
-  return normalizeAllowedDirectories([...directories, directory]);
+export function addAllowedDirectory(
+  directories: string[],
+  directory: string,
+  isWindows: boolean = isWindowsHost(),
+): string[] {
+  return normalizeAllowedDirectories([...directories, directory], isWindows);
 }
 
 /** 从白名单移除指定目录。 */
-export function removeAllowedDirectory(directories: string[], directory: string): string[] {
-  const target = directory.trim();
-  return normalizeAllowedDirectories(directories).filter((item) => item !== target);
+export function removeAllowedDirectory(
+  directories: string[],
+  directory: string,
+  isWindows: boolean = isWindowsHost(),
+): string[] {
+  const targetKey = allowedDirectoryDedupKey(directory, isWindows);
+  return normalizeAllowedDirectories(directories, isWindows).filter(
+    (item) => allowedDirectoryDedupKey(item, isWindows) !== targetKey,
+  );
 }
 
 export function cloneMcpConfig(config: McpConfig | null | undefined): McpConfig {
@@ -170,7 +333,11 @@ export function cloneMcpConfig(config: McpConfig | null | undefined): McpConfig 
 }
 
 /** 比较两份 MCP 配置（含 4 项权限位与目录白名单顺序）是否一致。 */
-export function isMcpConfigEqual(left: McpConfig, right: McpConfig): boolean {
+export function isMcpConfigEqual(
+  left: McpConfig,
+  right: McpConfig,
+  isWindows: boolean = isWindowsHost(),
+): boolean {
   if (
     left.enabled !== right.enabled ||
     left.port !== right.port ||
@@ -195,7 +362,9 @@ export function isMcpConfigEqual(left: McpConfig, right: McpConfig): boolean {
   }
   if (left.allowedDirectories.length !== right.allowedDirectories.length) return false;
   return left.allowedDirectories.every(
-    (directory, index) => directory === right.allowedDirectories[index],
+    (directory, index) =>
+      allowedDirectoryDedupKey(directory, isWindows) ===
+      allowedDirectoryDedupKey(right.allowedDirectories[index], isWindows),
   );
 }
 
@@ -715,7 +884,14 @@ function McpSettingsDialog({
       const picked = await pickAllowedDirectory();
       if (!isMountedRef.current || picked === null) return;
       const current = draftRef.current;
-      if (current.allowedDirectories.includes(picked)) return;
+      const pickedKey = allowedDirectoryDedupKey(picked);
+      if (
+        current.allowedDirectories.some(
+          (directory) => allowedDirectoryDedupKey(directory) === pickedKey,
+        )
+      ) {
+        return;
+      }
       markDraftEdited();
       setDraftConfig({
         ...current,
@@ -1397,7 +1573,7 @@ function McpSettingsDialog({
                           className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-line-soft bg-bg px-3 py-1.5"
                         >
                           <code className="min-w-0 break-all font-mono text-[0.75rem] text-fg">
-                            {directory}
+                            {formatAllowedDirectoryDisplay(directory)}
                           </code>
                           <button
                             type="button"

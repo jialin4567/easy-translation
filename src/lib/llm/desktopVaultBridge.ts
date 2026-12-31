@@ -1,5 +1,6 @@
 import builtinPresets from '../../../shared/builtin-presets.json';
 import {
+  appPresetsLoad,
   appPresetsSync,
   isTauriRuntime,
   llmVaultClearApiKey,
@@ -7,9 +8,11 @@ import {
   llmVaultMigrate,
   llmVaultSaveCleanerConfig,
   llmVaultSaveTranslationStore,
+  type AppPresetsSnapshot,
   type AppPresetsSyncPayload,
   type AppPresetsSyncResult,
   type DesktopAssStylePreset,
+  type DesktopCustomStylePreset,
   type DesktopVaultLlmConfig,
   type DesktopVaultLlmProfile,
   type DesktopVaultSnapshot,
@@ -19,6 +22,10 @@ import {
   type VaultScope,
 } from '../tauri';
 import type { LlmConfig, LlmProfile, LlmProfileStore } from './configStore';
+import {
+  hydrateAssPresetsFromBackend,
+  loadAssSettingsSnapshot,
+} from '@/modules/ass-converter/presets';
 
 /**
  * 桌面端权威 Vault 与本地缓存之间的同步桥。
@@ -34,7 +41,6 @@ const LLM_CONFIG_STORAGE_KEY = 'subtitle_pipeline_llm_config_v1';
 const CLEANER_LLM_CONFIG_STORAGE_KEY = 'subtitle_pipeline_cleaner_llm_config_v1';
 const PROMPT_TEMPLATES_STORAGE_KEY = 'subtitle_pipeline_prompt_templates_v1';
 const GLOSSARIES_STORAGE_KEY = 'subtitle_pipeline_glossaries_v1';
-const ASS_SETTINGS_STORAGE_KEY = 'srt2ass_settings_v1';
 export const AI_REVIEW_PROMPT_STORAGE_KEY = 'subtitle_pipeline_ai_review_prompt_v1';
 
 const CONFIG_IMPORTED_EVENT = 'subtitle_pipeline:config-imported';
@@ -65,6 +71,8 @@ export interface DesktopVaultBridgeIpcClient {
     profileId: string | null,
     expectedRevision: number,
   ): Promise<DesktopVaultSnapshot>;
+  /** 可选：旧测试客户端可能未注入该读取方法。 */
+  appPresetsLoad?(): Promise<AppPresetsSnapshot>;
   syncAppPresets(
     payload: AppPresetsSyncPayload,
     expectedRevision: number,
@@ -89,6 +97,30 @@ export type DesktopVaultBaselineState =
 interface LocalBaseSnapshot {
   translation: LlmProfileStore;
   cleaner: LlmConfig;
+}
+
+/** 显式的 ASS 自定义预设变更增量（仅记录用户/调用方明确做出的修改）。 */
+export interface PendingAssPresetDelta {
+  upserts: Map<string, DesktopCustomStylePreset>;
+  deletes: Set<string>;
+  defaultPresetId: string | null;
+  hasDefaultChange: boolean;
+}
+
+type NonAssPresetSection = 'promptTemplates' | 'glossaries' | 'cleanerPrompt';
+
+interface BackendPresetsBaseline {
+  revision: number;
+  customPromptTemplates: SyncedPromptTemplate[];
+  glossaries: SyncedGlossaryItem[];
+  cleanerCustomPrompt: string | null;
+  customStylePresets: DesktopCustomStylePreset[];
+  defaultStylePresetId: string | null;
+}
+
+interface AssPresetStateLike {
+  customPresets?: readonly { id: string; name: string; style: unknown }[];
+  defaultPresetId?: string | null;
 }
 
 interface BootstrapBaselineCheck {
@@ -126,8 +158,23 @@ interface BridgeRuntime {
   /** 最近一次 bootstrap 校验结果，供冷启动写入判断远端是否与初始本地基线分歧。 */
   bootstrapBaselineCheck: BootstrapBaselineCheck | null;
   presetsRevision: number;
+  /** 最近一次从 Rust 权威预设存储读取或成功写入确认的快照基线。 */
+  lastBackendPresetsSnapshot: BackendPresetsBaseline | null;
+  /** 尚未同步到后端的显式 ASS 预设变更增量。 */
+  pendingAssDelta: PendingAssPresetDelta;
+  /** 本地已修改但尚未同步的非 ASS 分节（提示词 / 术语表 / 清理自定义提示词）。 */
+  pendingNonAssSections: Set<NonAssPresetSection>;
   vaultQueue: Promise<void>;
   presetsQueue: Promise<void>;
+}
+
+function createEmptyPendingAssDelta(): PendingAssPresetDelta {
+  return {
+    upserts: new Map(),
+    deletes: new Set(),
+    defaultPresetId: null,
+    hasDefaultChange: false,
+  };
 }
 
 function createRuntime(): BridgeRuntime {
@@ -146,6 +193,9 @@ function createRuntime(): BridgeRuntime {
     coldStartPreEditBase: { translation: null, cleaner: null },
     bootstrapBaselineCheck: null,
     presetsRevision: 0,
+    lastBackendPresetsSnapshot: null,
+    pendingAssDelta: createEmptyPendingAssDelta(),
+    pendingNonAssSections: new Set(),
     vaultQueue: Promise.resolve(),
     presetsQueue: Promise.resolve(),
   };
@@ -216,6 +266,7 @@ function resolveIpcClient(): DesktopVaultBridgeIpcClient {
       llmVaultSaveCleanerConfig(config, expectedRevision),
     clearApiKey: (scope, profileId, expectedRevision) =>
       llmVaultClearApiKey(scope, profileId, expectedRevision),
+    appPresetsLoad: () => appPresetsLoad(),
     syncAppPresets: (payload, expectedRevision) => appPresetsSync(payload, expectedRevision),
   };
 }
@@ -617,22 +668,274 @@ function collectCleanerCustomPrompt(): string | null {
   return raw.trim().length > 0 ? raw : null;
 }
 
-function collectCustomAssStyle(): DesktopAssStylePreset | null {
-  const snapshot = asRecord(parseJson(readStorageItem(ASS_SETTINGS_STORAGE_KEY)));
-  if (!snapshot) return null;
-  if (snapshot.activePreset !== 'custom') return null;
-  const style = asRecord(snapshot.style);
-  if (!style) return null;
-  return style as unknown as DesktopAssStylePreset;
+function clonePromptTemplates(
+  list: readonly SyncedPromptTemplate[],
+): SyncedPromptTemplate[] {
+  return list.map((item) => ({
+    id: item.id,
+    name: item.name,
+    description: item.description,
+    content: item.content,
+  }));
+}
+
+function cloneGlossaries(list: readonly SyncedGlossaryItem[]): SyncedGlossaryItem[] {
+  return list.map((item) => ({
+    id: item.id,
+    name: item.name,
+    content: item.content,
+  }));
+}
+
+function cloneCustomStylePreset(preset: {
+  id: string;
+  name: string;
+  style: unknown;
+}): DesktopCustomStylePreset {
+  return {
+    id: preset.id,
+    name: preset.name,
+    style: structuredClone(preset.style) as DesktopAssStylePreset,
+  };
+}
+
+function cloneCustomStylePresets(
+  list: readonly { id: string; name: string; style: unknown }[],
+): DesktopCustomStylePreset[] {
+  return list.map(cloneCustomStylePreset);
+}
+
+function readLocalAssPresetState(): {
+  customStylePresets: DesktopCustomStylePreset[];
+  defaultStylePresetId: string | null;
+} {
+  const snapshot = loadAssSettingsSnapshot();
+  return {
+    customStylePresets: cloneCustomStylePresets(snapshot?.customPresets ?? []),
+    defaultStylePresetId: snapshot?.defaultPresetId ?? null,
+  };
 }
 
 function collectAppPresetsPayload(): AppPresetsSyncPayload {
+  const localAss = readLocalAssPresetState();
   return {
     customPromptTemplates: collectCustomPromptTemplates(),
     glossaries: collectGlossaries(),
     cleanerCustomPrompt: collectCleanerCustomPrompt(),
-    customAssStyle: collectCustomAssStyle(),
+    // 新版多套自定义方案写入 customStylePresets；旧单槽位固定提交 null。
+    customAssStyle: null,
+    customStylePresets: localAss.customStylePresets,
+    defaultStylePresetId: localAss.defaultStylePresetId,
   };
+}
+
+function areAssStylesEqual(a: unknown, b: unknown): boolean {
+  try {
+    return JSON.stringify(a) === JSON.stringify(b);
+  } catch {
+    return false;
+  }
+}
+
+function buildAssPresetDelta(
+  prev: AssPresetStateLike,
+  next: AssPresetStateLike,
+): PendingAssPresetDelta {
+  const delta = createEmptyPendingAssDelta();
+  const prevList = prev.customPresets ?? [];
+  const nextList = next.customPresets ?? [];
+  const prevById = new Map(prevList.map((preset) => [preset.id, preset]));
+  const nextById = new Map(nextList.map((preset) => [preset.id, preset]));
+  for (const [id, preset] of nextById) {
+    const old = prevById.get(id);
+    if (!old || old.name !== preset.name || !areAssStylesEqual(old.style, preset.style)) {
+      delta.upserts.set(id, cloneCustomStylePreset(preset));
+      delta.deletes.delete(id);
+    }
+  }
+  for (const id of prevById.keys()) {
+    if (!nextById.has(id)) {
+      delta.deletes.add(id);
+      delta.upserts.delete(id);
+    }
+  }
+  const prevDefault = prev.defaultPresetId ?? null;
+  const nextDefault = next.defaultPresetId ?? null;
+  if (prevDefault !== nextDefault) {
+    delta.hasDefaultChange = true;
+    delta.defaultPresetId = nextDefault;
+  }
+  return delta;
+}
+
+function mergeAssDeltaInto(
+  target: PendingAssPresetDelta,
+  incoming: PendingAssPresetDelta,
+): void {
+  for (const [id, preset] of incoming.upserts) {
+    target.upserts.set(id, preset);
+    target.deletes.delete(id);
+  }
+  for (const id of incoming.deletes) {
+    target.deletes.add(id);
+    target.upserts.delete(id);
+  }
+  if (incoming.hasDefaultChange) {
+    target.hasDefaultChange = true;
+    target.defaultPresetId = incoming.defaultPresetId;
+  }
+}
+
+/** 将较早失败/未提交的增量合并回当前队列，较新的本地待同步变更优先。 */
+function mergeOlderAssDeltaInto(
+  target: PendingAssPresetDelta,
+  older: PendingAssPresetDelta,
+): void {
+  for (const [id, preset] of older.upserts) {
+    if (target.upserts.has(id) || target.deletes.has(id)) continue;
+    target.upserts.set(id, preset);
+  }
+  for (const id of older.deletes) {
+    if (target.upserts.has(id) || target.deletes.has(id)) continue;
+    target.deletes.add(id);
+  }
+  if (older.hasDefaultChange && !target.hasDefaultChange) {
+    target.hasDefaultChange = true;
+    target.defaultPresetId = older.defaultPresetId;
+  }
+}
+
+function cloneAssDelta(delta: PendingAssPresetDelta): PendingAssPresetDelta {
+  return {
+    upserts: new Map(
+      Array.from(delta.upserts, ([id, preset]) => [id, cloneCustomStylePreset(preset)]),
+    ),
+    deletes: new Set(delta.deletes),
+    defaultPresetId: delta.defaultPresetId,
+    hasDefaultChange: delta.hasDefaultChange,
+  };
+}
+
+function isAssDeltaEmpty(delta: PendingAssPresetDelta): boolean {
+  return delta.upserts.size === 0 && delta.deletes.size === 0 && !delta.hasDefaultChange;
+}
+
+/**
+ * 记录一次明确的 ASS 预设变更（prev -> next），供后续同步在权威后端基线上重放。
+ * 绝不通过全量并集复活被 MCP 删除的方案。
+ */
+export function recordPendingAssPresetDelta(
+  prev: AssPresetStateLike,
+  next: AssPresetStateLike,
+): void {
+  mergeAssDeltaInto(runtime.pendingAssDelta, buildAssPresetDelta(prev, next));
+}
+
+function applyPendingAssDelta(
+  baseCustomPresets: readonly { id: string; name: string; style: unknown }[],
+  baseDefaultPresetId: string | null | undefined,
+  delta: PendingAssPresetDelta,
+): { customStylePresets: DesktopCustomStylePreset[]; defaultStylePresetId: string | null } {
+  const result = baseCustomPresets
+    .filter((preset) => !delta.deletes.has(preset.id))
+    .map(cloneCustomStylePreset);
+  for (const [id, preset] of delta.upserts) {
+    if (delta.deletes.has(id)) continue;
+    const cloned = cloneCustomStylePreset(preset);
+    const index = result.findIndex((entry) => entry.id === id);
+    if (index >= 0) result[index] = cloned;
+    else result.push(cloned);
+  }
+  let defaultStylePresetId = delta.hasDefaultChange
+    ? delta.defaultPresetId
+    : baseDefaultPresetId ?? null;
+  if (defaultStylePresetId !== null && delta.deletes.has(defaultStylePresetId)) {
+    defaultStylePresetId = null;
+  }
+  return { customStylePresets: result, defaultStylePresetId };
+}
+
+function normalizeBackendPresetsBaseline(
+  snapshot: AppPresetsSnapshot | null | undefined,
+  fallbackRevision = runtime.presetsRevision,
+): BackendPresetsBaseline {
+  const rawRevision =
+    snapshot && typeof snapshot.revision === 'number' ? snapshot.revision : NaN;
+  const revision = Number.isFinite(rawRevision)
+    ? Math.max(0, Math.trunc(rawRevision))
+    : Math.max(0, Math.trunc(fallbackRevision));
+  const customStylePresets = Array.isArray(snapshot?.customStylePresets)
+    ? cloneCustomStylePresets(snapshot.customStylePresets)
+    : [];
+  const customPromptTemplates = Array.isArray(snapshot?.customPromptTemplates)
+    ? clonePromptTemplates(snapshot.customPromptTemplates)
+    : [];
+  const glossaries = Array.isArray(snapshot?.glossaries)
+    ? cloneGlossaries(snapshot.glossaries)
+    : [];
+  const cleanerCustomPrompt =
+    typeof snapshot?.cleanerCustomPrompt === 'string' ? snapshot.cleanerCustomPrompt : null;
+  const rawDefault = snapshot?.defaultStylePresetId;
+  const defaultStylePresetId =
+    typeof rawDefault === 'string' && rawDefault.length > 0 ? rawDefault : null;
+  return {
+    revision,
+    customPromptTemplates,
+    glossaries,
+    cleanerCustomPrompt,
+    customStylePresets,
+    defaultStylePresetId,
+  };
+}
+
+function isBackendPresetsFreshEmpty(baseline: BackendPresetsBaseline): boolean {
+  return (
+    baseline.revision === 0 &&
+    baseline.customStylePresets.length === 0 &&
+    baseline.customPromptTemplates.length === 0 &&
+    baseline.glossaries.length === 0 &&
+    baseline.cleanerCustomPrompt === null &&
+    baseline.defaultStylePresetId === null
+  );
+}
+
+function hasLocalPresetsDataToMigrate(): boolean {
+  const localAss = readLocalAssPresetState();
+  if (localAss.customStylePresets.length > 0 || localAss.defaultStylePresetId !== null) {
+    return true;
+  }
+  if (collectCustomPromptTemplates().length > 0) return true;
+  if (collectGlossaries().length > 0) return true;
+  if (collectCleanerCustomPrompt() !== null) return true;
+  return false;
+}
+
+interface ApplyPresetsSnapshotOptions {
+  /** 后端 revision=0 且尚无任何自定义方案时，保留本地旧预设等待首次迁移同步。 */
+  preserveLocalWhenEmptyAtZero?: boolean;
+  fallbackRevision?: number;
+}
+
+function applyPresetsSnapshotFromBackend(
+  snapshot: AppPresetsSnapshot,
+  options: ApplyPresetsSnapshotOptions = {},
+): void {
+  const baseline = normalizeBackendPresetsBaseline(snapshot, options.fallbackRevision);
+  runtime.presetsRevision = baseline.revision;
+  runtime.lastBackendPresetsSnapshot = baseline;
+  const hasBackendAssData =
+    baseline.revision > 0 ||
+    baseline.customStylePresets.length > 0 ||
+    baseline.defaultStylePresetId !== null;
+  if (!hasBackendAssData && options.preserveLocalWhenEmptyAtZero) {
+    return;
+  }
+  const merged = applyPendingAssDelta(
+    baseline.customStylePresets,
+    baseline.defaultStylePresetId,
+    runtime.pendingAssDelta,
+  );
+  hydrateAssPresetsFromBackend(merged.customStylePresets, merged.defaultStylePresetId);
 }
 
 // ---------------------------------------------------------------------------
@@ -840,13 +1143,14 @@ function enqueueVaultTask(
 }
 
 function enqueuePresetsTask(task: () => Promise<void>): Promise<void> {
-  const next = runtime.presetsQueue
-    .then(() => task())
-    .catch((error) => {
+  const result = runtime.presetsQueue.then(() => task());
+  runtime.presetsQueue = result.then(
+    () => undefined,
+    (error) => {
       reportSyncError('presets', error);
-    });
-  runtime.presetsQueue = next;
-  return next;
+    },
+  );
+  return result;
 }
 
 function applyConfirmedSnapshot(snapshot: DesktopVaultSnapshot): void {
@@ -1057,10 +1361,49 @@ async function runBootstrap(): Promise<void> {
   }
 
   if (!importOccurredDuringBootstrap()) {
+    let refreshSucceeded = true;
     try {
-      await syncAppPresetsToBackend();
-    } catch (error) {
-      reportSyncError('presets', error);
+      await refreshAppPresetsFromBackendTask();
+    } catch {
+      // 队列已统一上报错误；读取后端失败时绝不回退到盲目全量覆盖。
+      refreshSucceeded = false;
+    }
+    if (refreshSucceeded && !importOccurredDuringBootstrap()) {
+      const baseline = runtime.lastBackendPresetsSnapshot;
+      const hasPendingChanges =
+        !isAssDeltaEmpty(runtime.pendingAssDelta) ||
+        runtime.pendingNonAssSections.size > 0;
+      let shouldSync = false;
+      let syncLocalAss = false;
+      let markAllNonAssDirty = false;
+      if (baseline === null) {
+        // 旧注入客户端缺少 appPresetsLoad：保留旧版全量迁移行为。
+        shouldSync = true;
+        markAllNonAssDirty = true;
+      } else if (
+        isBackendPresetsFreshEmpty(baseline) &&
+        hasLocalPresetsDataToMigrate()
+      ) {
+        shouldSync = true;
+        syncLocalAss = true;
+        markAllNonAssDirty = true;
+      } else if (hasPendingChanges) {
+        shouldSync = true;
+      }
+      if (shouldSync) {
+        if (markAllNonAssDirty) {
+          runtime.pendingNonAssSections.add('promptTemplates');
+          runtime.pendingNonAssSections.add('glossaries');
+          runtime.pendingNonAssSections.add('cleanerPrompt');
+        }
+        try {
+          await enqueuePresetsTask(() =>
+            runAppPresetsSync({ source: 'all', syncLocalAss }),
+          );
+        } catch {
+          // 队列已统一上报错误
+        }
+      }
     }
   }
 }
@@ -1150,32 +1493,231 @@ export function syncCleanerConfigToVault(
   );
 }
 
-/** 串行同步非敏感预设（自定义提示词 / 术语表 / 清理自定义提示词 / 自定义 ASS 样式）到 Rust。 */
-export function syncAppPresetsToBackend(): Promise<void> {
-  if (!isDesktopMode()) return Promise.resolve();
-  return enqueuePresetsTask(async () => {
-    const ipc = resolveIpcClient();
-    const payload = collectAppPresetsPayload();
-    const send = async (expectedRevision: number): Promise<void> => {
+interface CapturedPresetDelta {
+  ass: PendingAssPresetDelta;
+  nonAssSections: Set<NonAssPresetSection>;
+}
+
+function capturePendingPresetDelta(source: 'ass' | 'all'): CapturedPresetDelta {
+  const captured: CapturedPresetDelta = {
+    ass: cloneAssDelta(runtime.pendingAssDelta),
+    nonAssSections: new Set(),
+  };
+  runtime.pendingAssDelta = createEmptyPendingAssDelta();
+  if (source === 'all') {
+    for (const section of runtime.pendingNonAssSections) {
+      captured.nonAssSections.add(section);
+    }
+    runtime.pendingNonAssSections.clear();
+  }
+  return captured;
+}
+
+function restorePresetDelta(
+  ass: PendingAssPresetDelta,
+  nonAssSections: ReadonlySet<NonAssPresetSection>,
+): void {
+  mergeOlderAssDeltaInto(runtime.pendingAssDelta, ass);
+  for (const section of nonAssSections) {
+    runtime.pendingNonAssSections.add(section);
+  }
+}
+
+function buildPresetsSyncPayload(
+  baseline: BackendPresetsBaseline | null,
+  assDelta: PendingAssPresetDelta,
+  nonAssSections: ReadonlySet<NonAssPresetSection>,
+  source: 'ass' | 'all',
+): AppPresetsSyncPayload {
+  if (baseline === null) {
+    return collectAppPresetsPayload();
+  }
+  const merged = applyPendingAssDelta(
+    baseline.customStylePresets,
+    baseline.defaultStylePresetId,
+    assDelta,
+  );
+  const hasDirtySection = (section: NonAssPresetSection) =>
+    source === 'all' && nonAssSections.has(section);
+  return {
+    customPromptTemplates: hasDirtySection('promptTemplates')
+      ? collectCustomPromptTemplates()
+      : clonePromptTemplates(baseline.customPromptTemplates),
+    glossaries: hasDirtySection('glossaries')
+      ? collectGlossaries()
+      : cloneGlossaries(baseline.glossaries),
+    cleanerCustomPrompt: hasDirtySection('cleanerPrompt')
+      ? collectCleanerCustomPrompt()
+      : baseline.cleanerCustomPrompt,
+    // 新版多套自定义方案写入 customStylePresets；旧单槽位固定提交 null。
+    customAssStyle: null,
+    customStylePresets: merged.customStylePresets,
+    defaultStylePresetId: merged.defaultStylePresetId,
+  };
+}
+
+interface RunPresetsSyncOptions {
+  source: 'ass' | 'all';
+  /** 将当前本地 ASS 快照相对后端基线的差异作为显式增量提交（首次迁移/配置导入）。 */
+  syncLocalAss: boolean;
+}
+
+async function runAppPresetsSync(options: RunPresetsSyncOptions): Promise<void> {
+  const ipc = resolveIpcClient();
+  const captured = capturePendingPresetDelta(options.source);
+  const nonAssSections = captured.nonAssSections;
+  let hasRealBackendBaseline = runtime.lastBackendPresetsSnapshot !== null;
+  try {
+    if (runtime.lastBackendPresetsSnapshot === null && typeof ipc.appPresetsLoad === 'function') {
+      const loaded = await ipc.appPresetsLoad();
+      const loadedBaseline = normalizeBackendPresetsBaseline(loaded);
+      runtime.lastBackendPresetsSnapshot = loadedBaseline;
+      runtime.presetsRevision = loadedBaseline.revision;
+      hasRealBackendBaseline = true;
+    }
+  } catch (error) {
+    restorePresetDelta(captured.ass, nonAssSections);
+    throw error;
+  }
+
+  let baseline = runtime.lastBackendPresetsSnapshot;
+  let attempt = 0;
+  while (true) {
+    const explicitAssDelta = cloneAssDelta(captured.ass);
+    let effectiveAssDelta = explicitAssDelta;
+    // 首次迁移可在“真正空白的 revision === 0 后端”上提交完整本地 ASS 列表；
+    // 冲突重载后的权威基线上只允许重放显式增量，绝不重放陈旧本地全量列表。
+    const allowLocalMigration =
+      attempt === 0 &&
+      baseline !== null &&
+      (options.syncLocalAss || isBackendPresetsFreshEmpty(baseline));
+    if (allowLocalMigration && baseline !== null) {
+      const localAss = readLocalAssPresetState();
+      const localDelta = buildAssPresetDelta(
+        {
+          customPresets: baseline.customStylePresets,
+          defaultPresetId: baseline.defaultStylePresetId,
+        },
+        {
+          customPresets: localAss.customStylePresets,
+          defaultPresetId: localAss.defaultStylePresetId,
+        },
+      );
+      // 以本地快照的完整顺序为主，显式增量仅补齐尚未反映到本地快照中的旧变更。
+      mergeOlderAssDeltaInto(localDelta, explicitAssDelta);
+      effectiveAssDelta = localDelta;
+    }
+    const payload = buildPresetsSyncPayload(
+      baseline,
+      effectiveAssDelta,
+      nonAssSections,
+      options.source,
+    );
+    const expectedRevision = baseline ? baseline.revision : runtime.presetsRevision;
+    try {
       const confirmed = await ipc.syncAppPresets(payload, expectedRevision);
       const revision =
         typeof confirmed === 'number'
           ? confirmed
           : confirmed && typeof confirmed.revision === 'number'
             ? confirmed.revision
-            : runtime.presetsRevision;
+            : expectedRevision;
+      const committedBaseline: BackendPresetsBaseline = {
+        revision,
+        customPromptTemplates: clonePromptTemplates(payload.customPromptTemplates),
+        glossaries: cloneGlossaries(payload.glossaries),
+        cleanerCustomPrompt: payload.cleanerCustomPrompt,
+        customStylePresets: cloneCustomStylePresets(payload.customStylePresets ?? []),
+        defaultStylePresetId: payload.defaultStylePresetId ?? null,
+      };
+      runtime.lastBackendPresetsSnapshot = committedBaseline;
       runtime.presetsRevision = revision;
-    };
-    try {
-      await send(runtime.presetsRevision);
+      if (hasRealBackendBaseline) {
+        const latestAss = applyPendingAssDelta(
+          committedBaseline.customStylePresets,
+          committedBaseline.defaultStylePresetId,
+          runtime.pendingAssDelta,
+        );
+        hydrateAssPresetsFromBackend(
+          latestAss.customStylePresets,
+          latestAss.defaultStylePresetId,
+        );
+      }
+      return;
     } catch (error) {
-      if (!isRevisionConflictError(error)) throw error;
-      const info = parseErrorInfo(error);
-      if (typeof info.currentRevision !== 'number') throw error;
-      runtime.presetsRevision = info.currentRevision;
-      await send(runtime.presetsRevision);
+      if (
+        !isRevisionConflictError(error) ||
+        attempt >= 1 ||
+        typeof ipc.appPresetsLoad !== 'function'
+      ) {
+        restorePresetDelta(captured.ass, nonAssSections);
+        throw error;
+      }
+      attempt += 1;
+      try {
+        const fresh = await ipc.appPresetsLoad();
+        const freshBaseline = normalizeBackendPresetsBaseline(
+          fresh,
+          parseErrorInfo(error).currentRevision,
+        );
+        baseline = freshBaseline;
+        runtime.lastBackendPresetsSnapshot = freshBaseline;
+        runtime.presetsRevision = freshBaseline.revision;
+      } catch (reloadError) {
+        restorePresetDelta(captured.ass, nonAssSections);
+        // 冲突后重载失败：当前基线已确认过期，绝不能供后续重试继续提交。
+        runtime.lastBackendPresetsSnapshot = null;
+        throw reloadError;
+      }
     }
+  }
+}
+
+function refreshAppPresetsFromBackendTask(): Promise<void> {
+  return enqueuePresetsTask(async () => {
+    const ipc = resolveIpcClient();
+    if (typeof ipc.appPresetsLoad !== 'function') return;
+    const snapshot = await ipc.appPresetsLoad();
+    applyPresetsSnapshotFromBackend(snapshot, { preserveLocalWhenEmptyAtZero: true });
   });
+}
+
+/**
+ * 从 Rust 权威预设存储读取最新自定义方案与默认预设并水合到本地缓存。
+ * 旧注入客户端缺少 appPresetsLoad 时保持兼容：不水合也不推进 revision。
+ */
+export function refreshAppPresetsFromBackend(): Promise<void> {
+  if (!isDesktopMode()) return Promise.resolve();
+  return refreshAppPresetsFromBackendTask().catch(() => {});
+}
+
+export interface SyncAppPresetsOptions {
+  /** 'ass' 仅提交 ASS 变更并保留后端非 ASS 分节；默认 'all' 同时提交本地非 ASS 分节。 */
+  source?: 'ass' | 'all';
+}
+
+function enqueueAppPresetsSync(
+  options: SyncAppPresetsOptions & { syncLocalAss?: boolean } = {},
+): Promise<void> {
+  if (!isDesktopMode()) return Promise.resolve();
+  const source = options.source ?? 'all';
+  if (source === 'all') {
+    runtime.pendingNonAssSections.add('promptTemplates');
+    runtime.pendingNonAssSections.add('glossaries');
+    runtime.pendingNonAssSections.add('cleanerPrompt');
+  }
+  return enqueuePresetsTask(() =>
+    runAppPresetsSync({
+      source,
+      syncLocalAss: options.syncLocalAss === true,
+    }),
+  );
+}
+
+/** 串行同步非敏感预设（自定义提示词 / 术语表 / 清理自定义提示词 / 自定义 ASS 样式）到 Rust。 */
+export function syncAppPresetsToBackend(options?: SyncAppPresetsOptions): Promise<void> {
+  if (!isDesktopMode()) return Promise.resolve();
+  return enqueueAppPresetsSync(options).catch(() => {});
 }
 
 /**
@@ -1220,7 +1762,7 @@ export function resyncLocalConfigToDesktopVault(): Promise<void> {
     await Promise.all([
       syncTranslationStoreToVault(store),
       syncCleanerConfigToVault(cleaner),
-      syncAppPresetsToBackend(),
+      enqueueAppPresetsSync({ source: 'all', syncLocalAss: true }).catch(() => {}),
     ]);
   };
   return run();

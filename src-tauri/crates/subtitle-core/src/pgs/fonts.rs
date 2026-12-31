@@ -13,7 +13,9 @@ use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 #[cfg(any(test, feature = "test-hooks"))]
 use std::sync::{Arc, Mutex};
 
-use crate::fonts::{fallback_family_from_file_name, list_fonts, read_font_name_info, FontSource};
+use crate::fonts::{
+    fallback_family_from_file_name, list_fonts_from_dirs, read_font_name_info, FontSource,
+};
 use crate::paths::AppPaths;
 
 use super::normalize::{extract_ass_fonts, normalize_font_name, AssFontUsage};
@@ -130,11 +132,15 @@ fn scan_engine_font_dir(dir: &Path, source: PgsFontSource) -> Vec<ScannedFont> {
     fonts
 }
 
-/// 扫描内置 + 自定义 + 额外目录，并计算引擎家族名重命名表。
+/// 扫描内置 + 自定义（用户目录 → 安装目录）+ 额外目录，并计算引擎家族名重命名表。
 pub fn get_pgs_font_catalog(paths: &AppPaths, extra_font_dirs: &[PathBuf]) -> PgsFontCatalog {
-    let server_catalog = list_fonts(&paths.builtin_fonts_dir, &paths.custom_fonts_dir);
+    let custom_dirs = paths.custom_font_dirs();
+    let server_catalog = list_fonts_from_dirs(&paths.builtin_fonts_dir, &custom_dirs);
     let builtin_fonts = scan_engine_font_dir(&paths.builtin_fonts_dir, PgsFontSource::Builtin);
-    let custom_fonts = scan_engine_font_dir(&paths.custom_fonts_dir, PgsFontSource::Custom);
+    let custom_groups: Vec<Vec<ScannedFont>> = custom_dirs
+        .iter()
+        .map(|dir| scan_engine_font_dir(dir, PgsFontSource::Custom))
+        .collect();
     let extra_groups: Vec<Vec<ScannedFont>> = extra_font_dirs
         .iter()
         .map(|dir| scan_engine_font_dir(dir, PgsFontSource::Custom))
@@ -195,10 +201,12 @@ pub fn get_pgs_font_catalog(paths: &AppPaths, extra_font_dirs: &[PathBuf]) -> Pg
         true
     };
 
-    // 先收集自定义与额外目录，再收集内置：同名文件以用户字体为准。
-    for font in custom_fonts {
-        if push(font, &mut files) {
-            custom_count += 1;
+    // 先收集自定义（用户目录 → 安装目录）与额外目录，再收集内置：同名文件以用户字体为准。
+    for group in custom_groups {
+        for font in group {
+            if push(font, &mut files) {
+                custom_count += 1;
+            }
         }
     }
     for group in extra_groups {
@@ -757,6 +765,71 @@ Dialogue: 0,0:00:00.00,0:00:01.00,A,,0,0,0,,hi
     }
 
     #[test]
+    fn standard_mode_scans_user_and_install_dirs_with_priority() {
+        let dir = tempfile::tempdir().unwrap();
+        let resource_dir = dir.path().join("resources");
+        std::fs::create_dir_all(resource_dir.join("fonts-builtin")).unwrap();
+        let paths = AppPaths::standard(
+            dir.path().join("exe"),
+            dir.path().join("appdata"),
+            Some(resource_dir),
+            None,
+        );
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+        std::fs::create_dir_all(&paths.builtin_fonts_dir).unwrap();
+        std::fs::create_dir_all(&paths.custom_fonts_dir).unwrap();
+        std::fs::create_dir_all(&install_dir).unwrap();
+
+        let user_shared_bytes = single_weight_font("User Shared", "Regular");
+        std::fs::write(paths.custom_fonts_dir.join("Shared.ttf"), &user_shared_bytes).unwrap();
+        std::fs::write(
+            install_dir.join("Shared.ttf"),
+            single_weight_font("Install Shared", "Regular"),
+        )
+        .unwrap();
+        std::fs::write(
+            install_dir.join("InstallOnly.ttf"),
+            single_weight_font("Install Only", "Regular"),
+        )
+        .unwrap();
+
+        let catalog = get_pgs_font_catalog(&paths, &[]);
+        assert_eq!(catalog.counts.custom_count, 2);
+        assert_eq!(catalog.counts.builtin_count, 0);
+        assert_eq!(catalog.files.len(), 2);
+        let shared = catalog
+            .files
+            .iter()
+            .find(|file| file.file_path.ends_with("Shared.ttf"))
+            .expect("shared font present");
+        assert_eq!(shared.source, PgsFontSource::Custom);
+        assert_eq!(shared.family, "User Shared");
+        assert!(shared
+            .file_path
+            .starts_with(paths.custom_fonts_dir.canonicalize().unwrap()));
+        assert!(catalog
+            .files
+            .iter()
+            .any(|file| file.file_path.ends_with("InstallOnly.ttf")));
+
+        let target = dir.path().join("engine-fonts");
+        let (linked, copied) = build_engine_font_dir(&catalog, &target);
+        assert_eq!(linked + copied, 2);
+        let mut entries: Vec<String> = std::fs::read_dir(&target)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().into_string().ok())
+            .collect();
+        entries.sort();
+        assert_eq!(entries, vec!["InstallOnly.ttf", "Shared.ttf"]);
+        assert_eq!(
+            std::fs::read(target.join("Shared.ttf")).unwrap(),
+            user_shared_bytes,
+            "shared engine font must come from user dir"
+        );
+    }
+
+    #[test]
     fn real_builtin_fonts_expose_noto_engine_rename() {
         let builtin = repo_fonts_dir();
         if !builtin.join("NotoSansSC-Medium.ttf").is_file() {
@@ -765,7 +838,12 @@ Dialogue: 0,0:00:00.00,0:00:01.00,A,,0,0,0,,hi
         }
         let dir = tempfile::tempdir().unwrap();
         let repo_root = builtin.parent().expect("repo root").to_path_buf();
-        let paths = AppPaths::standard(dir.path().to_path_buf(), None, Some(repo_root));
+        let paths = AppPaths::standard(
+            dir.path().join("exe"),
+            dir.path().to_path_buf(),
+            None,
+            Some(repo_root),
+        );
         std::fs::create_dir_all(&paths.custom_fonts_dir).unwrap();
 
         let catalog = get_pgs_font_catalog(&paths, &[]);

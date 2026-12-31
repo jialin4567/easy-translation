@@ -25,8 +25,9 @@ use subtitle_core::pgs::{
     PgsJobManager, PgsJobSnapshot, SupReadResult,
 };
 use subtitle_core::vault::{
-    AppPresetsStore, LlmVaultStore, PresetsSyncPayload, VaultError, VaultLlmConfig,
-    VaultLlmProfile, VaultLoadHealth, VaultMigrationPayload, VaultScope, VaultState,
+    AppPresetsStore, LlmVaultStore, PresetsSyncPayload, PresetsSyncState, VaultError,
+    VaultLlmConfig, VaultLlmProfile, VaultLoadHealth, VaultMigrationPayload, VaultScope,
+    VaultState,
 };
 use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewUrl, WebviewWindowBuilder};
 use tauri_plugin_opener::OpenerExt;
@@ -210,6 +211,17 @@ fn llm_vault_clear_api_key(
     Ok(DesktopVaultSnapshot::from_state("ready", confirmed))
 }
 
+fn load_app_presets_snapshot(store: &AppPresetsStore) -> Result<PresetsSyncState, VaultIpcError> {
+    store
+        .load_snapshot()
+        .map_err(VaultIpcError::from_vault)
+}
+
+#[tauri::command]
+fn app_presets_load(state: State<'_, AppState>) -> Result<PresetsSyncState, VaultIpcError> {
+    load_app_presets_snapshot(&state.presets)
+}
+
 #[tauri::command]
 fn app_presets_sync(
     state: State<'_, AppState>,
@@ -233,6 +245,7 @@ pub struct AppInfo {
     pub portable: bool,
     pub data_dir: String,
     pub custom_fonts_dir: String,
+    pub custom_fonts_dirs: Vec<String>,
     pub builtin_fonts_dir: String,
     pub pgs_tmp_dir: String,
     pub webview_data_dir: Option<String>,
@@ -247,6 +260,11 @@ fn app_info(app: tauri::AppHandle, state: State<'_, AppState>) -> AppInfo {
         portable: paths.portable,
         data_dir: display(&paths.data_dir),
         custom_fonts_dir: display(&paths.custom_fonts_dir),
+        custom_fonts_dirs: paths
+            .custom_font_dirs()
+            .into_iter()
+            .map(display)
+            .collect(),
         builtin_fonts_dir: display(&paths.builtin_fonts_dir),
         pgs_tmp_dir: display(&paths.pgs_tmp_dir),
         webview_data_dir: paths.webview_data_dir.as_ref().map(|path| display(path)),
@@ -599,6 +617,7 @@ pub fn run() {
             llm_vault_save_translation_store,
             llm_vault_save_cleaner_config,
             llm_vault_clear_api_key,
+            app_presets_load,
             app_presets_sync,
             pgs_capabilities,
             pgs_check_fonts,
@@ -681,6 +700,50 @@ mod tests {
         assert!(invalid_json.contains("\"code\":\"invalidInput\""));
         assert!(!invalid_json.contains("currentRevision"));
         assert!(!invalid_json.contains(secret));
+    }
+
+    #[test]
+    fn app_presets_load_returns_normalized_custom_presets_default_and_revision() {
+        use subtitle_core::presets::find_ass_style_preset;
+        use subtitle_core::vault::CustomStylePreset;
+
+        let dir = TestDir::new();
+        let paths = AppPaths::portable(dir.path());
+        paths.ensure_runtime_dirs().expect("runtime dirs");
+        let store = AppPresetsStore::with_paths(&paths);
+        let base_style = find_ass_style_preset("default")
+            .expect("builtin default preset")
+            .clone();
+        let saved = store
+            .replace_payload(
+                PresetsSyncPayload {
+                    custom_style_presets: Some(vec![CustomStylePreset {
+                        id: "user-4k".to_string(),
+                        name: "我的 4K".to_string(),
+                        style: base_style,
+                    }]),
+                    default_style_preset_id: Some("USER-4K".to_string()),
+                    ..PresetsSyncPayload::default()
+                },
+                0,
+            )
+            .expect("replace presets payload");
+        assert_eq!(saved.revision, 1);
+
+        let loaded = load_app_presets_snapshot(&store).expect("load app presets snapshot");
+        assert_eq!(loaded.revision, 1);
+        assert_eq!(loaded.custom_style_presets.len(), 1);
+        assert_eq!(loaded.custom_style_presets[0].id, "user-4k");
+        assert_eq!(loaded.custom_style_presets[0].name, "我的 4K");
+        assert_eq!(loaded.default_style_preset_id.as_deref(), Some("user-4k"));
+        assert!(loaded.custom_ass_style.is_none());
+
+        let json = serde_json::to_value(&loaded).expect("serialize app presets snapshot");
+        assert_eq!(json["revision"], 1);
+        assert_eq!(json["customStylePresets"][0]["id"], "user-4k");
+        assert_eq!(json["customStylePresets"][0]["name"], "我的 4K");
+        assert_eq!(json["defaultStylePresetId"], "user-4k");
+        assert!(json.get("customAssStyle").is_none());
     }
 
     #[test]

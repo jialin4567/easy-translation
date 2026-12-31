@@ -19,7 +19,8 @@ pub const WEBVIEW_DATA_DIR_NAME: &str = "webview2";
 ///
 /// 标准安装模式：
 /// - `data_dir = <OS AppData>/`
-/// - `custom_fonts_dir = <data_dir>/fonts`
+/// - `custom_fonts_dir = <data_dir>/fonts`（用户字体目录，优先级最高）
+/// - `app_fonts_dir = Some(<exe_dir>/fonts)`（安装目录随包字体目录，只读回退）
 /// - `builtin_fonts_dir = <resource_dir>/fonts-builtin`（开发模式回退到项目根 `fonts-builtin`）
 /// - `pgs_tmp_dir = <data_dir>/pgs-tmp`
 /// - `webview_data_dir = None`（交给 WebView2 默认用户数据目录）
@@ -28,6 +29,8 @@ pub struct AppPaths {
     pub portable: bool,
     pub data_dir: PathBuf,
     pub custom_fonts_dir: PathBuf,
+    /// 安装目录下的自定义字体目录（标准模式下扫描，便携模式为 `None`）。
+    pub app_fonts_dir: Option<PathBuf>,
     pub builtin_fonts_dir: PathBuf,
     pub pgs_tmp_dir: PathBuf,
     pub webview_data_dir: Option<PathBuf>,
@@ -53,6 +56,7 @@ impl AppPaths {
             Self::portable(&input.exe_dir)
         } else {
             Self::standard(
+                input.exe_dir,
                 input.os_data_dir,
                 input.resource_dir,
                 input.dev_project_root,
@@ -66,6 +70,7 @@ impl AppPaths {
         Self {
             portable: true,
             custom_fonts_dir: exe_dir.join(CUSTOM_FONTS_DIR_NAME),
+            app_fonts_dir: None,
             builtin_fonts_dir: exe_dir.join(BUILTIN_FONTS_DIR_NAME),
             pgs_tmp_dir: data_dir.join(PGS_TMP_DIR_NAME),
             webview_data_dir: Some(data_dir.join(WEBVIEW_DATA_DIR_NAME)),
@@ -75,6 +80,7 @@ impl AppPaths {
 
     /// 显式构造标准安装模式路径。
     pub fn standard(
+        exe_dir: PathBuf,
         os_data_dir: PathBuf,
         resource_dir: Option<PathBuf>,
         dev_project_root: Option<PathBuf>,
@@ -89,6 +95,7 @@ impl AppPaths {
         Self {
             portable: false,
             custom_fonts_dir: os_data_dir.join(CUSTOM_FONTS_DIR_NAME),
+            app_fonts_dir: Some(exe_dir.join(CUSTOM_FONTS_DIR_NAME)),
             builtin_fonts_dir,
             pgs_tmp_dir: os_data_dir.join(PGS_TMP_DIR_NAME),
             webview_data_dir: None,
@@ -96,12 +103,47 @@ impl AppPaths {
         }
     }
 
+    /// 按优先级返回需要扫描的自定义字体目录：用户目录在前，安装目录在后。
+    pub fn custom_font_dirs(&self) -> Vec<&Path> {
+        let mut dirs = vec![self.custom_fonts_dir.as_path()];
+        if let Some(app_dir) = self.app_fonts_dir.as_deref() {
+            if !same_font_dir(app_dir, &self.custom_fonts_dir) {
+                dirs.push(app_dir);
+            }
+        }
+        dirs
+    }
+
     /// 确保运行期可写目录存在（数据目录、自定义字体目录、PGS 临时目录）。
+    ///
+    /// 不创建 `app_fonts_dir`：安装目录（如 Program Files / .app）可能只读。
     pub fn ensure_runtime_dirs(&self) -> io::Result<()> {
         std::fs::create_dir_all(&self.data_dir)?;
         std::fs::create_dir_all(&self.custom_fonts_dir)?;
         std::fs::create_dir_all(&self.pgs_tmp_dir)?;
         Ok(())
+    }
+}
+
+fn same_font_dir(a: &Path, b: &Path) -> bool {
+    if a == b {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let normalize = |path: &Path| {
+            let text = path.to_string_lossy().replace('/', "\\");
+            let text = text
+                .strip_prefix(r"\\?\")
+                .map(str::to_string)
+                .unwrap_or(text);
+            text.trim_end_matches('\\').to_ascii_lowercase()
+        };
+        normalize(a) == normalize(b)
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -212,11 +254,16 @@ mod tests {
         assert!(paths.portable);
         assert_eq!(paths.data_dir, exe_dir.join("data"));
         assert_eq!(paths.custom_fonts_dir, exe_dir.join("fonts"));
+        assert_eq!(paths.app_fonts_dir, None);
         assert_eq!(paths.builtin_fonts_dir, exe_dir.join("fonts-builtin"));
         assert_eq!(paths.pgs_tmp_dir, exe_dir.join("data").join("pgs-tmp"));
         assert_eq!(
             paths.webview_data_dir,
             Some(exe_dir.join("data").join("webview2"))
+        );
+        assert_eq!(
+            paths.custom_font_dirs(),
+            vec![paths.custom_fonts_dir.as_path()]
         );
     }
 
@@ -243,6 +290,15 @@ mod tests {
             paths.custom_fonts_dir,
             root.path().join("appdata").join("fonts")
         );
+        let expected_app_fonts_dir = root.path().join("app").join("fonts");
+        assert_eq!(paths.app_fonts_dir, Some(expected_app_fonts_dir.clone()));
+        assert_eq!(
+            paths.custom_font_dirs(),
+            vec![
+                paths.custom_fonts_dir.as_path(),
+                expected_app_fonts_dir.as_path(),
+            ]
+        );
         assert_eq!(
             paths.builtin_fonts_dir,
             resource_dir.join(BUILTIN_FONTS_DIR_NAME)
@@ -256,6 +312,7 @@ mod tests {
         // 资源目录缺 fonts-builtin 时回退到开发项目根。
         fs::remove_dir_all(resource_dir.join(BUILTIN_FONTS_DIR_NAME)).unwrap();
         let fallback = AppPaths::standard(
+            root.path().join("app"),
             root.path().join("appdata"),
             Some(resource_dir),
             Some(dev_root.clone()),
@@ -263,6 +320,22 @@ mod tests {
         assert_eq!(
             fallback.builtin_fonts_dir,
             dev_root.join(BUILTIN_FONTS_DIR_NAME)
+        );
+    }
+
+    #[test]
+    fn custom_font_dirs_dedup_when_user_and_install_dirs_match() {
+        let root = temp_dir();
+        // exe_dir == os_data_dir 时 <exe_dir>/fonts 与 <data_dir>/fonts 相同。
+        let paths = AppPaths::standard(
+            root.path().to_path_buf(),
+            root.path().to_path_buf(),
+            None,
+            None,
+        );
+        assert_eq!(
+            paths.custom_font_dirs(),
+            vec![paths.custom_fonts_dir.as_path()]
         );
     }
 

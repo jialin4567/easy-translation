@@ -117,6 +117,218 @@ describe('src/lib/tauri.ts', () => {
     await expect(getLlmProxySettings()).rejects.toThrow('桌面端');
     await expect(updateLlmProxySettings(patch)).rejects.toThrow('桌面端');
   });
+
+  it('invokes app_info and open_custom_fonts_dir IPC commands', async () => {
+    const { getAppInfo, openCustomFontsDir } = await import('@/lib/tauri');
+    const info = {
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: false,
+      dataDir: '/data',
+      customFontsDir: '/user/fonts',
+      customFontsDirs: ['/user/fonts', '/install/fonts'],
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    };
+
+    coreMocks.invoke.mockResolvedValueOnce(info);
+    await expect(getAppInfo()).resolves.toEqual(info);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('app_info', undefined);
+
+    coreMocks.invoke.mockResolvedValueOnce(undefined);
+    await expect(openCustomFontsDir()).resolves.toBeUndefined();
+    expect(coreMocks.invoke).toHaveBeenCalledWith('open_custom_fonts_dir', undefined);
+
+    coreMocks.invoke.mockRejectedValueOnce(new Error('无法打开目录'));
+    await expect(openCustomFontsDir()).rejects.toThrow('无法打开目录');
+  });
+
+  it('resolves effective custom font dirs from customFontsDirs or legacy customFontsDir', async () => {
+    const { getEffectiveCustomFontDirs } = await import('@/lib/tauri');
+    const base = {
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: false,
+      dataDir: '/data',
+      customFontsDir: '/user/fonts',
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    };
+
+    expect(
+      getEffectiveCustomFontDirs({ ...base, customFontsDirs: ['/user/fonts', '/install/fonts'] }),
+    ).toEqual(['/user/fonts', '/install/fonts']);
+    expect(getEffectiveCustomFontDirs({ ...base, customFontsDirs: [] })).toEqual([
+      '/user/fonts',
+    ]);
+    expect(getEffectiveCustomFontDirs({ ...base, customFontsDirs: undefined })).toEqual([
+      '/user/fonts',
+    ]);
+    expect(getEffectiveCustomFontDirs({ ...base, customFontsDirs: ['', '  '] })).toEqual([
+      '/user/fonts',
+    ]);
+
+    const messyDirs = [' /user/fonts ', '/user/fonts', '/install/fonts', '  '];
+    const originalDirsSnapshot = [...messyDirs];
+    expect(
+      getEffectiveCustomFontDirs({ ...base, customFontsDirs: messyDirs }),
+    ).toStrictEqual(['/user/fonts', '/install/fonts']);
+    expect(messyDirs).toStrictEqual(originalDirsSnapshot);
+
+    expect(
+      getEffectiveCustomFontDirs({
+        ...base,
+        customFontsDirs: ['', '  '],
+        customFontsDir: ' /legacy/fonts ',
+      }),
+    ).toStrictEqual(['/legacy/fonts']);
+
+    expect(
+      getEffectiveCustomFontDirs({
+        ...base,
+        customFontsDir: '',
+        customFontsDirs: [],
+      }),
+    ).toEqual([]);
+    expect(getEffectiveCustomFontDirs(null)).toEqual([]);
+  });
+
+  it('loads and normalizes multi-preset snapshot from app_presets_load', async () => {
+    const { appPresetsLoad } = await import('@/lib/tauri');
+    coreMocks.invoke.mockResolvedValueOnce({
+      revision: 3.9,
+      customPromptTemplates: [
+        { id: ' t1 ', name: 'T1', description: 'desc', content: 'content' },
+        { id: '   ' },
+        null,
+      ],
+      glossaries: [
+        { id: ' g1 ', name: '术语表', content: 'A=B' },
+        { id: '' },
+      ],
+      cleanerCustomPrompt: ' 检查标点 ',
+      customStylePresets: [
+        { id: ' p1 ', name: ' 影院方案 ', style: { marginV: 40 } },
+        { id: '', name: '空 id', style: {} },
+        { id: 'p2', name: '   ', style: {} },
+        { id: 'p3', name: '缺少样式' },
+      ],
+      defaultStylePresetId: ' p1 ',
+    });
+
+    const snapshot = await appPresetsLoad();
+
+    expect(coreMocks.invoke).toHaveBeenCalledWith('app_presets_load', undefined);
+    expect(snapshot).toEqual({
+      revision: 3,
+      customPromptTemplates: [
+        { id: 't1', name: 'T1', description: 'desc', content: 'content' },
+      ],
+      glossaries: [{ id: 'g1', name: '术语表', content: 'A=B' }],
+      cleanerCustomPrompt: ' 检查标点 ',
+      customStylePresets: [
+        { id: ' p1 ', name: ' 影院方案 ', style: { marginV: 40 } },
+        { id: 'p2', name: 'p2', style: {} },
+      ],
+      defaultStylePresetId: ' p1 ',
+    });
+
+    coreMocks.invoke.mockResolvedValueOnce({
+      revision: -5,
+      defaultStylePresetId: '   ',
+    });
+    await expect(appPresetsLoad()).resolves.toEqual({
+      revision: 0,
+      customPromptTemplates: [],
+      glossaries: [],
+      cleanerCustomPrompt: null,
+      customStylePresets: [],
+    });
+
+    coreMocks.isTauri.mockReturnValue(false);
+    await expect(appPresetsLoad()).rejects.toThrow('桌面端');
+  });
+
+  it('preserves backend custom preset ids and names verbatim including U+FEFF', async () => {
+    const { appPresetsLoad, trimRustWhitespace } = await import('@/lib/tauri');
+    expect(trimRustWhitespace('\uFEFF Alpha \t')).toBe('\uFEFF Alpha');
+    expect(trimRustWhitespace(' \uFEFF ')).toBe('\uFEFF');
+
+    coreMocks.invoke.mockResolvedValueOnce({
+      revision: 1,
+      customPromptTemplates: [],
+      glossaries: [],
+      cleanerCustomPrompt: null,
+      customStylePresets: [
+        { id: 'p1', name: 'Alpha', style: { marginV: 40 } },
+        { id: 'p2', name: '\uFEFFAlpha', style: { marginV: 41 } },
+      ],
+      defaultStylePresetId: 'p2',
+    });
+
+    const snapshot = await appPresetsLoad();
+    expect(snapshot.customStylePresets).toEqual([
+      { id: 'p1', name: 'Alpha', style: { marginV: 40 } },
+      { id: 'p2', name: '\uFEFFAlpha', style: { marginV: 41 } },
+    ]);
+    expect(snapshot.defaultStylePresetId).toBe('p2');
+  });
+
+  it('submits multi-preset payload with expectedRevision through app_presets_sync', async () => {
+    vi.resetModules();
+    const { appPresetsSync } = await import('@/lib/tauri');
+    const { createDefaultAssConfig } = await import('@/modules/ass-converter/presets');
+    const payload = {
+      customPromptTemplates: [],
+      glossaries: [],
+      cleanerCustomPrompt: null,
+      customAssStyle: null,
+      customStylePresets: [
+        { id: 'p1', name: '方案', style: createDefaultAssConfig('default').style },
+      ],
+      defaultStylePresetId: 'p1',
+    };
+    coreMocks.invoke.mockResolvedValueOnce({ revision: 7 });
+
+    await expect(appPresetsSync(payload, 6)).resolves.toEqual({ revision: 7 });
+    expect(coreMocks.invoke).toHaveBeenCalledWith('app_presets_sync', {
+      payload,
+      expectedRevision: 6,
+    });
+
+    coreMocks.isTauri.mockReturnValue(false);
+    await expect(appPresetsSync(payload, 7)).rejects.toThrow('桌面端');
+  });
+
+  it('caches loadAppInfoOnce and skips app_info IPC outside Tauri runtime', async () => {
+    const { loadAppInfoOnce, resetAppInfoCache } = await import('@/lib/useAppInfo');
+    resetAppInfoCache();
+    const info = {
+      productName: '字幕大师',
+      version: '1.3.0',
+      portable: true,
+      dataDir: '/data',
+      customFontsDir: '/portable/fonts',
+      customFontsDirs: ['/portable/fonts'],
+      builtinFontsDir: '/builtin/fonts',
+      pgsTmpDir: '/tmp/pgs',
+      webviewDataDir: null,
+    };
+    coreMocks.invoke.mockResolvedValue(info);
+
+    await expect(loadAppInfoOnce()).resolves.toEqual(info);
+    await expect(loadAppInfoOnce()).resolves.toEqual(info);
+    expect(coreMocks.invoke).toHaveBeenCalledTimes(1);
+    expect(coreMocks.invoke).toHaveBeenCalledWith('app_info', undefined);
+
+    resetAppInfoCache();
+    enableTauri(false);
+    await expect(loadAppInfoOnce()).resolves.toBeNull();
+    expect(coreMocks.invoke).toHaveBeenCalledTimes(1);
+    resetAppInfoCache();
+  });
 });
 
 describe('fontLoader - Tauri IPC', () => {

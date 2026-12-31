@@ -9,7 +9,7 @@
 //! 每个字体同时保留 `legacy_family`（nameID 1）与 `full_name`（nameID 4），
 //! 供 PGS 预检/渲染做 `\fn` 的引擎侧家族名匹配。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
@@ -17,7 +17,7 @@ use std::sync::OnceLock;
 use serde::{Deserialize, Serialize};
 use ttf_parser::{fonts_in_collection, Face, PlatformId};
 
-use crate::paths::{resolve_safe_file, AppPaths, SafePathError};
+use crate::paths::{resolve_safe_file, validate_file_name, AppPaths, SafePathError};
 
 /// 单个字体文件上限 50MB（与 Node 版 `MAX_FONT_BYTES` 一致）。
 pub const MAX_FONT_BYTES: u64 = 50 * 1024 * 1024;
@@ -140,6 +140,8 @@ pub struct FontNameInfo {
     pub legacy_family: Option<String>,
     /// nameID 4：完整名（`家族 字重`）。
     pub full_name: Option<String>,
+    /// 中文本地化名称（仅用于界面展示，绝不写入 ASS `Fontname`）。
+    pub localized_zh_name: Option<String>,
 }
 
 impl FontNameInfo {
@@ -235,16 +237,50 @@ fn zh_font_regex() -> &'static regex::Regex {
     static RE: OnceLock<regex::Regex> = OnceLock::new();
     RE.get_or_init(|| {
         regex::Regex::new(
-            r"(?i)(noto\s*sans\s*(sc|tc|hk|cjk)|noto\s*serif\s*(sc|tc|hk|cjk)|source\s*han|sarasa|wenquanyi|wqy|droid\s*sans\s*fallback|microsoft\s*yahei|pingfang|simhei|simsun|fangsong|kaiti|heiti|songti|arial\s*unicode|思源|黑体|宋体|楷体|圆体|仿宋|雅黑|中文|chinese|cjk)",
+            r"(?i)(harmonyos\s*sans\s*sc|harmonyos|source\s*han|noto\s*sans\s*(sc|tc|hk|cjk)|noto\s*serif\s*(sc|tc|hk|cjk)|pingfang|hiragino|microsoft\s*yahei|simhei|simsun|kaiti|fangsong|lxgw|wenquanyi|wqy|alibaba|misans|oppo\s*sans|vivo\s*sans|siyuan|fangzheng|hanyi|fzlth|hyqihei|sarasa|droid\s*sans\s*fallback|heiti|songti|arial\s*unicode|思源|鸿蒙|方正|汉仪|霞鹜|黑体|宋体|楷体|圆体|仿宋|雅黑|微软雅黑|中文|chinese|cjk)",
         )
         .expect("valid zh font regex")
     })
 }
 
-/// 与前端一致的中日韩字体判定：家族名或文件名命中中文关键字即归入 `zh`。
-pub fn infer_lang_group(family: &str, file_name: &str) -> LangGroup {
-    let haystack = format!("{family} {file_name}");
-    if zh_font_regex().is_match(&haystack) {
+fn has_cjk_ideograph(text: &str) -> bool {
+    text.chars()
+        .any(|ch| matches!(ch as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF))
+}
+
+/// 从文件名中提取中文备注（去掉扩展名与字重/样式后缀）；仅当清理后含 CJK 汉字时返回。
+pub fn extract_chinese_file_remark(file_name: &str) -> Option<String> {
+    let path = Path::new(file_name);
+    let stem = path
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or(file_name);
+    let stripped = weight_suffix_regex().replace(stem, "");
+    let cleaned = clean_family_name(&stripped.replace('_', " "));
+    if !cleaned.is_empty() && has_cjk_ideograph(&cleaned) {
+        Some(cleaned)
+    } else {
+        None
+    }
+}
+
+/// 字体语言分组：优先信任 `cmap` 中文覆盖探测；非 SFNT 时退回本地化中文名/汉字/字体名启发式。
+pub fn infer_lang_group(
+    family: &str,
+    file_name: &str,
+    supports_zh: Option<bool>,
+    localized_zh_name: Option<&str>,
+) -> LangGroup {
+    match supports_zh {
+        Some(true) => return LangGroup::Zh,
+        Some(false) => return LangGroup::Other,
+        None => {}
+    }
+    if localized_zh_name.is_some_and(has_cjk_ideograph)
+        || has_cjk_ideograph(family)
+        || has_cjk_ideograph(file_name)
+        || zh_font_regex().is_match(&format!("{family} {file_name}"))
+    {
         LangGroup::Zh
     } else {
         LangGroup::Other
@@ -295,6 +331,15 @@ fn language_score(language_id: u16) -> u32 {
     }
 }
 
+fn zh_language_score(language_id: u16) -> Option<u32> {
+    match language_id {
+        // zh-CN / zh-SG 优先，其次 zh-TW / zh-HK / zh-MO。
+        0x0804 | 0x1004 => Some(3),
+        0x0404 | 0x0C04 | 0x1404 => Some(2),
+        _ => None,
+    }
+}
+
 fn collect_name_entries(face: &Face<'_>) -> HashMap<u16, String> {
     let mut best: HashMap<u16, (String, u32)> = HashMap::new();
     for name in face.names() {
@@ -323,39 +368,174 @@ fn collect_name_entries(face: &Face<'_>) -> HashMap<u16, String> {
     best.into_iter().map(|(id, (text, _))| (id, text)).collect()
 }
 
+fn collect_zh_name_entries(face: &Face<'_>) -> HashMap<u16, String> {
+    let mut best: HashMap<u16, (String, u32)> = HashMap::new();
+    for name in face.names() {
+        if name.name_id != 16 && name.name_id != 1 && name.name_id != 4 {
+            continue;
+        }
+        if name.name.is_empty() {
+            continue;
+        }
+        let platform_id = platform_id_raw(name.platform_id);
+        if platform_id != 3 && platform_id != 0 {
+            continue;
+        }
+        let score = if platform_id == 3 {
+            let Some(language) = zh_language_score(name.language_id) else {
+                continue;
+            };
+            let encoding_bonus = if name.encoding_id == 1 || name.encoding_id == 10 {
+                1
+            } else {
+                0
+            };
+            30 + language * 3 + encoding_bonus
+        } else {
+            20 + zh_language_score(name.language_id).unwrap_or(0)
+        };
+        let text = clean_family_name(&decode_name_bytes(name.name, platform_id));
+        if text.is_empty() || !has_cjk_ideograph(&text) {
+            continue;
+        }
+        match best.get(&name.name_id) {
+            Some((_, previous)) if *previous >= score => {}
+            _ => {
+                best.insert(name.name_id, (text, score));
+            }
+        }
+    }
+    best.into_iter().map(|(id, (text, _))| (id, text)).collect()
+}
+
 fn name_info_from_face(face: &Face<'_>) -> FontNameInfo {
     let entries = collect_name_entries(face);
+    let zh_entries = collect_zh_name_entries(face);
     let family = entries
         .get(&16)
         .or_else(|| entries.get(&1))
         .or_else(|| entries.get(&4))
         .cloned();
+    let localized_zh_name = zh_entries
+        .get(&16)
+        .or_else(|| zh_entries.get(&1))
+        .or_else(|| zh_entries.get(&4))
+        .cloned();
     FontNameInfo {
         family,
         legacy_family: entries.get(&1).cloned(),
         full_name: entries.get(&4).cloned(),
+        localized_zh_name,
     }
 }
 
-/// 解析全部 face（TTC 集合字体逐个 face，普通字体只有 1 个）。
-pub fn parse_font_faces(data: &[u8]) -> Vec<FontNameInfo> {
+fn aggregate_font_name_info(infos: &[FontNameInfo]) -> Option<FontNameInfo> {
+    let primary = infos
+        .iter()
+        .find(|info| {
+            info.family.is_some() || info.legacy_family.is_some() || info.full_name.is_some()
+        })?
+        .clone();
+    if primary.localized_zh_name.is_some() || primary.family.is_none() {
+        return Some(primary);
+    }
+    let primary_family = primary
+        .family
+        .as_deref()
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase();
+    let localized = infos.iter().find_map(|info| {
+        let family = info.family.as_deref()?.trim().to_lowercase();
+        if family == primary_family {
+            info.localized_zh_name.clone()
+        } else {
+            None
+        }
+    });
+    let mut result = primary;
+    result.localized_zh_name = localized;
+    Some(result)
+}
+
+const ZH_CMAP_PROBE_CHARS: [char; 10] =
+    ['中', '文', '的', '一', '是', '不', '了', '人', '国', '在'];
+
+/// 通过 Unicode `cmap` 探测 10 个高频汉字：
+/// - 无可用 Unicode `cmap` 子表时返回 `None`（无法探测，应回退启发式）；
+/// - 否则至少命中 6 个才返回 `Some(true)`。
+pub fn face_supports_chinese(face: &Face<'_>) -> Option<bool> {
+    let cmap = face.tables().cmap?;
+    let has_unicode_subtable = cmap.subtables.into_iter().any(|subtable| subtable.is_unicode());
+    if !has_unicode_subtable {
+        return None;
+    }
+    let hits = ZH_CMAP_PROBE_CHARS
+        .iter()
+        .filter(|ch| {
+            face.glyph_index(**ch)
+                .is_some_and(|gid| gid.0 != 0)
+        })
+        .count();
+    Some(hits >= 6)
+}
+
+fn parse_font_face_infos(data: &[u8]) -> Vec<(FontNameInfo, Option<bool>)> {
     let count = fonts_in_collection(data)
         .unwrap_or(1)
         .clamp(1, MAX_NAME_FACES);
     let mut faces = Vec::new();
     for index in 0..count {
         if let Ok(face) = Face::parse(data, index) {
-            faces.push(name_info_from_face(&face));
+            faces.push((
+                name_info_from_face(&face),
+                face_supports_chinese(&face),
+            ));
         }
     }
     faces
 }
 
+/// 解析全部 face（TTC 集合字体逐个 face，普通字体只有 1 个）。
+pub fn parse_font_faces(data: &[u8]) -> Vec<FontNameInfo> {
+    parse_font_face_infos(data)
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect()
+}
+
 /// 从内存字节解析首个 face 的家族信息。
 pub fn parse_font_name_info_from_bytes(data: &[u8]) -> Option<FontNameInfo> {
-    parse_font_faces(data).into_iter().find(|info| {
-        info.family.is_some() || info.legacy_family.is_some() || info.full_name.is_some()
-    })
+    let infos: Vec<FontNameInfo> = parse_font_face_infos(data)
+        .into_iter()
+        .map(|(info, _)| info)
+        .collect();
+    aggregate_font_name_info(&infos)
+}
+
+fn analyze_sfnt_bytes(data: &[u8]) -> Option<(Option<FontNameInfo>, Option<bool>)> {
+    let samples = parse_font_face_infos(data);
+    if samples.is_empty() {
+        return None;
+    }
+    let mut supports_chinese = None;
+    for (_, supports) in &samples {
+        match supports {
+            Some(true) => {
+                supports_chinese = Some(true);
+                break;
+            }
+            Some(false) => supports_chinese = Some(false),
+            None => {}
+        }
+    }
+    let infos: Vec<FontNameInfo> = samples.into_iter().map(|(info, _)| info).collect();
+    Some((aggregate_font_name_info(&infos), supports_chinese))
+}
+
+fn analyze_sfnt_file(path: &Path) -> Option<(Option<FontNameInfo>, Option<bool>)> {
+    let data = std::fs::read(path).ok()?;
+    analyze_sfnt_bytes(&data)
 }
 
 /// 从文件读取并解析首个 face 的家族信息；非 sfnt（woff/woff2/损坏文件）返回 `None`。
@@ -533,23 +713,41 @@ fn scan_font_dir(dir: &Path, source: FontSource) -> Vec<ServerFontItem> {
         }
 
         let manifest_entry = manifest.get(&file);
-        let parsed_family = if format.is_sfnt() {
-            read_font_name_info(&full_path)
-                .and_then(|info| info.family)
-                .map(|family| clean_family_name(&family))
-                .filter(|family| !family.is_empty())
+        let analysis = if format.is_sfnt() {
+            analyze_sfnt_file(&full_path)
         } else {
             None
         };
+        let parsed_name_info = analysis
+            .as_ref()
+            .and_then(|(info, _)| info.as_ref());
+        let supports_chinese = analysis.as_ref().and_then(|(_, supports)| *supports);
+        let parsed_family = parsed_name_info
+            .and_then(|info| info.family.as_deref())
+            .map(clean_family_name)
+            .filter(|family| !family.is_empty());
         let family = parsed_family
             .or_else(|| manifest_entry.and_then(|entry| entry.family.clone()))
             .unwrap_or_else(|| fallback_family_from_file_name(&file));
         let label = manifest_entry
             .and_then(|entry| entry.label.clone())
+            .or_else(|| {
+                parsed_name_info.and_then(|info| info.localized_zh_name.clone())
+            })
+            .or_else(|| {
+                extract_chinese_file_remark(&file).filter(|remark| remark != &family)
+            })
             .unwrap_or_else(|| family.clone());
         let lang_group = manifest_entry
             .and_then(|entry| entry.lang_group)
-            .unwrap_or_else(|| infer_lang_group(&family, &file));
+            .unwrap_or_else(|| {
+                infer_lang_group(
+                    &family,
+                    &file,
+                    supports_chinese,
+                    parsed_name_info.and_then(|info| info.localized_zh_name.as_deref()),
+                )
+            });
         let size = metadata.len();
         let mtime = mtime_ms(&metadata);
         let url = format!(
@@ -608,19 +806,54 @@ fn compare_font_files(a: &ServerFontItem, b: &ServerFontItem) -> std::cmp::Order
         .then_with(|| a.file.cmp(&b.file))
 }
 
-/// 扫描内置 + 自定义目录；同 family 时自定义字体优先，避免选择器出现重复项。
-pub fn list_fonts(builtin_dir: &Path, custom_dir: &Path) -> ServerFontCatalog {
-    let builtin_fonts = scan_font_dir(builtin_dir, FontSource::Builtin);
-    let custom_fonts = scan_font_dir(custom_dir, FontSource::Custom);
+/// 自定义字体文件名去重键：与宿主文件系统大小写语义保持一致。
+fn custom_file_key(file: &str) -> String {
+    #[cfg(windows)]
+    {
+        file.to_ascii_lowercase()
+    }
+    #[cfg(not(windows))]
+    {
+        file.to_string()
+    }
+}
 
-    let mut ordered_custom = custom_fonts.clone();
-    ordered_custom.sort_by(compare_font_files);
+/// 扫描内置 + 多个自定义目录（按优先级排序）；同 family 时自定义字体优先，避免选择器出现重复项。
+///
+/// 自定义目录之间按顺序优先（如用户目录先于安装目录）：先在每个目录内按
+/// [`compare_font_files`] 排序，再合并并做与平台文件系统一致的文件名去重与家族去重。
+/// 低优先级目录中会被高优先级目录非缺失条目（含非普通文件等错误条目）遮蔽的字体不会列出。
+pub fn list_fonts_from_dirs(builtin_dir: &Path, custom_dirs: &[&Path]) -> ServerFontCatalog {
+    let builtin_fonts = scan_font_dir(builtin_dir, FontSource::Builtin);
+
+    let mut seen_custom_files: HashSet<String> = HashSet::new();
+    let mut custom_fonts: Vec<ServerFontItem> = Vec::new();
+    for (dir_index, dir) in custom_dirs.iter().enumerate() {
+        let mut dir_fonts = scan_font_dir(dir, FontSource::Custom);
+        dir_fonts.sort_by(compare_font_files);
+        for font in dir_fonts {
+            if dir_index > 0
+                && !matches!(
+                    resolve_custom_font_path_in_dirs(&custom_dirs[..dir_index], &font.file),
+                    Err(SafePathError::NotFound | SafePathError::DirectoryMissing)
+                )
+            {
+                // 高优先级目录中同名条目已命中或存在安全/类型错误，不能回退到本目录。
+                continue;
+            }
+            if !seen_custom_files.insert(custom_file_key(&font.file)) {
+                continue;
+            }
+            custom_fonts.push(font);
+        }
+    }
+
     let mut ordered_builtin = builtin_fonts.clone();
     ordered_builtin.sort_by(compare_font_files);
 
-    let mut seen = std::collections::HashSet::new();
+    let mut seen = HashSet::new();
     let mut fonts = Vec::new();
-    for font in ordered_custom.into_iter().chain(ordered_builtin) {
+    for font in custom_fonts.iter().cloned().chain(ordered_builtin) {
         let key = font.family.trim().to_lowercase();
         if !seen.insert(key) {
             continue;
@@ -643,9 +876,42 @@ pub fn list_fonts(builtin_dir: &Path, custom_dir: &Path) -> ServerFontCatalog {
     }
 }
 
-/// 按当前 [`AppPaths`] 扫描字体目录。
+/// 扫描内置 + 单个自定义目录；同 family 时自定义字体优先，避免选择器出现重复项。
+pub fn list_fonts(builtin_dir: &Path, custom_dir: &Path) -> ServerFontCatalog {
+    list_fonts_from_dirs(builtin_dir, &[custom_dir])
+}
+
+/// 按当前 [`AppPaths`] 扫描字体目录（标准模式同时扫描用户目录与安装目录）。
 pub fn list_app_fonts(paths: &AppPaths) -> ServerFontCatalog {
-    list_fonts(&paths.builtin_fonts_dir, &paths.custom_fonts_dir)
+    list_fonts_from_dirs(&paths.builtin_fonts_dir, &paths.custom_font_dirs())
+}
+
+/// 按优先级在给定自定义字体目录集合中解析字体路径。
+///
+/// - 第一处命中即返回（用户目录优先于安装目录）；
+/// - 仅 `NotFound` / `DirectoryMissing` 才会尝试下一个目录；
+/// - 安全/类型错误（`InvalidName` / `OutsideBase` / `NotAFile`）立即失败，绝不回退。
+fn resolve_custom_font_path_in_dirs(
+    dirs: &[&Path],
+    file_name: &str,
+) -> Result<PathBuf, SafePathError> {
+    validate_file_name(file_name)?;
+    let mut last_missing = SafePathError::NotFound;
+    for dir in dirs {
+        match resolve_safe_file(dir, file_name) {
+            Ok(path) => return Ok(path),
+            Err(err @ (SafePathError::NotFound | SafePathError::DirectoryMissing)) => {
+                last_missing = err;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+    Err(last_missing)
+}
+
+/// 按优先级在全部自定义字体目录中解析字体路径。
+fn resolve_custom_font_path(paths: &AppPaths, file_name: &str) -> Result<PathBuf, FontFileError> {
+    resolve_custom_font_path_in_dirs(&paths.custom_font_dirs(), file_name).map_err(Into::into)
 }
 
 /// 读取字体字节：严格校验来源、扩展名、目录归属，并限制单文件 ≤ 50MB。
@@ -661,11 +927,10 @@ pub fn read_font_bytes(
             "仅允许 ttf/otf/ttc/woff2/woff 字体文件",
         ));
     }
-    let base_dir = match source {
-        FontSource::Builtin => &paths.builtin_fonts_dir,
-        FontSource::Custom => &paths.custom_fonts_dir,
+    let path = match source {
+        FontSource::Builtin => resolve_safe_file(&paths.builtin_fonts_dir, file_name)?,
+        FontSource::Custom => resolve_custom_font_path(paths, file_name)?,
     };
-    let path = resolve_safe_file(base_dir, file_name)?;
     let metadata = std::fs::metadata(&path)?;
     if metadata.len() == 0 {
         return Err(FontFileError::new(400, "FONT_EMPTY", "字体文件为空"));
@@ -712,11 +977,10 @@ pub fn resolve_font_file(
             "仅允许 ttf/otf/ttc/woff2/woff 字体文件",
         )
     })?;
-    let base_dir = match source {
-        FontSource::Builtin => &paths.builtin_fonts_dir,
-        FontSource::Custom => &paths.custom_fonts_dir,
+    let path = match source {
+        FontSource::Builtin => resolve_safe_file(&paths.builtin_fonts_dir, file_name)?,
+        FontSource::Custom => resolve_custom_font_path(paths, file_name)?,
     };
-    let path = resolve_safe_file(base_dir, file_name)?;
     let metadata = std::fs::metadata(&path)?;
     if metadata.len() == 0 {
         return Err(FontFileError::new(400, "FONT_EMPTY", "字体文件为空"));
@@ -747,15 +1011,507 @@ mod tests {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../fonts-builtin")
     }
 
+    struct SyntheticName {
+        name_id: u16,
+        text: String,
+        platform_id: u16,
+        encoding_id: u16,
+        language_id: u16,
+    }
+
+    fn win_name(name_id: u16, language_id: u16, text: &str) -> SyntheticName {
+        SyntheticName {
+            name_id,
+            text: text.to_string(),
+            platform_id: 3,
+            encoding_id: 1,
+            language_id,
+        }
+    }
+
+    fn utf16be_bytes(text: &str) -> Vec<u8> {
+        let mut bytes = Vec::with_capacity(text.len() * 2);
+        for unit in text.encode_utf16() {
+            bytes.extend_from_slice(&unit.to_be_bytes());
+        }
+        bytes
+    }
+
+    fn build_synthetic_name_table(records: &[SyntheticName]) -> Vec<u8> {
+        let encoded: Vec<Vec<u8>> = records
+            .iter()
+            .map(|item| utf16be_bytes(&item.text))
+            .collect();
+        let string_offset = 6 + records.len() * 12;
+        let total = string_offset + encoded.iter().map(Vec::len).sum::<usize>();
+        let mut table = vec![0u8; total];
+        table[0..2].copy_from_slice(&0u16.to_be_bytes());
+        table[2..4].copy_from_slice(&(records.len() as u16).to_be_bytes());
+        table[4..6].copy_from_slice(&(string_offset as u16).to_be_bytes());
+        let mut cursor = string_offset;
+        for (index, item) in records.iter().enumerate() {
+            let offset = 6 + index * 12;
+            table[offset..offset + 2].copy_from_slice(&item.platform_id.to_be_bytes());
+            table[offset + 2..offset + 4].copy_from_slice(&item.encoding_id.to_be_bytes());
+            table[offset + 4..offset + 6].copy_from_slice(&item.language_id.to_be_bytes());
+            table[offset + 6..offset + 8].copy_from_slice(&item.name_id.to_be_bytes());
+            table[offset + 8..offset + 10]
+                .copy_from_slice(&(encoded[index].len() as u16).to_be_bytes());
+            table[offset + 10..offset + 12]
+                .copy_from_slice(&((cursor - string_offset) as u16).to_be_bytes());
+            table[cursor..cursor + encoded[index].len()].copy_from_slice(&encoded[index]);
+            cursor += encoded[index].len();
+        }
+        table
+    }
+
+    fn build_cmap_format12(codepoints: &[u32]) -> Vec<u8> {
+        let mut sorted = codepoints.to_vec();
+        sorted.sort_unstable();
+        let groups: Vec<(u32, u32, u32)> = sorted
+            .into_iter()
+            .enumerate()
+            .map(|(index, code_point)| (code_point, code_point, index as u32 + 1))
+            .collect();
+        let subtable_len = 16 + groups.len() * 12;
+        let mut table = Vec::with_capacity(12 + subtable_len);
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&1u16.to_be_bytes());
+        table.extend_from_slice(&3u16.to_be_bytes());
+        table.extend_from_slice(&10u16.to_be_bytes());
+        table.extend_from_slice(&12u32.to_be_bytes());
+        table.extend_from_slice(&12u16.to_be_bytes());
+        table.extend_from_slice(&0u16.to_be_bytes());
+        table.extend_from_slice(&(subtable_len as u32).to_be_bytes());
+        table.extend_from_slice(&0u32.to_be_bytes());
+        table.extend_from_slice(&(groups.len() as u32).to_be_bytes());
+        for (start, end, glyph_id) in groups {
+            table.extend_from_slice(&start.to_be_bytes());
+            table.extend_from_slice(&end.to_be_bytes());
+            table.extend_from_slice(&glyph_id.to_be_bytes());
+        }
+        table
+    }
+
+    struct SyntheticFaceSpec<'a> {
+        records: &'a [SyntheticName],
+        /// `None` 表示不生成 `cmap` 表，`Some(true/false)` 生成中文/Latin-only `cmap`。
+        cmap: Option<bool>,
+    }
+
+    fn build_synthetic_face_tables(
+        records: &[SyntheticName],
+        cmap_chinese: Option<bool>,
+    ) -> Vec<(&'static [u8; 4], Vec<u8>)> {
+        let name_table = build_synthetic_name_table(records);
+
+        let mut head = vec![0u8; 54];
+        head[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        head[12..16].copy_from_slice(&0x5F0F3CF5u32.to_be_bytes());
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800u16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
+        let mut maxp = vec![0u8; 6];
+        maxp[0..4].copy_from_slice(&0x00005000u32.to_be_bytes());
+
+        let mut tables: Vec<(&'static [u8; 4], Vec<u8>)> = Vec::new();
+        if let Some(chinese_cmap) = cmap_chinese {
+            let codepoints: Vec<u32> = if chinese_cmap {
+                ZH_CMAP_PROBE_CHARS.iter().map(|ch| *ch as u32).collect()
+            } else {
+                vec![0x0041, 0x0042, 0x0043]
+            };
+            tables.push((b"cmap", build_cmap_format12(&codepoints)));
+            maxp[4..6].copy_from_slice(&(codepoints.len() as u16 + 1).to_be_bytes());
+        } else {
+            maxp[4..6].copy_from_slice(&1u16.to_be_bytes());
+        }
+        tables.push((b"head", head));
+        tables.push((b"hhea", hhea));
+        tables.push((b"maxp", maxp));
+        tables.push((b"name", name_table));
+        tables
+    }
+
+    /// 构造最小 sfnt，供 `ttf-parser` 解析名称与中文覆盖探测。
+    fn build_synthetic_sfnt_with_cmap(
+        records: &[SyntheticName],
+        cmap: Option<bool>,
+    ) -> Vec<u8> {
+        let tables = build_synthetic_face_tables(records, cmap);
+        let directory_size = 12 + tables.len() * 16;
+        let mut offset = directory_size;
+        let mut header = vec![0u8; directory_size];
+        header[0..4].copy_from_slice(&0x00010000u32.to_be_bytes());
+        header[4..6].copy_from_slice(&(tables.len() as u16).to_be_bytes());
+        header[6..8].copy_from_slice(&16u16.to_be_bytes());
+
+        let mut body = Vec::new();
+        for (index, (tag, data)) in tables.iter().enumerate() {
+            let record_offset = 12 + index * 16;
+            header[record_offset..record_offset + 4].copy_from_slice(*tag);
+            header[record_offset + 8..record_offset + 12]
+                .copy_from_slice(&(offset as u32).to_be_bytes());
+            header[record_offset + 12..record_offset + 16]
+                .copy_from_slice(&(data.len() as u32).to_be_bytes());
+            body.extend_from_slice(data);
+            let padding = (4 - data.len() % 4) % 4;
+            body.extend(std::iter::repeat(0u8).take(padding));
+            offset += data.len() + padding;
+        }
+
+        let mut sfnt = header;
+        sfnt.extend_from_slice(&body);
+        sfnt
+    }
+
+    fn build_synthetic_sfnt(records: &[SyntheticName], chinese_cmap: bool) -> Vec<u8> {
+        build_synthetic_sfnt_with_cmap(records, Some(chinese_cmap))
+    }
+
+    /// 构造真实 TTC 集合字节（表偏移按 TTC 文件起始绝对定位）。
+    fn build_synthetic_ttc(faces: &[SyntheticFaceSpec<'_>]) -> Vec<u8> {
+        let face_tables: Vec<Vec<(&'static [u8; 4], Vec<u8>)>> = faces
+            .iter()
+            .map(|face| build_synthetic_face_tables(face.records, face.cmap))
+            .collect();
+        let header_size = 12 + face_tables.len() * 4;
+        let mut face_offsets = Vec::with_capacity(face_tables.len());
+        let mut cursor = header_size;
+        for tables in &face_tables {
+            face_offsets.push(cursor);
+            cursor += 12 + tables.len() * 16;
+        }
+
+        let mut table_data: Vec<u8> = Vec::new();
+        let mut records_per_face: Vec<Vec<(&'static [u8; 4], u32, u32)>> = Vec::new();
+        for tables in &face_tables {
+            let mut records = Vec::new();
+            for (tag, data) in tables {
+                let offset = cursor + table_data.len();
+                records.push((*tag, offset as u32, data.len() as u32));
+                table_data.extend_from_slice(data);
+                let padding = (4 - data.len() % 4) % 4;
+                table_data.extend(std::iter::repeat(0u8).take(padding));
+            }
+            records_per_face.push(records);
+        }
+
+        let mut ttc = Vec::new();
+        ttc.extend_from_slice(b"ttcf");
+        ttc.extend_from_slice(&0x00010000u32.to_be_bytes());
+        ttc.extend_from_slice(&(faces.len() as u32).to_be_bytes());
+        for offset in &face_offsets {
+            ttc.extend_from_slice(&(*offset as u32).to_be_bytes());
+        }
+        for (face_index, records) in records_per_face.iter().enumerate() {
+            assert_eq!(ttc.len(), face_offsets[face_index]);
+            ttc.extend_from_slice(&0x00010000u32.to_be_bytes());
+            ttc.extend_from_slice(&(records.len() as u16).to_be_bytes());
+            ttc.extend_from_slice(&16u16.to_be_bytes());
+            ttc.extend_from_slice(&0u16.to_be_bytes());
+            ttc.extend_from_slice(&0u16.to_be_bytes());
+            for &(tag, offset, length) in records {
+                ttc.extend_from_slice(tag);
+                ttc.extend_from_slice(&0u32.to_be_bytes());
+                ttc.extend_from_slice(&offset.to_be_bytes());
+                ttc.extend_from_slice(&length.to_be_bytes());
+            }
+        }
+        ttc.extend_from_slice(&table_data);
+        ttc
+    }
+
+    fn scan_single_custom_font(file_name: &str, data: &[u8]) -> ServerFontItem {
+        let builtin = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        std::fs::write(custom.path().join(file_name), data).unwrap();
+        list_fonts(builtin.path(), custom.path())
+            .fonts
+            .into_iter()
+            .find(|font| font.file == file_name)
+            .expect("custom font listed")
+    }
+
     #[test]
     fn infers_zh_and_other_groups() {
-        assert_eq!(infer_lang_group("Noto Sans SC", "x.ttf"), LangGroup::Zh);
-        assert_eq!(infer_lang_group("Source Han Sans", "x.otf"), LangGroup::Zh);
-        assert_eq!(infer_lang_group("思源黑体", "x.otf"), LangGroup::Zh);
         assert_eq!(
-            infer_lang_group("Roboto", "Roboto-Medium.ttf"),
+            infer_lang_group("Noto Sans SC", "x.ttf", None, None),
+            LangGroup::Zh
+        );
+        assert_eq!(
+            infer_lang_group("Source Han Sans", "x.otf", None, None),
+            LangGroup::Zh
+        );
+        assert_eq!(
+            infer_lang_group("思源黑体", "x.otf", None, None),
+            LangGroup::Zh
+        );
+        assert_eq!(
+            infer_lang_group("Roboto", "Roboto-Medium.ttf", None, None),
             LangGroup::Other
         );
+    }
+
+    #[test]
+    fn heuristic_fallback_classifies_extended_chinese_font_names() {
+        for family in [
+            "HarmonyOS Sans SC",
+            "Source Han Sans SC",
+            "LXGW WenKai",
+            "Noto Sans CJK SC",
+            "Hiragino Sans GB",
+            "Alibaba PuHuiTi",
+            "OPPO Sans",
+            "vivo Sans",
+            "思源黑体",
+            "鸿蒙黑体",
+            "方正兰亭黑",
+            "汉仪旗黑",
+            "霞鹜文楷",
+        ] {
+            assert_eq!(
+                infer_lang_group(family, "font.ttf", None, None),
+                LangGroup::Zh,
+                "expected {family} to be classified as zh"
+            );
+        }
+        assert_eq!(
+            infer_lang_group("Open Sans SemiCondensed", "OpenSans.ttf", None, None),
+            LangGroup::Other
+        );
+        assert_eq!(
+            infer_lang_group("Custom Sans", "x.ttf", None, Some("鸿蒙黑体")),
+            LangGroup::Zh
+        );
+        assert_eq!(
+            infer_lang_group("Custom Sans", "中文字体.ttf", None, None),
+            LangGroup::Zh
+        );
+        // 已通过 cmap 验证的不支持中文 SFNT 字体，即便文件名含中文也归入外语组。
+        assert_eq!(
+            infer_lang_group("Custom Sans", "中文字体.ttf", Some(false), Some("鸿蒙黑体")),
+            LangGroup::Other
+        );
+        assert_eq!(
+            infer_lang_group("Custom Sans", "x.ttf", Some(true), None),
+            LangGroup::Zh
+        );
+    }
+
+    #[test]
+    fn extracts_chinese_file_remarks_only_when_cjk_present() {
+        assert_eq!(
+            extract_chinese_file_remark("鸿蒙黑体-Medium.ttf").as_deref(),
+            Some("鸿蒙黑体")
+        );
+        assert_eq!(
+            extract_chinese_file_remark("鸿蒙黑体_Regular.otf").as_deref(),
+            Some("鸿蒙黑体")
+        );
+        assert_eq!(
+            extract_chinese_file_remark("思源黑体-Bold.ttc").as_deref(),
+            Some("思源黑体")
+        );
+        assert_eq!(
+            extract_chinese_file_remark("HarmonyOS Sans SC-Medium.ttf"),
+            None
+        );
+    }
+
+    #[test]
+    fn extracts_open_type_chinese_name_and_uses_cmap_for_zh_group() {
+        let data = build_synthetic_sfnt(
+            &[
+                win_name(1, 0x0409, "HarmonyOS Sans SC"),
+                win_name(16, 0x0409, "HarmonyOS Sans SC"),
+                win_name(1, 0x0404, "鴻蒙黑體"),
+                win_name(1, 0x0804, "鸿蒙黑体"),
+                win_name(4, 0x0804, "鸿蒙黑体 Regular"),
+            ],
+            true,
+        );
+        let info = parse_font_name_info_from_bytes(&data).expect("name info");
+        assert_eq!(info.family.as_deref(), Some("HarmonyOS Sans SC"));
+        assert_eq!(info.localized_zh_name.as_deref(), Some("鸿蒙黑体"));
+
+        let item = scan_single_custom_font("harmony.ttf", &data);
+        assert_eq!(item.family, "HarmonyOS Sans SC");
+        assert_eq!(item.label, "鸿蒙黑体");
+        assert_eq!(item.lang_group, LangGroup::Zh);
+    }
+
+    #[test]
+    fn uses_chinese_file_remark_for_english_only_name_table() {
+        let data = build_synthetic_sfnt(
+            &[
+                win_name(1, 0x0409, "Custom Sans"),
+                win_name(4, 0x0409, "Custom Sans Medium"),
+            ],
+            true,
+        );
+        let item = scan_single_custom_font("鸿蒙黑体-Medium.ttf", &data);
+        assert_eq!(item.family, "Custom Sans");
+        assert_eq!(item.label, "鸿蒙黑体");
+        assert_eq!(item.lang_group, LangGroup::Zh);
+    }
+
+    #[test]
+    fn ttc_does_not_borrow_chinese_name_from_other_family() {
+        let face0_names = [
+            win_name(1, 0x0409, "Face A"),
+            win_name(4, 0x0409, "Face A Regular"),
+        ];
+        let face1_names = [
+            win_name(1, 0x0409, "Face B"),
+            win_name(1, 0x0804, "乙黑体"),
+        ];
+        let ttc = build_synthetic_ttc(&[
+            SyntheticFaceSpec {
+                records: &face0_names,
+                cmap: Some(false),
+            },
+            SyntheticFaceSpec {
+                records: &face1_names,
+                cmap: Some(true),
+            },
+        ]);
+        let item = scan_single_custom_font("Collection.ttc", &ttc);
+        assert_eq!(item.format, FontFormat::Ttc);
+        assert_eq!(item.family, "Face A");
+        assert_eq!(item.label, "Face A");
+        assert_eq!(item.lang_group, LangGroup::Zh);
+    }
+
+    #[test]
+    fn ttc_borrows_chinese_name_from_same_family_face() {
+        let face0_names = [win_name(1, 0x0409, "Face A")];
+        let face1_names = [
+            win_name(1, 0x0409, "Face A"),
+            win_name(1, 0x0804, "甲黑体"),
+        ];
+        let ttc = build_synthetic_ttc(&[
+            SyntheticFaceSpec {
+                records: &face0_names,
+                cmap: Some(false),
+            },
+            SyntheticFaceSpec {
+                records: &face1_names,
+                cmap: Some(true),
+            },
+        ]);
+        let item = scan_single_custom_font("Collection.ttc", &ttc);
+        assert_eq!(item.family, "Face A");
+        assert_eq!(item.label, "甲黑体");
+        assert_eq!(item.lang_group, LangGroup::Zh);
+    }
+
+    #[test]
+    fn missing_cmap_falls_back_to_heuristics_while_latin_cmap_is_other() {
+        let records = [
+            win_name(1, 0x0409, "HarmonyOS Sans SC"),
+            win_name(16, 0x0409, "HarmonyOS Sans SC"),
+            win_name(1, 0x0804, "鸿蒙黑体"),
+        ];
+
+        let without_cmap = build_synthetic_sfnt_with_cmap(&records, None);
+        let item = scan_single_custom_font("harmony-no-cmap.ttf", &without_cmap);
+        assert_eq!(item.family, "HarmonyOS Sans SC");
+        assert_eq!(item.label, "鸿蒙黑体");
+        assert_eq!(item.lang_group, LangGroup::Zh);
+
+        let latin_cmap = build_synthetic_sfnt_with_cmap(&records, Some(false));
+        let item = scan_single_custom_font("harmony-latin.ttf", &latin_cmap);
+        assert_eq!(item.family, "HarmonyOS Sans SC");
+        assert_eq!(item.label, "鸿蒙黑体");
+        assert_eq!(item.lang_group, LangGroup::Other);
+    }
+
+    #[test]
+    fn latin_only_cmap_forces_other_group_even_with_chinese_file_remark() {
+        let data = build_synthetic_sfnt(
+            &[
+                win_name(1, 0x0409, "Open Sans SemiCondensed"),
+                win_name(4, 0x0409, "Open Sans SemiCondensed Regular"),
+            ],
+            false,
+        );
+        let item = scan_single_custom_font("英文字体-OpenSans.ttf", &data);
+        assert_eq!(item.family, "Open Sans SemiCondensed");
+        assert_eq!(item.label, "英文字体-OpenSans");
+        assert_eq!(item.lang_group, LangGroup::Other);
+
+        let ascii_named = scan_single_custom_font("OpenSans.ttf", &data);
+        assert_eq!(ascii_named.family, "Open Sans SemiCondensed");
+        assert_eq!(ascii_named.label, "Open Sans SemiCondensed");
+        assert_eq!(ascii_named.lang_group, LangGroup::Other);
+    }
+
+    #[test]
+    fn manifest_label_override_takes_precedence_over_chinese_name() {
+        let builtin = tempfile::tempdir().unwrap();
+        let custom = tempfile::tempdir().unwrap();
+        let data = build_synthetic_sfnt(
+            &[
+                win_name(1, 0x0409, "HarmonyOS Sans SC"),
+                win_name(1, 0x0804, "鸿蒙黑体"),
+            ],
+            true,
+        );
+        std::fs::write(custom.path().join("harmony.ttf"), &data).unwrap();
+        std::fs::write(
+            custom.path().join("manifest.json"),
+            r#"{"fonts":[{"file":"harmony.ttf","label":"清单展示名"}]}"#,
+        )
+        .unwrap();
+        let catalog = list_fonts(builtin.path(), custom.path());
+        let item = catalog
+            .fonts
+            .iter()
+            .find(|font| font.file == "harmony.ttf")
+            .expect("manifest font listed");
+        assert_eq!(item.family, "HarmonyOS Sans SC");
+        assert_eq!(item.label, "清单展示名");
+    }
+
+    #[test]
+    fn ttc_localized_name_prefers_face_zero_then_matching_family_and_never_borrows_other_family() {
+        let info = |family: Option<&str>, zh: Option<&str>| FontNameInfo {
+            family: family.map(str::to_string),
+            localized_zh_name: zh.map(str::to_string),
+            ..FontNameInfo::default()
+        };
+
+        let face0_zh = aggregate_font_name_info(&[
+            info(Some("Face A"), Some("甲")),
+            info(Some("Face B"), Some("乙")),
+        ])
+        .expect("aggregated");
+        assert_eq!(face0_zh.family.as_deref(), Some("Face A"));
+        assert_eq!(face0_zh.localized_zh_name.as_deref(), Some("甲"));
+
+        let matching_family = aggregate_font_name_info(&[
+            info(Some("Face A"), None),
+            info(Some("Face B"), Some("乙")),
+            info(Some("face a"), Some("甲")),
+        ])
+        .expect("aggregated");
+        assert_eq!(matching_family.family.as_deref(), Some("Face A"));
+        assert_eq!(matching_family.localized_zh_name.as_deref(), Some("甲"));
+
+        let other_family = aggregate_font_name_info(&[
+            info(Some("Face A"), None),
+            info(Some("Face B"), None),
+            info(Some("Face C"), Some("丙")),
+        ])
+        .expect("aggregated");
+        assert_eq!(other_family.family.as_deref(), Some("Face A"));
+        assert_eq!(other_family.localized_zh_name, None);
     }
 
     #[test]
@@ -890,6 +1646,289 @@ mod tests {
         let resolved = resolve_font_file(&paths, FontSource::Custom, "Roboto-Medium.ttf").unwrap();
         assert_eq!(resolved.content_type, "font/ttf");
         assert_eq!(resolved.format, FontFormat::Ttf);
+    }
+
+    fn standard_paths(root: &Path) -> AppPaths {
+        let resource_dir = root.join("resources");
+        std::fs::create_dir_all(resource_dir.join("fonts-builtin")).unwrap();
+        let paths = AppPaths::standard(
+            root.join("exe"),
+            root.join("appdata"),
+            Some(resource_dir),
+            None,
+        );
+        std::fs::create_dir_all(&paths.custom_fonts_dir).unwrap();
+        std::fs::create_dir_all(paths.app_fonts_dir.as_ref().unwrap()).unwrap();
+        paths
+    }
+
+    #[test]
+    fn install_dir_fonts_are_listed_and_readable() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = standard_paths(root.path());
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("Roboto-Medium.ttf"),
+            install_dir.join("InstallOnly.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_app_fonts(&paths);
+        assert_eq!(catalog.dirs.custom_count, 1);
+        assert_eq!(catalog.dirs.builtin_count, 0);
+        let item = catalog
+            .fonts
+            .iter()
+            .find(|font| font.file == "InstallOnly.ttf")
+            .expect("install-dir font listed");
+        assert_eq!(item.source, FontSource::Custom);
+        assert_eq!(item.family, "Roboto");
+
+        let bytes = read_font_bytes(&paths, FontSource::Custom, "InstallOnly.ttf").unwrap();
+        assert!(bytes.len() > 1000);
+        let resolved = resolve_font_file(&paths, FontSource::Custom, "InstallOnly.ttf").unwrap();
+        assert_eq!(resolved.format, FontFormat::Ttf);
+        assert_eq!(
+            resolved.path,
+            install_dir.canonicalize().unwrap().join("InstallOnly.ttf")
+        );
+    }
+
+    #[test]
+    fn user_dir_wins_same_file_name_and_family_over_install_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = standard_paths(root.path());
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+
+        // 同名文件：用户目录胜出，安装目录文件被忽略。
+        std::fs::copy(
+            repo_fonts_dir().join("Roboto-Medium.ttf"),
+            paths.custom_fonts_dir.join("Shared.ttf"),
+        )
+        .unwrap();
+        std::fs::write(install_dir.join("Shared.ttf"), b"install").unwrap();
+
+        // 同家族不同文件名：用户目录文件优先保留。
+        std::fs::copy(
+            repo_fonts_dir().join("NotoSansSC-Medium.ttf"),
+            paths.custom_fonts_dir.join("UserNoto.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("NotoSansSC-Medium.ttf"),
+            install_dir.join("InstallNoto.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_app_fonts(&paths);
+        // 唯一自定义文件：Shared.ttf + UserNoto.ttf + InstallNoto.ttf（同名安装文件已去重）。
+        assert_eq!(catalog.dirs.custom_count, 3);
+        assert_eq!(catalog.fonts.len(), 2);
+        let shared = catalog
+            .fonts
+            .iter()
+            .find(|font| font.file == "Shared.ttf")
+            .expect("shared user font listed");
+        assert_eq!(shared.source, FontSource::Custom);
+        assert_eq!(shared.family, "Roboto");
+        let noto = catalog
+            .fonts
+            .iter()
+            .find(|font| font.family == "Noto Sans SC")
+            .expect("noto family listed");
+        assert_eq!(noto.file, "UserNoto.ttf");
+
+        let bytes = read_font_bytes(&paths, FontSource::Custom, "Shared.ttf").unwrap();
+        assert!(bytes.len() > 1000);
+        let resolved = resolve_font_file(&paths, FontSource::Custom, "Shared.ttf").unwrap();
+        assert!(resolved
+            .path
+            .starts_with(paths.custom_fonts_dir.canonicalize().unwrap()));
+    }
+
+    #[cfg(not(windows))]
+    fn dir_is_case_sensitive(dir: &Path) -> bool {
+        let probe_dir = dir.join("case-probe");
+        if std::fs::create_dir_all(&probe_dir).is_err() {
+            return true;
+        }
+        let probe = probe_dir.join("CaseProbeA");
+        if std::fs::write(&probe, b"probe").is_err() {
+            let _ = std::fs::remove_dir_all(&probe_dir);
+            return true;
+        }
+        let sensitive = !probe_dir.join("caseprobea").exists();
+        let _ = std::fs::remove_dir_all(&probe_dir);
+        sensitive
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_sensitive_file_names_in_user_dir_are_both_listed_and_resolvable() {
+        let root = tempfile::tempdir().unwrap();
+        let case_sensitive = dir_is_case_sensitive(root.path());
+        let paths = standard_paths(root.path());
+        std::fs::copy(
+            repo_fonts_dir().join("Roboto-Medium.ttf"),
+            paths.custom_fonts_dir.join("Font.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("NotoSansSC-Medium.ttf"),
+            paths.custom_fonts_dir.join("font.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_app_fonts(&paths);
+        if !case_sensitive {
+            // 大小写不敏感文件系统（如 macOS APFS）上两个名字指向同一文件。
+            assert_eq!(catalog.dirs.custom_count, 1);
+            assert_eq!(catalog.fonts.len(), 1);
+            let resolved = resolve_font_file(&paths, FontSource::Custom, "Font.ttf").unwrap();
+            assert!(resolved
+                .path
+                .starts_with(paths.custom_fonts_dir.canonicalize().unwrap()));
+            return;
+        }
+        assert_eq!(catalog.dirs.custom_count, 2);
+        let upper = catalog
+            .fonts
+            .iter()
+            .find(|font| font.file == "Font.ttf")
+            .expect("Font.ttf listed");
+        assert_eq!(upper.family, "Roboto");
+        let lower = catalog
+            .fonts
+            .iter()
+            .find(|font| font.file == "font.ttf")
+            .expect("font.ttf listed");
+        assert_eq!(lower.family, "Noto Sans SC");
+
+        let upper_resolved = resolve_font_file(&paths, FontSource::Custom, "Font.ttf").unwrap();
+        assert_eq!(
+            upper_resolved.path,
+            paths
+                .custom_fonts_dir
+                .canonicalize()
+                .unwrap()
+                .join("Font.ttf")
+        );
+        let lower_resolved = resolve_font_file(&paths, FontSource::Custom, "font.ttf").unwrap();
+        assert_eq!(
+            lower_resolved.path,
+            paths
+                .custom_fonts_dir
+                .canonicalize()
+                .unwrap()
+                .join("font.ttf")
+        );
+        assert_ne!(
+            read_font_bytes(&paths, FontSource::Custom, "Font.ttf").unwrap(),
+            read_font_bytes(&paths, FontSource::Custom, "font.ttf").unwrap()
+        );
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn case_sensitive_distinct_names_across_user_and_install_dirs_are_both_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let case_sensitive = dir_is_case_sensitive(root.path());
+        let paths = standard_paths(root.path());
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("Roboto-Medium.ttf"),
+            paths.custom_fonts_dir.join("Font.ttf"),
+        )
+        .unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("NotoSansSC-Medium.ttf"),
+            install_dir.join("font.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_app_fonts(&paths);
+        if !case_sensitive {
+            // 大小写不敏感文件系统：安装目录的 font.ttf 被用户目录 Font.ttf 遮蔽，
+            // 且按 "font.ttf" 解析会命中用户目录。
+            assert_eq!(catalog.dirs.custom_count, 1);
+            assert_eq!(catalog.fonts.len(), 1);
+            let resolved = resolve_font_file(&paths, FontSource::Custom, "font.ttf").unwrap();
+            assert!(resolved
+                .path
+                .starts_with(paths.custom_fonts_dir.canonicalize().unwrap()));
+            return;
+        }
+        assert_eq!(catalog.dirs.custom_count, 2);
+        assert!(catalog.fonts.iter().any(|font| font.file == "Font.ttf"));
+        assert!(catalog.fonts.iter().any(|font| font.file == "font.ttf"));
+
+        let upper = resolve_font_file(&paths, FontSource::Custom, "Font.ttf").unwrap();
+        assert!(upper
+            .path
+            .starts_with(paths.custom_fonts_dir.canonicalize().unwrap()));
+        let lower = resolve_font_file(&paths, FontSource::Custom, "font.ttf").unwrap();
+        assert!(lower.path.starts_with(install_dir.canonicalize().unwrap()));
+    }
+
+    #[test]
+    fn install_font_shadowed_by_non_file_entry_in_user_dir_is_not_listed() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = standard_paths(root.path());
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+        let blocked_dir = paths.custom_fonts_dir.join("Blocked.ttf");
+        std::fs::create_dir_all(&blocked_dir).unwrap();
+        std::fs::copy(
+            repo_fonts_dir().join("Roboto-Medium.ttf"),
+            install_dir.join("Blocked.ttf"),
+        )
+        .unwrap();
+
+        let catalog = list_app_fonts(&paths);
+        assert!(!catalog.fonts.iter().any(|font| font.file == "Blocked.ttf"));
+        assert_eq!(catalog.dirs.custom_count, 0);
+
+        let err = read_font_bytes(&paths, FontSource::Custom, "Blocked.ttf").unwrap_err();
+        assert_eq!(err.code, "FONT_NOT_FOUND");
+        assert_eq!(err.status, 404);
+        assert_eq!(err.message, "不是普通文件");
+        let err = resolve_font_file(&paths, FontSource::Custom, "Blocked.ttf").unwrap_err();
+        assert_eq!(err.code, "FONT_NOT_FOUND");
+        assert_eq!(err.message, "不是普通文件");
+
+        std::fs::remove_dir_all(&blocked_dir).unwrap();
+        let catalog = list_app_fonts(&paths);
+        assert_eq!(catalog.dirs.custom_count, 1);
+        assert!(catalog.fonts.iter().any(|font| font.file == "Blocked.ttf"));
+        let bytes = read_font_bytes(&paths, FontSource::Custom, "Blocked.ttf").unwrap();
+        assert!(bytes.len() > 1000);
+        let resolved = resolve_font_file(&paths, FontSource::Custom, "Blocked.ttf").unwrap();
+        assert!(resolved
+            .path
+            .starts_with(install_dir.canonicalize().unwrap()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn security_error_is_not_bypassed_by_falling_back_to_install_dir() {
+        let root = tempfile::tempdir().unwrap();
+        let paths = standard_paths(root.path());
+        let install_dir = paths.app_fonts_dir.clone().unwrap();
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("evil.ttf"), b"evil").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("evil.ttf"),
+            paths.custom_fonts_dir.join("Evil.ttf"),
+        )
+        .unwrap();
+        std::fs::write(install_dir.join("Evil.ttf"), b"install-has-it").unwrap();
+
+        let err = read_font_bytes(&paths, FontSource::Custom, "Evil.ttf").unwrap_err();
+        assert_eq!(err.code, "FONT_OUTSIDE_DIR");
+        assert_eq!(err.status, 403);
+        let err = resolve_font_file(&paths, FontSource::Custom, "Evil.ttf").unwrap_err();
+        assert_eq!(err.code, "FONT_OUTSIDE_DIR");
+        assert_eq!(err.status, 403);
     }
 
     #[test]

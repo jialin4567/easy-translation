@@ -4,6 +4,27 @@
 
 ## [Unreleased]
 
+### 新增
+
+- **多套自定义 ASS 样式预设系统（前后端 + MCP 同步升级）**：
+  - 将单一 `custom` 槽位升级为多套自定义样式方案数组（`customStylePresets` + `defaultStylePresetId`，兼容旧版 `customAssStyle` 自动迁移与旧同步载荷），新增 Tauri `app_presets_load` 与基线增量同步，支持启动/窗口聚焦双向水合与并发冲突合并；
+  - 「SRT 转 ASS」预设栏新增「另存为新方案」「保存当前修改」「重命名 / 删除 / 设为默认」管理与无障碍内嵌弹窗，新增双语独立图层下的中文/外语垂直边距（`primaryMarginV` / `secondaryMarginV`，`0..=2000`）编辑；
+  - 新增 2 套只读影院内置预设：「4K 影院双语（鸿蒙）」（`3840×2160`）与「1080p 影院双语（鸿蒙）」（`1920×1080`）；
+  - MCP 升级至 **25 个工具**：升级 `subtitle_list_style_presets`、`subtitle_save_style_preset`（多方案新建/更新/复制基准预设/设默认与严格 `anyOf` Schema 校验），新增 `subtitle_delete_style_preset`（受 `localProcess` 权限与无锁 `AtomicU8` 线性化授权提交保护）。
+- **ASS 高级排版与统一中英文标点后处理**：
+  - 新增 `autoFitLongLine`（超长行自动横向微缩防折行）、中/外语独立 `scaleX`（横向缩放）、双语拆分自动独立图层（中文 `Layer 1` / 外语 `Layer 0`）及默认错位 `MarginV`；高清及以上画布（`>= 1280×720`）统一写入 `YCbCr Matrix: TV.709`；界面字号上限放宽至 `220`、边距上限放宽至 `300`、描边/阴影支持 `0.5` 步进并修复间距重叠；
+  - 新增统一中英文标点与标签清理规则引擎（`zhPunctuation` / `enPunctuation` / `cleanup` / `collapseLines`，支持 `keep_all`/`strip_all`/`keep_only`、词内缩写撇号保留、分隔符防粘连、去 HTML/ASS 标签与双语 1+1 合并折行），供 MCP `subtitle_derive_bilingual` 与翻译页导出后处理共用。
+- **自定义字体双目录扫描、中文展示名与 `zh` 分组归类**：
+  - 安装版同步扫描 `<AppData>/fonts`（优先）与 `<安装目录>/fonts`，界面直接展示真实生效目录并提供「打开字体目录」按钮；
+  - 基于 OpenType `name` 表提取中文本地化名称（及中文文件名备注）到展示 `label`（保持 ASS `Style:` 与 PGS 匹配的规范 `family` 纯净），并通过 `cmap` 常用汉字三态探测 + 启发式升级 `zh`/`other` 分组归类与编辑器优先分组展示。
+
+### 优化与修复
+
+- **Windows / MCP 实测 Bug 修复**：
+  - Windows MCP 路径白名单统一剥离 `\\?\` 长路径前缀并忽略盘符大小写（已于 `2d51db1` 落地）；
+  - 修复 Windows `subtitle_export_file` 与 `subtitle_pgs_save_job_sup` 的 `os error 87` 与跨盘误报“硬链接不可用”问题（改用 `NtSetInformationFile(FileRenameInformation)` 句柄相对原子提交）；
+  - 修复 `subtitle_ai_create_review_job` 传入 `profile` 未命中或重名歧义时静默回退旧模型的问题（改为明确报错）。
+
 ### 后续规划
 
 - **批量 MKV 混流 / 封装**：调研并合并集成 [`yaser01/mkv-muxing-batch-gui`](https://github.com/yaser01/mkv-muxing-batch-gui)，补齐字幕处理与 PGS 导出后的批量 MKV 封装闭环。

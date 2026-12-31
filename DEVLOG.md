@@ -1,5 +1,24 @@
 # DEVLOG
 
+## 2026-12-31 工作日志（v1.3.0 实测修复 + 排版/标点引擎 + 多套 ASS 样式预设与字体中文名升级）
+
+- **Windows / MCP 实测 Bug 修复**：
+  - **Bug 1（`2d51db1`）**：Windows MCP 路径白名单统一剥离 `\\?\` 长路径前缀并忽略盘符大小写，修复授权目录匹配、存储与 UI 展示不一致问题。
+  - **Bug 2**：修复 Windows `subtitle_export_file` 与 `subtitle_pgs_save_job_sup` 的 `os error 87` 与跨盘误报“硬链接不可用”问题，改用 `NtSetInformationFile(FileRenameInformation)` 句柄相对原子提交。
+  - **Bug 4**：修复 `subtitle_ai_create_review_job` 传入 `profile` 未命中或重名歧义时静默回退旧模型的问题，改为明确报错。
+  - **Bug 5**：安装版自定义字体双目录扫描（`<AppData>/fonts` 优先 + `<安装目录>/fonts` 兼容），界面展示真实生效目录并提供「打开字体目录」按钮。
+- **ASS 排版升级**：新增双语独立图层下的 `primaryMarginV` / `secondaryMarginV`（`0..=2000`）、`autoFitLongLine`（超长行自动横向微缩防折行）、中/外语独立 `scaleX`、双语拆分自动独立图层（中文 `Layer 1` / 外语 `Layer 0`）及默认错位 `MarginV`；高清及以上画布（`>= 1280×720`）统一写入 `YCbCr Matrix: TV.709`；界面字号上限放宽至 `220`、边距上限放宽至 `300`。同步新增统一中英文标点与标签清理规则引擎（`zhPunctuation` / `enPunctuation` / `cleanup` / `collapseLines`，支持 `keep_all`/`strip_all`/`keep_only`、词内缩写撇号保留、分隔符防粘连、去 HTML/ASS 标签与双语 1+1 合并折行），供 MCP `subtitle_derive_bilingual` 与翻译页导出后处理共用。
+- **`docs/ass-style-presets-upgrade-plan.md` 全部 4 阶段完成**：
+  - **阶段 1（多套预设存储 + 影院内置预设）**：单一 `custom` 槽位升级为 `customStylePresets` + `defaultStylePresetId`，兼容旧 `customAssStyle` 自动迁移与旧同步载荷；`shared/builtin-presets.json` 新增 2 套只读影院预设「4K 影院双语（鸿蒙）」（`3840×2160`）与「1080p 影院双语（鸿蒙）」（`1920×1080`）。
+  - **阶段 2（25 工具 MCP 与线性化提交）**：升级 `subtitle_list_style_presets`、`subtitle_save_style_preset`（多方案新建/更新/复制基准预设/设默认与严格 `anyOf` Schema 校验），新增 `subtitle_delete_style_preset`（受 `localProcess` 权限与无锁 `AtomicU8` 线性化授权提交保护）。
+  - **阶段 3（双向水合与预设管理 UI）**：新增 Tauri `app_presets_load` 与基线增量同步、启动/窗口聚焦双向水合与并发冲突合并；「SRT 转 ASS」预设栏新增「另存为新方案」「保存当前修改」「重命名 / 删除 / 设为默认」管理与无障碍内嵌弹窗。
+  - **阶段 4（OpenType 中文展示名与 `cmap` `zh` 分组）**：基于 OpenType `name` 表提取中文本地化名称（及中文文件名备注）到展示 `label`（保持 ASS `Style:` 与 PGS 匹配的规范 `family` 纯净），并通过 `cmap` 常用汉字三态探测 + 启发式升级 `zh`/`other` 分组归类与编辑器优先分组展示。
+- **全仓门禁结果**：`RUSTFLAGS=-Dwarnings cargo check --workspace --locked`（0 warnings）、`cargo test --workspace --locked`（552 passed：`subtitle-core` 539 + `subtitle-master` 13）、`npx tsc --noEmit`、`npm run lint`、`npx vitest run`（40 files / 843 tests passed）、`npm run build` 全部通过。
+- **后续待办**：
+  - Windows 实机/CI 验证 `NtSetInformationFile` 与多预设/字体功能；
+  - 按需发版 `v1.3.1`；
+  - 批量 MKV 封装（`mkv-muxing-batch-gui`）调研与集成。
+
 ## 2026-12-30 工作日志（MCP 功能扩展全量落地：23 工具 / 4 档权限 / Rust 密钥库 / 异步 AI 引擎）
 
 - **v1.3.0 正式版发布**：同步全仓版本号至 `1.3.0`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.0` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布；相关提交为 `af0f046`（MCP 功能扩展全量落地）、`94c5ab8`（v1.3.0 版本号同步）、`aeed79c`（PGS 同毫秒终态淘汰热修），以及 `4e4e47a`（macOS `vault.rs` `E0617` 编译热修，并重建推送 `v1.3.0` 标签重新发版）。

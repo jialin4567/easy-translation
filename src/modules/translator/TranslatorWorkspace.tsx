@@ -12,6 +12,10 @@ import {
 import { CONFIG_IMPORTED_EVENT } from '@/lib/configExportImport';
 import { decodeSubtitleBytes, subtitleEncodingLabel } from '@/lib/encoding';
 import {
+  applySubtitleCleanup,
+  applyZhPunctuationRule,
+} from '@/lib/subtitlePunctuationRules';
+import {
   createHydrationPersistGuard,
   HydrationPersistGuard,
 } from '@/lib/llm/hydrationPersistGuard';
@@ -83,6 +87,7 @@ import {
   TranslatorPreferences,
 } from './resumeStore';
 import {
+  formatPreviewSourceText,
   formatTranslatedSrt,
   FormatTranslatedSrtOptions,
   makeUniqueSrtFilename,
@@ -500,6 +505,13 @@ export function TranslatorWorkspace() {
       postRemoveChars: prefs.postRemoveChars,
       targetLanguage: prefs.targetLanguage,
       stripFillerWords: prefs.stripFillerWords,
+      ...(prefs.punctuationRulesEnabled
+        ? {
+            cleanup: prefs.cleanupRule,
+            zhPunctuation: prefs.zhPunctuationRule,
+            enPunctuation: prefs.enPunctuationRule,
+          }
+        : {}),
     }),
     [
       prefs.bilingualOrder,
@@ -509,6 +521,10 @@ export function TranslatorWorkspace() {
       prefs.postRemoveChars,
       prefs.targetLanguage,
       prefs.stripFillerWords,
+      prefs.punctuationRulesEnabled,
+      prefs.cleanupRule,
+      prefs.zhPunctuationRule,
+      prefs.enPunctuationRule,
     ],
   );
 
@@ -516,17 +532,40 @@ export function TranslatorWorkspace() {
     (cue: TranslateCue): string => {
       const previewOutputMode: TranslateOutputMode =
         prefs.exportMode === 'targetOnly' ? 'targetOnly' : 'bilingual';
-      return cue.rawTranslatedText !== undefined
-        ? finalizeTranslatedText(
-            cue.rawTranslatedText,
-            cue.originalText,
-            prefs.postRemoveChars,
-            prefs.targetLanguage,
-            { outputMode: previewOutputMode, stripFillerWords: prefs.stripFillerWords },
-          )
-        : cue.translatedText;
+      const rulesEnabled = prefs.punctuationRulesEnabled === true;
+      const zhRule = rulesEnabled ? prefs.zhPunctuationRule : undefined;
+      const cleanupRule = rulesEnabled ? prefs.cleanupRule : undefined;
+      let text =
+        cue.rawTranslatedText !== undefined
+          ? finalizeTranslatedText(
+              cue.rawTranslatedText,
+              cue.originalText,
+              prefs.postRemoveChars,
+              prefs.targetLanguage,
+              {
+                outputMode: zhRule ? 'targetOnly' : previewOutputMode,
+                stripFillerWords: prefs.stripFillerWords,
+                disablePunctuationNormalization: zhRule !== undefined,
+              },
+            )
+          : cue.translatedText;
+      if (cleanupRule) {
+        text = applySubtitleCleanup(text, cleanupRule);
+      }
+      if (zhRule) {
+        text = applyZhPunctuationRule(text, zhRule);
+      }
+      return text;
     },
-    [prefs.postRemoveChars, prefs.targetLanguage, prefs.exportMode, prefs.stripFillerWords],
+    [
+      prefs.postRemoveChars,
+      prefs.targetLanguage,
+      prefs.exportMode,
+      prefs.stripFillerWords,
+      prefs.punctuationRulesEnabled,
+      prefs.cleanupRule,
+      prefs.zhPunctuationRule,
+    ],
   );
 
   useEffect(() => {
@@ -2269,6 +2308,243 @@ export function TranslatorWorkspace() {
                 </p>
               </div>
 
+              <details className="rounded-lg border border-line-soft bg-bg px-2.5 py-2">
+                <summary className="cursor-pointer select-none text-[0.8125rem] font-medium text-fg">
+                  标点与清理规则（导出后处理）
+                </summary>
+                <div className="mt-2.5 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 rounded-md border border-line-soft bg-panel/40 px-2 py-1.5">
+                    <div>
+                      <div className="text-[0.75rem] font-medium text-fg">
+                        启用自定义标点与清理规则
+                      </div>
+                      <div className="text-[0.6875rem] leading-snug text-fg-faint">
+                        默认关闭以保持旧版导出行为；开启后下方规则同时作用于预览与导出
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={prefs.punctuationRulesEnabled}
+                      aria-label="启用自定义标点与清理规则"
+                      disabled={isRunning}
+                      onClick={() =>
+                        setPrefs((p) => ({
+                          ...p,
+                          punctuationRulesEnabled: !p.punctuationRulesEnabled,
+                        }))
+                      }
+                      className={[
+                        'relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-45',
+                        prefs.punctuationRulesEnabled ? 'bg-accent' : 'bg-line-strong',
+                      ].join(' ')}
+                    >
+                      <span
+                        className={[
+                          'inline-block h-3.5 w-3.5 rounded-full bg-accent-ink transition-transform',
+                          prefs.punctuationRulesEnabled ? 'translate-x-4.5' : 'translate-x-1',
+                        ].join(' ')}
+                      />
+                    </button>
+                  </div>
+
+                  <div
+                    className={[
+                      'space-y-2.5',
+                      prefs.punctuationRulesEnabled ? '' : 'opacity-55',
+                    ].join(' ')}
+                  >
+                  <div>
+                    <label
+                      htmlFor="translate-zh-punct-mode"
+                      className="mb-1 block text-[0.6875rem] text-fg-dim"
+                    >
+                      中文标点模式
+                    </label>
+                    <select
+                      id="translate-zh-punct-mode"
+                      value={prefs.zhPunctuationRule.mode}
+                      disabled={isRunning || !prefs.punctuationRulesEnabled}
+                      onChange={(e) =>
+                        setPrefs((p) => ({
+                          ...p,
+                          zhPunctuationRule: {
+                            ...p.zhPunctuationRule,
+                            mode: e.target
+                              .value as TranslatorPreferences['zhPunctuationRule']['mode'],
+                          },
+                        }))
+                      }
+                      className="w-full rounded-lg border border-line bg-bg px-2 py-1.5 text-[0.8125rem] text-fg focus:border-accent"
+                    >
+                      <option value="keep_all">全部保留</option>
+                      <option value="strip_all">全部删除</option>
+                      <option value="keep_only">仅保留指定</option>
+                    </select>
+                    {prefs.zhPunctuationRule.mode === 'keep_only' && (
+                      <input
+                        id="translate-zh-punct-keep"
+                        type="text"
+                        aria-label="中文保留标点字符白名单"
+                        value={prefs.zhPunctuationRule.keepChars ?? ''}
+                        disabled={isRunning || !prefs.punctuationRulesEnabled}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            zhPunctuationRule: {
+                              ...p.zhPunctuationRule,
+                              keepChars: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="，？！"
+                        className="mt-1.5 w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[0.8125rem] text-fg focus:border-accent"
+                      />
+                    )}
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="translate-en-punct-mode"
+                      className="mb-1 block text-[0.6875rem] text-fg-dim"
+                    >
+                      英文/外语标点模式
+                    </label>
+                    <select
+                      id="translate-en-punct-mode"
+                      value={prefs.enPunctuationRule.mode}
+                      disabled={isRunning || !prefs.punctuationRulesEnabled}
+                      onChange={(e) =>
+                        setPrefs((p) => ({
+                          ...p,
+                          enPunctuationRule: {
+                            ...p.enPunctuationRule,
+                            mode: e.target
+                              .value as TranslatorPreferences['enPunctuationRule']['mode'],
+                          },
+                        }))
+                      }
+                      className="w-full rounded-lg border border-line bg-bg px-2 py-1.5 text-[0.8125rem] text-fg focus:border-accent"
+                    >
+                      <option value="keep_all">全部保留</option>
+                      <option value="strip_all">全部删除</option>
+                      <option value="keep_only">仅保留指定</option>
+                    </select>
+                    {prefs.enPunctuationRule.mode === 'keep_only' && (
+                      <input
+                        id="translate-en-punct-keep"
+                        type="text"
+                        aria-label="英文保留标点字符白名单"
+                        value={prefs.enPunctuationRule.keepChars ?? ''}
+                        disabled={isRunning || !prefs.punctuationRulesEnabled}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            enPunctuationRule: {
+                              ...p.enPunctuationRule,
+                              keepChars: e.target.value,
+                            },
+                          }))
+                        }
+                        placeholder="!?"
+                        className="mt-1.5 w-full rounded-lg border border-line bg-bg px-2.5 py-1.5 font-mono text-[0.8125rem] text-fg focus:border-accent"
+                      />
+                    )}
+                    <div className="mt-2 space-y-1.5">
+                      <label className="flex items-center gap-2 text-[0.75rem] text-fg-dim">
+                        <input
+                          type="checkbox"
+                          checked={prefs.enPunctuationRule.preserveContractionApostrophe !== false}
+                          disabled={isRunning || !prefs.punctuationRulesEnabled}
+                          onChange={(e) =>
+                            setPrefs((p) => ({
+                              ...p,
+                              enPunctuationRule: {
+                                ...p.enPunctuationRule,
+                                preserveContractionApostrophe: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        保留词内缩写撇号（如 don't）
+                      </label>
+                      <label className="flex items-center gap-2 text-[0.75rem] text-fg-dim">
+                        <input
+                          type="checkbox"
+                          checked={prefs.enPunctuationRule.replaceSeparatorsWithSpace !== false}
+                          disabled={isRunning || !prefs.punctuationRulesEnabled}
+                          onChange={(e) =>
+                            setPrefs((p) => ({
+                              ...p,
+                              enPunctuationRule: {
+                                ...p.enPunctuationRule,
+                                replaceSeparatorsWithSpace: e.target.checked,
+                              },
+                            }))
+                          }
+                        />
+                        分隔符防粘连
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="flex items-center gap-2 text-[0.75rem] text-fg-dim">
+                      <input
+                        type="checkbox"
+                        checked={prefs.cleanupRule.stripHtmlTags === true}
+                        disabled={isRunning || !prefs.punctuationRulesEnabled}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            cleanupRule: {
+                              ...p.cleanupRule,
+                              stripHtmlTags: e.target.checked,
+                            },
+                          }))
+                        }
+                      />
+                      {'清理 HTML 标签（<i>/<b> 等）'}
+                    </label>
+                    <label className="flex items-center gap-2 text-[0.75rem] text-fg-dim">
+                      <input
+                        type="checkbox"
+                        checked={prefs.cleanupRule.stripAssTags === true}
+                        disabled={isRunning || !prefs.punctuationRulesEnabled}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            cleanupRule: {
+                              ...p.cleanupRule,
+                              stripAssTags: e.target.checked,
+                            },
+                          }))
+                        }
+                      />
+                      {'清理 ASS 标签（{\\an8} 等）'}
+                    </label>
+                    <label className="flex items-center gap-2 text-[0.75rem] text-fg-dim">
+                      <input
+                        type="checkbox"
+                        checked={prefs.cleanupRule.collapseLines === true}
+                        disabled={isRunning || !prefs.punctuationRulesEnabled}
+                        onChange={(e) =>
+                          setPrefs((p) => ({
+                            ...p,
+                            cleanupRule: {
+                              ...p.cleanupRule,
+                              collapseLines: e.target.checked,
+                            },
+                          }))
+                        }
+                      />
+                      合并单语折行（双语严控 2 行）
+                    </label>
+                  </div>
+                  </div>
+                </div>
+              </details>
+
               <div>
                 <label htmlFor="translate-export-template" className="mb-1 block text-[0.75rem] text-fg-dim">
                   导出文件名格式（<code className="font-mono">{'{name}'}</code> 原名 ·{' '}
@@ -2875,7 +3151,7 @@ export function TranslatorWorkspace() {
                             {cue.timecode}
                           </td>
                           <td className="whitespace-pre-wrap px-3 py-2.5 leading-relaxed text-fg">
-                            {cue.originalText}
+                            {formatPreviewSourceText(cue.originalText, formatOptions)}
                           </td>
                           <td className="px-3 py-2.5">
                             {isEditing ? (

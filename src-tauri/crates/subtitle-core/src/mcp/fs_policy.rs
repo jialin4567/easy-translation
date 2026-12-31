@@ -396,6 +396,66 @@ pub(crate) fn simplify_windows_verbatim_path(path: &str) -> String {
     }
 }
 
+/// 校验传给 `NtSetInformationFile(FileRenameInformation)` 的相对目标名。
+///
+/// 只允许单一安全文件名分量：禁止空串、`.` / `..`、路径分隔符、NUL 与冒号
+/// （防止盘符前缀或 NTFS 备用数据流语法）。重命名始终以已验证目录句柄为
+/// `RootDirectory` 解析，不重新解析父路径。
+#[cfg(any(windows, test))]
+pub(crate) fn validate_windows_relative_rename_name(
+    target_name: &str,
+) -> Result<&str, String> {
+    if target_name.is_empty()
+        || target_name == "."
+        || target_name == ".."
+        || target_name.contains('\\')
+        || target_name.contains('/')
+        || target_name.contains('\0')
+        || target_name.contains(':')
+    {
+        return Err(format!("导出目标文件名非法：{target_name}"));
+    }
+    Ok(target_name)
+}
+
+/// 计算 `NtFileRenameInformation` 变长缓冲区的字段长度与总字节数。
+///
+/// 返回 `(FileNameLength 字节数, 传入 NtSetInformationFile 的 length)`；
+/// `FileNameLength` 为 UTF-16 字节数且不包含结尾 NUL，`length` 至少覆盖结构体本身。
+#[cfg(any(windows, test))]
+pub(crate) fn compute_file_rename_buffer_layout(
+    header_offset: usize,
+    struct_size: usize,
+    utf16_len: usize,
+) -> Result<(u32, usize), String> {
+    if utf16_len == 0 {
+        return Err("导出目标文件名为空".to_string());
+    }
+    let name_bytes = utf16_len
+        .checked_mul(std::mem::size_of::<u16>())
+        .and_then(|bytes| u32::try_from(bytes).ok())
+        .ok_or_else(|| "导出目标文件名过长".to_string())?;
+    let total_bytes = header_offset
+        .checked_add(name_bytes as usize)
+        .map(|bytes| bytes.max(struct_size))
+        .ok_or_else(|| "导出目标文件名过长".to_string())?;
+    u32::try_from(total_bytes).map_err(|_| "导出目标文件名过长".to_string())?;
+    Ok((name_bytes, total_bytes))
+}
+
+/// WDK `FILE_RENAME_INFORMATION` 布局，用于 `NtSetInformationFile(FileRenameInformation = 10)`。
+///
+/// 字段仅通过原始指针写入，因此允许 dead_code 以免 Windows 构建触发告警。
+#[cfg(any(windows, test))]
+#[allow(dead_code)]
+#[repr(C)]
+pub(crate) struct NtFileRenameInformation {
+    pub(crate) replace_if_exists: u8,
+    pub(crate) root_directory: *mut std::ffi::c_void,
+    pub(crate) file_name_length: u32,
+    pub(crate) file_name: [u16; 1],
+}
+
 #[cfg(any(not(unix), test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ParsedWindowsLexicalPath {
@@ -2287,17 +2347,18 @@ mod windows_fs {
         STATUS_OBJECT_PATH_NOT_FOUND, STATUS_REPARSE_POINT_ENCOUNTERED,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
+        FileDispositionInfo, GetFileInformationByHandle, GetFinalPathNameByHandleW,
         SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
         FILE_ADD_SUBDIRECTORY, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
         FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
     };
 
     const FILE_OPEN: u32 = 1;
     const FILE_CREATE: u32 = 2;
     const FILE_OPEN_IF: u32 = 3;
+    const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
     const FILE_DIRECTORY_FILE: u32 = 0x0000_0001;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
@@ -2347,6 +2408,13 @@ mod windows_fs {
             create_options: u32,
             ea_buffer: *const c_void,
             ea_length: u32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IO_STATUS_BLOCK,
+            file_information: *const c_void,
+            length: u32,
+            file_information_class: u32,
         ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
     }
@@ -3363,20 +3431,35 @@ mod windows_fs {
             target_name: &str,
             replace_if_exists: bool,
         ) -> Result<(), io::Error> {
-            let utf16_name: Vec<u16> = std::ffi::OsStr::new(target_name).encode_wide().collect();
-            let name_bytes = utf16_name.len() * std::mem::size_of::<u16>();
-            let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-            let total_bytes =
-                (header_offset + name_bytes).max(std::mem::size_of::<FILE_RENAME_INFO>());
+            let target_name = validate_windows_relative_rename_name(target_name)
+                .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
+            let dir_handle = self.dir_handle.as_raw_handle() as HANDLE;
+            let dir_info = query_handle_info(dir_handle, "导出目录")
+                .map_err(|error| io::Error::new(io::ErrorKind::Other, error.to_string()))?;
+            if dir_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || dir_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                || identity_from_info(&dir_info) != self.file_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::Other,
+                    "导出目录在提交前身份异常，拒绝重命名",
+                ));
+            }
+            let utf16_name: Vec<u16> = target_name.encode_utf16().collect();
+            let header_offset = std::mem::offset_of!(NtFileRenameInformation, file_name);
+            let (name_bytes, total_bytes) = compute_file_rename_buffer_layout(
+                header_offset,
+                std::mem::size_of::<NtFileRenameInformation>(),
+                utf16_name.len(),
+            )
+            .map_err(|message| io::Error::new(io::ErrorKind::InvalidInput, message))?;
             let u64_len = total_bytes.div_ceil(std::mem::size_of::<u64>());
             let mut buffer = vec![0u64; u64_len];
             unsafe {
-                let info_ptr = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-                (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
-                    ReplaceIfExists: replace_if_exists,
-                };
-                (*info_ptr).RootDirectory = self.dir_handle.as_raw_handle() as HANDLE;
-                (*info_ptr).FileNameLength = name_bytes as u32;
+                let info_ptr = buffer.as_mut_ptr().cast::<NtFileRenameInformation>();
+                (*info_ptr).replace_if_exists = if replace_if_exists { 1 } else { 0 };
+                (*info_ptr).root_directory = dir_handle;
+                (*info_ptr).file_name_length = name_bytes;
                 let dst = buffer
                     .as_mut_ptr()
                     .cast::<u8>()
@@ -3384,18 +3467,26 @@ mod windows_fs {
                     .cast::<u16>();
                 std::ptr::copy_nonoverlapping(utf16_name.as_ptr(), dst, utf16_name.len());
             }
-            let ok = unsafe {
-                SetFileInformationByHandle(
+            let mut io_status = IO_STATUS_BLOCK {
+                anonymous: IO_STATUS_BLOCK_0 { status: 0 },
+                information: 0,
+            };
+            let status = unsafe {
+                NtSetInformationFile(
                     file.as_raw_handle() as HANDLE,
-                    FileRenameInfo,
+                    &mut io_status,
                     buffer.as_ptr().cast::<c_void>(),
                     total_bytes as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
                 )
             };
-            if ok == 0 {
-                Err(io::Error::last_os_error())
-            } else {
+            if status >= 0 {
                 Ok(())
+            } else if status == STATUS_OBJECT_NAME_COLLISION {
+                Err(io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS))
+            } else {
+                let dos_err = unsafe { RtlNtStatusToDosError(status) };
+                Err(io::Error::from_raw_os_error(dos_err as i32))
             }
         }
 
@@ -3417,7 +3508,7 @@ mod windows_fs {
                 {
                     return Err(FsPolicyError::AlreadyExists);
                 }
-                Err(_) => return Err(FsPolicyError::AtomicPublishUnsupported),
+                Err(err) => return Err(FsPolicyError::io("创建导出文件失败", err)),
             }
             let info = query_handle_info(cleanup_file.as_raw_handle() as HANDLE, "最终导出文件")?;
             if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
@@ -5209,6 +5300,158 @@ mod tests {
         let simplified_file_247 = simplify_windows_verbatim_path(&file_247_verbatim);
         assert_eq!(simplified_file_247, file_247);
         assert!(!simplified_file_247.starts_with(r"\\?\"));
+    }
+
+    #[test]
+    fn windows_relative_rename_name_rejects_separators_colons_and_dot_components() {
+        for valid in ["a.srt", "中文.sup", "EP01.final.ass"] {
+            assert_eq!(validate_windows_relative_rename_name(valid).unwrap(), valid);
+        }
+        for bad in [
+            "",
+            ".",
+            "..",
+            r"a\b",
+            "a/b",
+            "a:stream",
+            ":ads",
+            "C:file.srt",
+            "out\0.srt",
+        ] {
+            assert!(
+                validate_windows_relative_rename_name(bad).is_err(),
+                "应拒绝非法相对目标名：{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_rename_buffer_layout_matches_nt_set_information_file() {
+        assert_eq!(
+            compute_file_rename_buffer_layout(20, 24, 10).unwrap(),
+            (20, 40)
+        );
+        assert_eq!(
+            compute_file_rename_buffer_layout(20, 24, 1).unwrap(),
+            (2, 24)
+        );
+        assert_eq!(
+            compute_file_rename_buffer_layout(10, 24, 1).unwrap(),
+            (2, 24)
+        );
+        assert!(
+            compute_file_rename_buffer_layout(20, 24, 0).is_err(),
+            "UTF-16 长度必须大于 0"
+        );
+        assert!(
+            compute_file_rename_buffer_layout(20, 24, (u32::MAX as usize / 2) + 1).is_err(),
+            "UTF-16 长度超过 u32 字节上限应拒绝"
+        );
+        assert!(
+            compute_file_rename_buffer_layout(usize::MAX, 24, 1).is_err(),
+            "头部偏移溢出应拒绝"
+        );
+    }
+
+    #[test]
+    fn nt_file_rename_information_layout_matches_wdk_pointer_width() {
+        let pointer_width = std::mem::size_of::<usize>();
+        let expected_header = match pointer_width {
+            8 => (20, 24),
+            4 => (12, 16),
+            other => panic!("unexpected pointer width: {other}"),
+        };
+        assert_eq!(
+            std::mem::size_of::<NtFileRenameInformation>(),
+            expected_header.1
+        );
+        assert_eq!(std::mem::align_of::<NtFileRenameInformation>(), pointer_width);
+        assert_eq!(
+            std::mem::offset_of!(NtFileRenameInformation, replace_if_exists),
+            0
+        );
+        assert_eq!(
+            std::mem::offset_of!(NtFileRenameInformation, root_directory),
+            pointer_width
+        );
+        assert_eq!(
+            std::mem::offset_of!(NtFileRenameInformation, file_name_length),
+            pointer_width * 2
+        );
+        assert_eq!(
+            std::mem::offset_of!(NtFileRenameInformation, file_name),
+            expected_header.0
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_create_new_succeeds_and_rejects_duplicate() {
+        let dir = tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+        let policy = snapshot(true, false, Vec::new());
+        let target =
+            resolve_export_target(&policy, &data_dir, None, "EP01", EXPORT_EXTENSIONS, ".sup")
+                .unwrap();
+        let exports_dir = target.canonical_dir().to_path_buf();
+
+        write_controlled_export_file(&target, b"WINDOWS-SUP", false, |publish| publish()).unwrap();
+        assert_eq!(fs::read(target.target_path()).unwrap(), b"WINDOWS-SUP");
+        assert_no_export_temp_leftovers(&exports_dir);
+
+        let duplicate = write_controlled_export_file(
+            &target,
+            b"WINDOWS-DUPLICATE",
+            false,
+            |publish| publish(),
+        )
+        .unwrap_err();
+        assert!(matches!(duplicate, FsPolicyError::AlreadyExists));
+        assert_eq!(fs::read(target.target_path()).unwrap(), b"WINDOWS-SUP");
+        assert_no_export_temp_leftovers(&exports_dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_publish_create_new_stays_bound_to_verified_dir_on_path_swap() {
+        let dir = tempdir().unwrap();
+        let allowed = dir.path().join("allowed");
+        let output_dir = allowed.join("out");
+        fs::create_dir_all(&output_dir).unwrap();
+        let policy = file_access_snapshot(&allowed);
+        let target = resolve_export_target(
+            &policy,
+            dir.path(),
+            Some(&output_dir),
+            "EP01",
+            EXPORT_EXTENSIONS,
+            ".sup",
+        )
+        .unwrap();
+        let original_dir = target.canonical_dir().to_path_buf();
+        let moved_dir = original_dir.with_file_name("out-original");
+        let moved_for_hook = moved_dir.clone();
+        let original_for_hook = original_dir.clone();
+
+        write_controlled_export_file(&target, b"BOUND", false, |publish| {
+            fs::rename(&original_for_hook, &moved_for_hook).unwrap();
+            fs::create_dir_all(&original_for_hook).unwrap();
+            publish()
+        })
+        .unwrap();
+
+        assert!(
+            !original_dir.join("EP01.sup").exists(),
+            "被替换的新目录绝不能收到导出文件"
+        );
+        assert_eq!(
+            fs::read(moved_dir.join("EP01.sup")).unwrap(),
+            b"BOUND",
+            "句柄相对重命名必须落在原已验证目录"
+        );
+        assert_no_export_temp_leftovers(&moved_dir);
+        assert_no_export_temp_leftovers(&original_dir);
     }
 
     fn assert_no_export_temp_leftovers(dir: &Path) {

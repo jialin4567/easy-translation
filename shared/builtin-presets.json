@@ -12,6 +12,7 @@
       "zh": {
         "font": "Noto Sans SC",
         "fontSize": 20,
+        "scaleX": 100,
         "color": "#FFFFFF",
         "outlineColor": "#000000",
         "outlineWidth": 2,
@@ -22,6 +23,7 @@
       "other": {
         "font": "Roboto",
         "fontSize": 15,
+        "scaleX": 100,
         "color": "#FFD166",
         "outlineColor": "#000000",
         "outlineWidth": 1.5,
@@ -42,6 +44,7 @@
       "zh": {
         "font": "Noto Sans SC",
         "fontSize": 28,
+        "scaleX": 100,
         "color": "#FFFFFF",
         "outlineColor": "#000000",
         "outlineWidth": 3,
@@ -52,6 +55,7 @@
       "other": {
         "font": "Roboto",
         "fontSize": 20,
+        "scaleX": 100,
         "color": "#CCCCCC",
         "outlineColor": "#000000",
         "outlineWidth": 2.5,
@@ -72,6 +76,7 @@
       "zh": {
         "font": "Noto Sans SC",
         "fontSize": 38,
+        "scaleX": 100,
         "color": "#FFFFFF",
         "outlineColor": "#000000",
         "outlineWidth": 2.5,
@@ -82,6 +87,7 @@
       "other": {
         "font": "Roboto",
         "fontSize": 28,
+        "scaleX": 100,
         "color": "#FFD166",
         "outlineColor": "#000000",
         "outlineWidth": 2,
@@ -102,6 +108,7 @@
       "zh": {
         "font": "Noto Sans SC",
         "fontSize": 24,
+        "scaleX": 100,
         "color": "#FFFFFF",
         "outlineColor": "#1A1A1A",
         "outlineWidth": 4,
@@ -112,10 +119,81 @@
       "other": {
         "font": "Roboto",
         "fontSize": 18,
+        "scaleX": 100,
         "color": "#FFE89A",
         "outlineColor": "#1A1A1A",
         "outlineWidth": 3.5,
         "shadow": 0,
+        "bold": false,
+        "italic": false
+      }
+    },
+    "cinema_4k_harmony": {
+      "align": 2,
+      "marginV": 42,
+      "primaryMarginV": 120,
+      "secondaryMarginV": 42,
+      "marginL": 120,
+      "marginR": 120,
+      "gap": 12,
+      "resX": 3840,
+      "resY": 2160,
+      "encoding": 1,
+      "bilingualSeparateLayers": true,
+      "zh": {
+        "font": "HarmonyOS Sans SC",
+        "fontSize": 156,
+        "scaleX": 88,
+        "color": "#DCDCDC",
+        "outlineColor": "#000000",
+        "outlineWidth": 3.0,
+        "shadow": 1.5,
+        "bold": false,
+        "italic": false
+      },
+      "other": {
+        "font": "Open Sans SemiCondensed",
+        "fontSize": 96,
+        "scaleX": 96,
+        "color": "#DFC994",
+        "outlineColor": "#000000",
+        "outlineWidth": 2.6,
+        "shadow": 1.2,
+        "bold": false,
+        "italic": false
+      }
+    },
+    "cinema_1080p_harmony": {
+      "align": 2,
+      "marginV": 21,
+      "primaryMarginV": 60,
+      "secondaryMarginV": 21,
+      "marginL": 60,
+      "marginR": 60,
+      "gap": 6,
+      "resX": 1920,
+      "resY": 1080,
+      "encoding": 1,
+      "bilingualSeparateLayers": true,
+      "zh": {
+        "font": "HarmonyOS Sans SC",
+        "fontSize": 78,
+        "scaleX": 88,
+        "color": "#DCDCDC",
+        "outlineColor": "#000000",
+        "outlineWidth": 1.8,
+        "shadow": 0.8,
+        "bold": false,
+        "italic": false
+      },
+      "other": {
+        "font": "Open Sans SemiCondensed",
+        "fontSize": 48,
+        "scaleX": 96,
+        "color": "#DFC994",
+        "outlineColor": "#000000",
+        "outlineWidth": 1.5,
+        "shadow": 0.6,
         "bold": false,
         "italic": false
       }

@@ -2,6 +2,8 @@
 
 import { useState } from 'react';
 import { copyTextToClipboard } from '@/lib/clipboard';
+import { openCustomFontsDir } from '@/lib/tauri';
+import { useAppInfo } from '@/lib/useAppInfo';
 import type { PgsFontCheckResult } from '../lib/api';
 import type { FontCheckSource, FontCheckStatus } from '../hooks/useFontCheck';
 
@@ -23,8 +25,6 @@ interface FontCheckCardProps {
   ignoreConfirmed: boolean;
   onIgnoreConfirmedChange: (checked: boolean) => void;
 }
-
-const MOUNT_PATH = '/app/fonts/custom';
 
 const SOURCE_LABEL: Record<string, string> = {
   builtin: '内置',
@@ -53,8 +53,32 @@ export function FontCheckCard({
   ignoreConfirmed,
   onIgnoreConfirmedChange,
 }: FontCheckCardProps) {
-  const [copied, setCopied] = useState(false);
+  const { fontDirs: customFontDirs, isTauri, loading: appInfoLoading } = useAppInfo();
+  const [copiedPath, setCopiedPath] = useState<string | null>(null);
+  const [openingFontsDir, setOpeningFontsDir] = useState(false);
+  const [openFontsDirError, setOpenFontsDirError] = useState<string | null>(null);
   const missing = result?.missing ?? [];
+
+  const handleCopyPath = (path: string) => {
+    void copyTextToClipboard(path).then((ok) => {
+      if (!ok) return;
+      setCopiedPath(path);
+      window.setTimeout(() => {
+        setCopiedPath((current) => (current === path ? null : current));
+      }, 1800);
+    });
+  };
+
+  const handleOpenFontsDir = () => {
+    if (!isTauri) return;
+    setOpeningFontsDir(true);
+    setOpenFontsDirError(null);
+    void openCustomFontsDir()
+      .catch((error: unknown) => {
+        setOpenFontsDirError(error instanceof Error ? error.message : String(error));
+      })
+      .finally(() => setOpeningFontsDir(false));
+  };
   const matched = result?.matched ?? [];
   const customFonts = (result?.availableFonts ?? []).filter((font) => font.source === 'custom');
   // 内置字体默认优先展示中文字体 Noto Sans SC，便于「选择回退字体」直接命中。
@@ -99,8 +123,24 @@ export function FontCheckCard({
           >
             {rescanning ? '扫描中…' : '重新扫描字体'}
           </button>
+          {isTauri && (
+            <button
+              type="button"
+              onClick={handleOpenFontsDir}
+              disabled={openingFontsDir}
+              className="rounded-md border border-line bg-transparent px-2.5 py-1 text-[0.72rem] font-semibold text-fg-dim transition-colors enabled:hover:border-accent/60 enabled:hover:text-accent disabled:opacity-50"
+            >
+              {openingFontsDir ? '打开中…' : '打开字体目录'}
+            </button>
+          )}
         </div>
       </div>
+
+      {openFontsDirError && (
+        <p role="alert" className="mt-2 text-[0.72rem] leading-relaxed text-danger-strong">
+          打开字体目录失败：{openFontsDirError}
+        </p>
+      )}
 
       {!serverCheckAvailable && (
         <p className="mt-2 rounded-md border border-accent/30 bg-accent-dim/35 px-2.5 py-1.5 text-[0.72rem] leading-relaxed text-accent-soft">
@@ -279,37 +319,64 @@ export function FontCheckCard({
                 {strategy === 'guide' ? '◉' : '○'}
               </span>
               <span className="min-w-0 flex-1">
-                <span className="block font-semibold">查看字体挂载指引</span>
+                <span className="block font-semibold">查看字体目录指引</span>
                 <span className="mt-0.5 block text-[0.68rem] text-fg-faint">
-                  把字体文件放入容器目录后，点「重新扫描字体」。
+                  把字体文件放入自定义字体目录后，点「重新扫描字体」。
                 </span>
               </span>
             </button>
 
             {strategy === 'guide' && (
               <div className="rounded-md border border-line-soft bg-panel/70 px-2 py-2 text-[0.72rem] leading-relaxed text-fg-dim">
-                <p>将 .ttf / .otf 字体文件挂载或复制到：</p>
-                <div className="mt-1 flex items-center gap-1.5">
-                  <code className="min-w-0 flex-1 break-all rounded border border-line bg-bg px-1.5 py-1 font-mono text-[0.7rem] text-accent">
-                    {MOUNT_PATH}
-                  </code>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void copyTextToClipboard(MOUNT_PATH).then((ok) => {
-                        if (!ok) return;
-                        setCopied(true);
-                        window.setTimeout(() => setCopied(false), 1800);
-                      });
-                    }}
-                    className="shrink-0 rounded border border-line px-1.5 py-1 text-[0.68rem] text-fg-dim transition-colors hover:text-accent"
-                  >
-                    {copied ? '已复制' : '复制'}
-                  </button>
-                </div>
-                <p className="mt-1 text-fg-faint">
-                  compose 示例：<code className="font-mono">- ./fonts:/app/fonts/custom:ro</code>
-                </p>
+                {isTauri ? (
+                  <>
+                    <p>
+                      将 .ttf / .otf / .ttc 字体放入以下任意目录后，点击「重新扫描字体」即可识别；同名时优先使用用户目录。
+                    </p>
+                    {customFontDirs.length > 0 ? (
+                      <ul className="mt-1.5 space-y-1.5">
+                        {customFontDirs.map((dir, index) => {
+                          const label =
+                            index === 0
+                              ? '用户目录（优先）'
+                              : index === 1
+                                ? '安装目录（兼容）'
+                                : `兼容目录 ${index}`;
+                          return (
+                            <li key={`${dir}-${index}`}>
+                              <div className="mb-0.5 text-[0.68rem] text-fg-faint">{label}</div>
+                              <div className="flex items-center gap-1.5">
+                                <code
+                                  title={dir}
+                                  className="min-w-0 flex-1 break-all rounded border border-line bg-bg px-1.5 py-1 font-mono text-[0.7rem] text-accent"
+                                >
+                                  {dir}
+                                </code>
+                                <button
+                                  type="button"
+                                  onClick={() => handleCopyPath(dir)}
+                                  className="shrink-0 rounded border border-line px-1.5 py-1 text-[0.68rem] text-fg-dim transition-colors hover:text-accent"
+                                >
+                                  {copiedPath === dir ? '已复制' : '复制'}
+                                </button>
+                              </div>
+                            </li>
+                          );
+                        })}
+                      </ul>
+                    ) : (
+                      <p className="mt-1.5 text-fg-faint">
+                        {appInfoLoading
+                          ? '正在读取自定义字体目录…'
+                          : '未能读取自定义字体目录，请点击「打开字体目录」或检查应用信息。'}
+                      </p>
+                    )}
+                  </>
+                ) : (
+                  <p>
+                    浏览器预览模式下无法直接访问本地自定义字体目录；请在桌面客户端中查看并打开字体目录。
+                  </p>
+                )}
               </div>
             )}
 

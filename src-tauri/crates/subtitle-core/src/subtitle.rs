@@ -460,6 +460,10 @@ pub fn clean_srt(input: &str, options: &CleanSrtOptions) -> CleanSrtResult {
     }
 }
 
+fn default_bilingual_gap() -> u32 {
+    6
+}
+
 /// SRT→ASS 转换选项。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -469,8 +473,12 @@ pub struct SrtToAssOptions {
     pub play_res_y: u32,
     pub primary_font: String,
     pub primary_font_size: u32,
+    /// 主样式（Default）水平缩放 ScaleX（百分比，默认 100）。
+    pub primary_scale_x: f64,
     pub secondary_font: Option<String>,
     pub secondary_font_size: Option<u32>,
+    /// 次要样式（Secondary）水平缩放 ScaleX；缺省复用 `primary_scale_x`。
+    pub secondary_scale_x: Option<f64>,
     pub primary_color: String,
     /// 次要语言字幕（Secondary 样式）的主色；缺省复用 `primary_color`。
     pub secondary_color: Option<String>,
@@ -493,6 +501,18 @@ pub struct SrtToAssOptions {
     pub margin_l: u32,
     pub margin_r: u32,
     pub margin_v: u32,
+    /// 双语拆分时 Default（中文）与 Secondary（外语）之间的垂直间距。
+    #[serde(default = "default_bilingual_gap")]
+    pub gap: u32,
+    /// 显式覆盖 Default 样式的 MarginV；双语拆分时缺省自动错位到 Secondary 上方。
+    #[serde(default)]
+    pub primary_margin_v: Option<u32>,
+    /// 显式覆盖 Secondary 样式的 MarginV；缺省复用 `margin_v`。
+    #[serde(default)]
+    pub secondary_margin_v: Option<u32>,
+    /// 超长行自动微缩：估计宽度超过安全宽度时插入 `\fscx` / `\fs` 标签。
+    #[serde(default)]
+    pub auto_fit_long_line: bool,
     pub alignment: u8,
     pub encoding: u32,
     pub bilingual_split: bool,
@@ -506,8 +526,10 @@ impl Default for SrtToAssOptions {
             play_res_y: 1080,
             primary_font: "Microsoft YaHei".to_string(),
             primary_font_size: 64,
+            primary_scale_x: 100.0,
             secondary_font: None,
             secondary_font_size: None,
+            secondary_scale_x: None,
             primary_color: "&H00FFFFFF".to_string(),
             secondary_color: None,
             outline_color: "&H00000000".to_string(),
@@ -524,6 +546,10 @@ impl Default for SrtToAssOptions {
             margin_l: 20,
             margin_r: 20,
             margin_v: 42,
+            gap: default_bilingual_gap(),
+            primary_margin_v: None,
+            secondary_margin_v: None,
+            auto_fit_long_line: false,
             alignment: 2,
             encoding: 1,
             bilingual_split: false,
@@ -624,6 +650,21 @@ fn normalize_color_checked(input: &str) -> Option<String> {
             let b = &hex[4..6];
             return Some(format!("&H00{}{}{}", b.to_ascii_uppercase(), g.to_ascii_uppercase(), r.to_ascii_uppercase()));
         }
+        if hex.len() == 8 && hex.chars().all(|c| c.is_ascii_hexdigit()) {
+            let r = &hex[0..2];
+            let g = &hex[2..4];
+            let b = &hex[4..6];
+            let a = u8::from_str_radix(&hex[6..8], 16).ok()?;
+            // CSS alpha：FF 为不透明；ASS alpha：00 为不透明，因此取反。
+            let ass_a = 255u8 - a;
+            return Some(format!(
+                "&H{:02X}{}{}{}",
+                ass_a,
+                b.to_ascii_uppercase(),
+                g.to_ascii_uppercase(),
+                r.to_ascii_uppercase()
+            ));
+        }
         return None;
     }
     if (6..=8).contains(&input.len()) && input.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -643,6 +684,20 @@ fn sanitize_float(value: f32, fallback: f32, min: f32, max: f32) -> f32 {
     } else {
         fallback
     }
+}
+
+/// 清洗样式/覆盖标签的水平缩放 ScaleX：非有限或非正值回退 100，其余限制在 20..=300。
+fn sanitize_scale_x(value: f64) -> f64 {
+    if !value.is_finite() || value <= 0.0 {
+        100.0
+    } else {
+        value.clamp(20.0, 300.0)
+    }
+}
+
+/// ASS 数值格式化：Rust 的 Display 会自然去除无意义的小数尾部（100、88、88.5）。
+fn format_ass_number(value: f64) -> String {
+    value.to_string()
 }
 
 /// 纯文本 → ASS 对话文本：
@@ -687,6 +742,7 @@ struct AssStyleSpec<'a> {
     back_color: &'a str,
     bold: bool,
     italic: bool,
+    scale_x: f64,
     outline: f32,
     shadow: f32,
     alignment: u8,
@@ -699,8 +755,9 @@ struct AssStyleSpec<'a> {
 fn style_line(spec: &AssStyleSpec<'_>) -> String {
     let bold = if spec.bold { -1 } else { 0 };
     let italic = if spec.italic { -1 } else { 0 };
+    let scale_x = format_ass_number(sanitize_scale_x(spec.scale_x));
     format!(
-        "Style: {name},{font},{size},{primary_color},{primary_color},{outline_color},{back_color},{bold},{italic},0,0,100,100,0,0,1,{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},{encoding}",
+        "Style: {name},{font},{size},{primary_color},{primary_color},{outline_color},{back_color},{bold},{italic},0,0,{scale_x},100,0,0,1,{outline},{shadow},{alignment},{margin_l},{margin_r},{margin_v},{encoding}",
         name = spec.name,
         font = spec.font,
         size = spec.size,
@@ -762,6 +819,304 @@ fn is_bilingual_lines(lines: &[&str]) -> bool {
     has_cjk && has_foreign
 }
 
+fn is_fullwidth_punctuation(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3000..=0x303F | 0xFF01..=0xFF60 | 0xFFE0..=0xFFE6
+    )
+}
+
+/// 估计单个可见字符在 ASS 中的相对宽度（单位为字号倍数）。
+fn estimated_char_width(ch: char) -> f64 {
+    if (ch as u32) >= 0x2E80 || is_fullwidth_punctuation(ch) {
+        1.0
+    } else if ch == ' ' {
+        0.30
+    } else if matches!(ch, 'i' | 'I' | 'l' | 'j' | 'f' | 't' | '1' | '.' | ',' | '!' | '|' | ':' | ';' | '\'') {
+        0.28
+    } else if ch.is_ascii_uppercase() {
+        0.62
+    } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+        0.52
+    } else {
+        0.58
+    }
+}
+
+/// 测量已经过 `escape_ass_text` 处理的可见文本宽度。
+///
+/// - 忽略 `escape_ass_text` 插入的零宽空格 `\u{200B}`；
+/// - 不跳过 `{...}` / `(...)`：调用方必须已提取合法行首 `{\anN}`，
+///   其余花括号在转义后都属于可见文本；
+/// - 兼容既有估算：中性化后的字面 `\h` 仍按空格宽度计算。
+fn measure_visible_ass_text(escaped_visible_text: &str, font_size: u32) -> f64 {
+    if font_size == 0 {
+        return 0.0;
+    }
+    let font_size_f = font_size as f64;
+    let chars: Vec<char> = escaped_visible_text
+        .chars()
+        .filter(|&ch| ch != '\u{200B}')
+        .collect();
+    let mut estimated_width = 0.0f64;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if ch == '\\' && i + 1 < chars.len() && chars[i + 1] == 'h' {
+            estimated_width += 0.30 * font_size_f;
+            i += 2;
+            continue;
+        }
+        estimated_width += estimated_char_width(ch) * font_size_f;
+        i += 1;
+    }
+    estimated_width
+}
+
+fn auto_fit_tag_for_width(
+    estimated_width: f64,
+    font_size: u32,
+    play_res_x: u32,
+    margin_l: u32,
+    margin_r: u32,
+    base_scale_x: f64,
+) -> Option<String> {
+    if font_size == 0 {
+        return None;
+    }
+    let font_size_f = font_size as f64;
+    let avail_width = play_res_x.saturating_sub(margin_l.saturating_add(margin_r));
+    if avail_width == 0 {
+        return None;
+    }
+    let safe_width = avail_width as f64 * 0.85;
+    let base_scale_x = sanitize_scale_x(base_scale_x);
+    let effective_width = estimated_width * (base_scale_x / 100.0);
+    if effective_width <= safe_width {
+        return None;
+    }
+
+    let ratio = safe_width / effective_width;
+    let min_fscx = (base_scale_x * 0.78).floor().max(20.0);
+    let target_fscx = (base_scale_x * ratio).floor().max(min_fscx);
+    let target_width = estimated_width * (target_fscx / 100.0);
+    if target_fscx < base_scale_x && target_width <= safe_width {
+        return Some(format!(
+            r"{{\fscx{}}}",
+            format_ass_number(target_fscx)
+        ));
+    }
+
+    // 仅缩放 fscx 已触及 20 下限仍溢出，或比例低于 0.78：联合收紧 fscx 与字号 fs。
+    let fscx = (base_scale_x * 0.80).floor().max(20.0).min(base_scale_x);
+    let min_fs = (font_size_f * 0.80).floor().max(12.0).min(font_size_f);
+    let width_at_fscx = estimated_width * (fscx / 100.0);
+    let fs = (font_size_f * (safe_width / width_at_fscx))
+        .floor()
+        .clamp(min_fs, font_size_f) as u32;
+    let base_fscx_text = format_ass_number(base_scale_x);
+    let fscx_text = format_ass_number(fscx);
+    let emitted_fscx = fscx_text != base_fscx_text;
+    let emitted_fs = fs < font_size;
+    let final_fscx = if emitted_fscx { fscx } else { base_scale_x };
+    let final_fs = if emitted_fs { fs } else { font_size };
+    // 必须按实际会输出的 (fscx, fs) 复核宽度；触及下限仍溢出时不得输出仍溢出的标签。
+    let actual_width =
+        estimated_width * (final_fscx / 100.0) * (final_fs as f64 / font_size_f);
+    if !(actual_width <= safe_width) {
+        return None;
+    }
+    let mut tags = String::new();
+    if emitted_fscx {
+        tags.push_str(&format!(r"\fscx{fscx_text}"));
+    }
+    if emitted_fs {
+        tags.push_str(&format!(r"\fs{fs}"));
+    }
+    if tags.is_empty() {
+        None
+    } else {
+        Some(format!("{{{tags}}}"))
+    }
+}
+
+/// 对已经完成“提取行首 `\anN` + 转义可见正文”的文本计算自动微缩标签。
+fn compute_auto_fit_override_for_escaped(
+    escaped_visible_text: &str,
+    font_size: u32,
+    play_res_x: u32,
+    margin_l: u32,
+    margin_r: u32,
+    base_scale_x: f64,
+) -> Option<String> {
+    let estimated_width = measure_visible_ass_text(escaped_visible_text, font_size);
+    auto_fit_tag_for_width(
+        estimated_width,
+        font_size,
+        play_res_x,
+        margin_l,
+        margin_r,
+        base_scale_x,
+    )
+}
+
+/// 计算超长行自动微缩的 ASS 覆盖标签。
+///
+/// 与渲染路径共享同一边界：先提取合法行首 `{\an1}`..`{\an9}`，再对剩余正文
+/// 执行 `escape_ass_text`，最后按转义后的可见文本测宽（`\h` 视作空格）；
+/// 正常行返回 `None`，不注入任何额外标签。
+#[cfg(test)]
+fn compute_auto_fit_override(
+    line_text: &str,
+    font_size: u32,
+    play_res_x: u32,
+    margin_l: u32,
+    margin_r: u32,
+    base_scale_x: f64,
+) -> Option<String> {
+    if font_size == 0 {
+        return None;
+    }
+    let (_, visible_text) = extract_leading_an_tag(line_text);
+    let escaped_visible_text = escape_ass_text(visible_text);
+    compute_auto_fit_override_for_escaped(
+        &escaped_visible_text,
+        font_size,
+        play_res_x,
+        margin_l,
+        margin_r,
+        base_scale_x,
+    )
+}
+
+/// 将自动微缩标签安全前置到 ASS 行文本：
+/// 若行首已有 `{...}` 覆盖块则合并进该块，避免破坏 `{\an8}` 等定位标签。
+fn prepend_ass_override(line_text: &str, override_tag: &str) -> String {
+    if let Some(rest) = line_text.strip_prefix('{') {
+        if let Some(close) = rest.find('}') {
+            let inner = &rest[..close];
+            let tail = &rest[close + 1..];
+            let inserted = override_tag
+                .trim_start_matches('{')
+                .trim_end_matches('}');
+            return format!("{{{inner}{inserted}}}{tail}");
+        }
+    }
+    format!("{override_tag}{line_text}")
+}
+
+/// 提取行首合法的 `{\an1}`..`{\an9}` 定位标签（允许前导空白），返回标签与剩余可见文本。
+fn extract_leading_an_tag(line: &str) -> (Option<String>, &str) {
+    let trimmed_start_len = line.len() - line.trim_start().len();
+    let trimmed = &line[trimmed_start_len..];
+    if let Some(rest) = trimmed.strip_prefix('{') {
+        if let Some(close) = rest.find('}') {
+            let inner = &rest[..close];
+            let bytes = inner.as_bytes();
+            if bytes.len() == 4
+                && bytes[0] == b'\\'
+                && bytes[1] == b'a'
+                && bytes[2] == b'n'
+                && (b'1'..=b'9').contains(&bytes[3])
+            {
+                let tag_end = trimmed_start_len + 1 + close + 1;
+                return (Some(trimmed[..1 + close + 1].to_string()), &line[tag_end..]);
+            }
+        }
+    }
+    (None, line)
+}
+
+/// 渲染一个 ASS Dialogue 事件内的若干物理行（`\N` 连接）：
+/// - 保留合法行首 `{\anN}` 标签，其余文本按原规则转义；
+/// - 可选自动微缩，并在跨 `\N` 时显式重置上一行遗留的 `\fscx` / `\fs`；
+/// - `prefix_tags` 仅作用于事件首行（例如中置对齐的 `\pos(x,y)`）。
+fn render_ass_event_text(
+    raw_lines: &[&str],
+    font_size: u32,
+    play_res_x: u32,
+    margin_l: u32,
+    margin_r: u32,
+    base_scale_x: f64,
+    auto_fit: bool,
+    prefix_tags: &str,
+) -> String {
+    let base_scale_x = sanitize_scale_x(base_scale_x);
+    let mut rendered_lines: Vec<String> = Vec::with_capacity(raw_lines.len());
+    let mut prev_scaled_fscx = false;
+    let mut prev_scaled_fs = false;
+
+    for (index, raw_line) in raw_lines.iter().enumerate() {
+        let (leading_an_tag, visible_text) = if auto_fit {
+            extract_leading_an_tag(raw_line)
+        } else {
+            (None, *raw_line)
+        };
+        let escaped_text = escape_ass_text(visible_text);
+        let auto_tag = if auto_fit {
+            compute_auto_fit_override_for_escaped(
+                &escaped_text,
+                font_size,
+                play_res_x,
+                margin_l,
+                margin_r,
+                base_scale_x,
+            )
+        } else {
+            None
+        };
+        let sets_fscx = auto_tag
+            .as_deref()
+            .is_some_and(|tag| tag.contains("\\fscx"));
+        let sets_fs = auto_tag.as_deref().is_some_and(|tag| {
+            tag.match_indices("\\fs").any(|(index, _)| {
+                tag[index + 3..]
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_digit())
+            })
+        });
+
+        let mut meta_tags = String::new();
+        if index == 0 {
+            meta_tags.push_str(prefix_tags);
+        }
+        if index > 0 {
+            if prev_scaled_fscx && !sets_fscx {
+                meta_tags.push_str(&format!("\\fscx{}", format_ass_number(base_scale_x)));
+            }
+            if prev_scaled_fs && !sets_fs {
+                meta_tags.push_str(&format!("\\fs{font_size}"));
+            }
+        }
+        if let Some(auto_tag) = auto_tag.as_deref() {
+            meta_tags.push_str(
+                auto_tag
+                    .trim_start_matches('{')
+                    .trim_end_matches('}'),
+            );
+        }
+
+        let rendered = if let Some(leading_an_tag) = leading_an_tag.as_deref() {
+            let meta_block = if meta_tags.is_empty() {
+                String::new()
+            } else {
+                format!("{{{meta_tags}}}")
+            };
+            format!("{leading_an_tag}{meta_block}{escaped_text}")
+        } else if meta_tags.is_empty() {
+            escaped_text
+        } else {
+            prepend_ass_override(&escaped_text, &format!("{{{meta_tags}}}"))
+        };
+        rendered_lines.push(rendered);
+        prev_scaled_fscx = sets_fscx;
+        prev_scaled_fs = sets_fs;
+    }
+
+    rendered_lines.join("\\N")
+}
+
 /// 将 SRT 文本转换为 ASS 文本。
 pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
     let cues = parse_srt(input);
@@ -785,6 +1140,8 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
         8,
         300,
     );
+    let primary_scale_x = sanitize_scale_x(options.primary_scale_x);
+    let secondary_scale_x = sanitize_scale_x(options.secondary_scale_x.unwrap_or(primary_scale_x));
     let include_secondary_style = options.bilingual_split
         || options.secondary_font.is_some()
         || options.secondary_font_size.is_some();
@@ -818,11 +1175,140 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
     );
     let secondary_bold = options.secondary_bold.unwrap_or(options.primary_bold);
     let secondary_italic = options.secondary_italic.unwrap_or(options.primary_italic);
-    let margin_v = options.margin_v.min(res_y / 2);
     let alignment = if (1..=9).contains(&options.alignment) {
         options.alignment
     } else {
         default_opts.alignment
+    };
+    let margin_l = options.margin_l.min(res_x);
+    let margin_r = options.margin_r.min(res_x);
+    let is_top_alignment = (7..=9).contains(&alignment);
+    let max_margin_v = res_y / 2;
+    let base_margin_v = options.margin_v.min(max_margin_v);
+    let (primary_margin_v, secondary_margin_v) = if options.bilingual_split {
+        match (options.primary_margin_v, options.secondary_margin_v) {
+            (Some(primary), Some(secondary)) => {
+                (primary.min(max_margin_v), secondary.min(max_margin_v))
+            }
+            (Some(primary), None) => {
+                let primary = primary.min(max_margin_v);
+                let secondary = if is_top_alignment {
+                    // 顶部对齐时 Secondary 必须在 Primary 之下：避免 res_y/2 clamp 导致两者折叠。
+                    let desired = primary
+                        .saturating_add(primary_size)
+                        .saturating_add(options.gap);
+                    let ceiling = res_y
+                        .saturating_sub(secondary_size)
+                        .max(primary.saturating_add(1))
+                        .min(res_y);
+                    desired
+                        .min(ceiling)
+                        .max(primary.saturating_add(1))
+                        .min(res_y)
+                } else {
+                    base_margin_v
+                };
+                (primary, secondary)
+            }
+            (None, Some(secondary)) => {
+                let secondary = secondary.min(max_margin_v);
+                let primary = if is_top_alignment {
+                    base_margin_v
+                } else {
+                    // 底部对齐时 Primary 必须在 Secondary 上方：允许突破 res_y/2 但保证严格大于。
+                    let desired = secondary
+                        .saturating_add(secondary_size)
+                        .saturating_add(options.gap);
+                    let ceiling = res_y
+                        .saturating_sub(primary_size)
+                        .max(secondary.saturating_add(1))
+                        .min(res_y);
+                    desired
+                        .min(ceiling)
+                        .max(secondary.saturating_add(1))
+                        .min(res_y)
+                };
+                (primary, secondary)
+            }
+            (None, None) => {
+                if is_top_alignment {
+                    let primary_base = base_margin_v;
+                    let raw_secondary = primary_base
+                        .saturating_add(primary_size)
+                        .saturating_add(options.gap);
+                    if raw_secondary <= max_margin_v {
+                        (primary_base, raw_secondary)
+                    } else {
+                        let primary = max_margin_v
+                            .saturating_sub(primary_size.saturating_add(options.gap));
+                        let secondary = primary
+                            .saturating_add(primary_size)
+                            .saturating_add(options.gap)
+                            .min(max_margin_v);
+                        (primary, secondary)
+                    }
+                } else {
+                    let mut secondary = base_margin_v;
+                    let raw_primary = secondary
+                        .saturating_add(secondary_size)
+                        .saturating_add(options.gap);
+                    if raw_primary > max_margin_v {
+                        secondary = max_margin_v
+                            .saturating_sub(secondary_size.saturating_add(options.gap));
+                    }
+                    let primary = secondary
+                        .saturating_add(secondary_size)
+                        .saturating_add(options.gap)
+                        .min(max_margin_v);
+                    (primary, secondary)
+                }
+            }
+        }
+    } else {
+        let primary = options
+            .primary_margin_v
+            .unwrap_or(base_margin_v)
+            .min(max_margin_v);
+        let secondary = options
+            .secondary_margin_v
+            .unwrap_or(base_margin_v)
+            .min(max_margin_v);
+        (primary, secondary)
+    };
+    let middle_alignment_pos = if options.bilingual_split && (4..=6).contains(&alignment) {
+        let x = match alignment {
+            4 => margin_l,
+            5 => res_x / 2,
+            _ => res_x.saturating_sub(margin_r),
+        };
+        // ASS 中部对齐会忽略样式 MarginV，因此即使显式提供了单边/双边 MarginV，
+        // 也必须输出两个不同的 \pos(x,y)，并保证 primary_y 严格小于 secondary_y。
+        let separation = (((primary_size as u64 + secondary_size as u64) / 2)
+            + options.gap as u64)
+            .max(1)
+            .min(res_y as u64)
+            .max(1);
+        let max_start_y = (res_y as u64).saturating_sub(separation);
+        let (primary_y, secondary_y) = match (options.primary_margin_v, options.secondary_margin_v) {
+            (Some(primary), _) => {
+                // 显式 primaryMarginV 视为 Primary 顶部偏移。
+                let primary_y = (primary as u64).min(max_start_y);
+                (primary_y, primary_y + separation)
+            }
+            (None, Some(secondary)) => {
+                // 显式 secondaryMarginV 视为 Secondary 顶部偏移，在其上方留出间距推导 Primary。
+                let secondary_y = (secondary as u64).max(separation).min(res_y as u64);
+                (secondary_y - separation, secondary_y)
+            }
+            (None, None) => {
+                let center_y = (res_y / 2) as u64;
+                let primary_y = center_y.saturating_sub(separation / 2).min(max_start_y);
+                (primary_y, primary_y + separation)
+            }
+        };
+        Some((x, primary_y, secondary_y))
+    } else {
+        None
     };
 
     let mut ass = String::new();
@@ -831,7 +1317,12 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
     ass.push_str("ScriptType: v4.00+\n");
     ass.push_str("WrapStyle: 0\n");
     ass.push_str("ScaledBorderAndShadow: no\n");
-    ass.push_str("YCbCr Matrix: TV.601\n");
+    let ycbcr_matrix = if res_x >= 1280 || res_y >= 720 {
+        "TV.709"
+    } else {
+        "TV.601"
+    };
+    ass.push_str(&format!("YCbCr Matrix: {ycbcr_matrix}\n"));
     ass.push_str(&format!("PlayResX: {res_x}\n"));
     ass.push_str(&format!("PlayResY: {res_y}\n\n"));
 
@@ -846,12 +1337,13 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
         back_color: &back_color,
         bold: options.primary_bold,
         italic: options.primary_italic,
+        scale_x: primary_scale_x,
         outline,
         shadow,
         alignment,
-        margin_l: options.margin_l,
-        margin_r: options.margin_r,
-        margin_v,
+        margin_l,
+        margin_r,
+        margin_v: primary_margin_v,
         encoding: options.encoding,
     }));
     ass.push('\n');
@@ -865,12 +1357,13 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
             back_color: &back_color,
             bold: secondary_bold,
             italic: secondary_italic,
+            scale_x: secondary_scale_x,
             outline: secondary_outline,
             shadow: secondary_shadow,
             alignment,
-            margin_l: options.margin_l,
-            margin_r: options.margin_r,
-            margin_v,
+            margin_l,
+            margin_r,
+            margin_v: secondary_margin_v,
             encoding: options.encoding,
         }));
         ass.push('\n');
@@ -887,7 +1380,6 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
             fonts_used.push(font.to_string());
         }
     };
-
     for cue in &cues {
         let start_cs = ms_to_ass_centiseconds(cue.start_ms);
         let mut end_cs = ms_to_ass_centiseconds(cue.end_ms);
@@ -908,35 +1400,64 @@ pub fn srt_to_ass(input: &str, options: &SrtToAssOptions) -> SrtToAssResult {
 
         if options.bilingual_split && is_bilingual_lines(&lines) {
             // 所有 CJK 行保留原顺序归入 Default，所有非 CJK 行归入 Secondary。
-            let cjk_text = lines
+            let cjk_lines: Vec<&str> = lines
                 .iter()
+                .copied()
                 .filter(|line| contains_cjk(line))
-                .map(|line| escape_ass_text(line))
-                .collect::<Vec<_>>()
-                .join("\\N");
+                .collect();
+            let default_prefix = middle_alignment_pos
+                .map(|(x, primary_y, _)| format!("\\pos({x},{primary_y})"))
+                .unwrap_or_default();
+            let cjk_text = render_ass_event_text(
+                &cjk_lines,
+                primary_size,
+                res_x,
+                margin_l,
+                margin_r,
+                primary_scale_x,
+                options.auto_fit_long_line,
+                &default_prefix,
+            );
             ass.push_str(&format!(
-                "Dialogue: 0,{start},{end},Default,,0,0,0,,{cjk_text}\n"
+                "Dialogue: 1,{start},{end},Default,,0,0,0,,{cjk_text}\n"
             ));
             dialogue_count += 1;
             push_font(&primary_font);
 
-            let foreign_text = lines
+            let foreign_lines: Vec<&str> = lines
                 .iter()
+                .copied()
                 .filter(|line| !contains_cjk(line))
-                .map(|line| escape_ass_text(line))
-                .collect::<Vec<_>>()
-                .join("\\N");
+                .collect();
+            let secondary_prefix = middle_alignment_pos
+                .map(|(x, _, secondary_y)| format!("\\pos({x},{secondary_y})"))
+                .unwrap_or_default();
+            let foreign_text = render_ass_event_text(
+                &foreign_lines,
+                secondary_size,
+                res_x,
+                margin_l,
+                margin_r,
+                secondary_scale_x,
+                options.auto_fit_long_line,
+                &secondary_prefix,
+            );
             ass.push_str(&format!(
                 "Dialogue: 0,{start},{end},Secondary,,0,0,0,,{foreign_text}\n"
             ));
             dialogue_count += 1;
             push_font(&secondary_font);
         } else {
-            let text = lines
-                .iter()
-                .map(|l| escape_ass_text(l))
-                .collect::<Vec<_>>()
-                .join("\\N");
+            let text = render_ass_event_text(
+                &lines,
+                primary_size,
+                res_x,
+                margin_l,
+                margin_r,
+                primary_scale_x,
+                options.auto_fit_long_line,
+                "",
+            );
             ass.push_str(&format!(
                 "Dialogue: 0,{start},{end},Default,,0,0,0,,{text}\n"
             ));
@@ -1212,7 +1733,7 @@ mod tests {
         assert_eq!(result.dialogue_count, 2);
         assert_eq!(result.fonts_used, vec!["Microsoft YaHei".to_string(), "Roboto".to_string()]);
         assert!(result.ass.contains("Style: Secondary,Roboto,40,"));
-        assert!(result.ass.contains("Dialogue: 0,0:00:01.00,0:00:02.00,Default,,0,0,0,,中文行"));
+        assert!(result.ass.contains("Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,中文行"));
         assert!(result.ass.contains("Dialogue: 0,0:00:01.00,0:00:02.00,Secondary,,0,0,0,,English line\\NMore"));
     }
 
@@ -1347,5 +1868,579 @@ mod tests {
         assert_eq!(opts.title.as_deref(), Some("Subtitle Master"));
         assert_eq!(opts.primary_font_size, 64);
         assert_eq!(opts.outline, 2.5);
+        assert_eq!(opts.gap, 6);
+        assert_eq!(opts.primary_margin_v, None);
+        assert_eq!(opts.secondary_margin_v, None);
+        assert!(!opts.auto_fit_long_line);
+    }
+
+    fn ass_style_columns(ass: &str, name: &str) -> Vec<String> {
+        let prefix = format!("Style: {name},");
+        let line = ass
+            .lines()
+            .find(|line| line.starts_with(&prefix))
+            .unwrap_or_else(|| panic!("missing {name} style line"));
+        line.split(',').map(str::to_string).collect()
+    }
+
+    #[test]
+    fn srt_to_ass_bilingual_split_auto_offsets_margin_v() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n";
+        let options = SrtToAssOptions {
+            bilingual_split: true,
+            margin_v: 40,
+            secondary_font_size: Some(36),
+            gap: 6,
+            ..Default::default()
+        };
+        let result = srt_to_ass(input, &options);
+        let primary = ass_style_columns(&result.ass, "Default");
+        let secondary = ass_style_columns(&result.ass, "Secondary");
+        assert_eq!(secondary[21], "40");
+        assert_eq!(primary[21], "82");
+
+        let explicit = SrtToAssOptions {
+            bilingual_split: true,
+            margin_v: 40,
+            secondary_font_size: Some(36),
+            gap: 6,
+            primary_margin_v: Some(120),
+            secondary_margin_v: Some(24),
+            secondary_outline: Some(4.5),
+            secondary_shadow: Some(2.5),
+            ..Default::default()
+        };
+        let explicit_result = srt_to_ass(input, &explicit);
+        let explicit_primary = ass_style_columns(&explicit_result.ass, "Default");
+        let explicit_secondary = ass_style_columns(&explicit_result.ass, "Secondary");
+        assert_eq!(explicit_primary[21], "120");
+        assert_eq!(explicit_secondary[21], "24");
+        assert_eq!(explicit_secondary[16], "4.5");
+        assert_eq!(explicit_secondary[17], "2.5");
+
+        let non_split = SrtToAssOptions {
+            margin_v: 40,
+            primary_margin_v: Some(70),
+            ..Default::default()
+        };
+        let non_split_result = srt_to_ass(input, &non_split);
+        assert_eq!(ass_style_columns(&non_split_result.ass, "Default")[21], "70");
+    }
+
+    #[test]
+    fn srt_to_ass_emits_ycbcr_709_for_hd_and_4k_and_601_for_sd() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\nHello\n";
+        let uhd = SrtToAssOptions {
+            play_res_x: 3840,
+            play_res_y: 2160,
+            ..Default::default()
+        };
+        let uhd_result = srt_to_ass(input, &uhd);
+        assert!(uhd_result.ass.contains("YCbCr Matrix: TV.709\n"));
+        assert!(!uhd_result.ass.contains("YCbCr Matrix: TV.601\n"));
+
+        let fhd_result = srt_to_ass(input, &SrtToAssOptions::default());
+        assert!(fhd_result.ass.contains("YCbCr Matrix: TV.709\n"));
+        assert!(!fhd_result.ass.contains("YCbCr Matrix: TV.601\n"));
+
+        let hd = SrtToAssOptions {
+            play_res_x: 1280,
+            play_res_y: 720,
+            ..Default::default()
+        };
+        assert!(srt_to_ass(input, &hd).ass.contains("YCbCr Matrix: TV.709\n"));
+
+        let sd = SrtToAssOptions {
+            play_res_x: 720,
+            play_res_y: 480,
+            ..Default::default()
+        };
+        let sd_result = srt_to_ass(input, &sd);
+        assert!(sd_result.ass.contains("YCbCr Matrix: TV.601\n"));
+        assert!(!sd_result.ass.contains("YCbCr Matrix: TV.709\n"));
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_long_line_scales_only_overlong_lines() {
+        let normal = "Short line";
+        assert_eq!(compute_auto_fit_override(normal, 64, 1920, 20, 20, 100.0), None);
+        assert_eq!(
+            compute_auto_fit_override("{\\an8}Short", 64, 1920, 20, 20, 100.0),
+            None
+        );
+
+        let moderate = "a".repeat(55);
+        assert_eq!(
+            compute_auto_fit_override(&moderate, 64, 1920, 20, 20, 100.0).as_deref(),
+            Some(r"{\fscx87}")
+        );
+        let ultra = "a".repeat(75);
+        assert_eq!(
+            compute_auto_fit_override(&ultra, 64, 1920, 20, 20, 100.0).as_deref(),
+            Some(r"{\fscx80\fs51}")
+        );
+
+        let with_h = format!("{}\\h{}", "a".repeat(55), "b".repeat(10));
+        let with_space = format!("{} {}", "a".repeat(55), "b".repeat(10));
+        assert_eq!(
+            compute_auto_fit_override(&with_h, 64, 1920, 20, 20, 100.0),
+            compute_auto_fit_override(&with_space, 64, 1920, 20, 20, 100.0)
+        );
+
+        assert_eq!(
+            prepend_ass_override("{\\an8}Long text", "{\\fscx80\\fs51}"),
+            "{\\an8\\fscx80\\fs51}Long text"
+        );
+        assert_eq!(
+            prepend_ass_override("Long text", "{\\fscx87}"),
+            "{\\fscx87}Long text"
+        );
+
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{moderate}\n");
+        let disabled = srt_to_ass(&input, &SrtToAssOptions::default());
+        assert!(!disabled.ass.contains("\\fscx"));
+        let enabled = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        assert!(
+            enabled
+                .ass
+                .contains(&format!(",,{{\\fscx87}}{moderate}")),
+            "{}",
+            enabled.ass
+        );
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_uses_secondary_font_size_for_secondary_lines() {
+        let chinese = "中".repeat(39);
+        let english = "a".repeat(80);
+        let input = format!(
+            "1\n00:00:01,000 --> 00:00:02,000\n{chinese}\n{english}\n"
+        );
+        let result = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                bilingual_split: true,
+                secondary_font_size: Some(40),
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let default_line = result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:") && line.contains(",Default,"))
+            .expect("default dialogue");
+        let secondary_line = result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:") && line.contains(",Secondary,"))
+            .expect("secondary dialogue");
+        assert!(default_line.contains("{\\fscx80\\fs51}"), "{default_line}");
+        assert!(secondary_line.contains("{\\fscx96}"), "{secondary_line}");
+    }
+
+    fn dialogue_pos_y(ass: &str, style: &str) -> Option<u64> {
+        let marker = format!(",{style},,");
+        let line = ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:") && line.contains(&marker))?;
+        let pos_start = line.find("\\pos(")?;
+        let rest = &line[pos_start + "\\pos(".len()..];
+        let close = rest.find(')')?;
+        let coords = &rest[..close];
+        let mut parts = coords.split(',');
+        let _x = parts.next()?;
+        parts.next()?.trim().parse().ok()
+    }
+
+    #[test]
+    fn srt_to_ass_bilingual_split_alignment_aware_vertical_layout() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n";
+
+        // 顶部对齐：Primary 更靠近顶部，Secondary 被推向下方。
+        let top = SrtToAssOptions {
+            bilingual_split: true,
+            alignment: 8,
+            primary_font_size: 64,
+            secondary_font_size: Some(36),
+            margin_v: 40,
+            gap: 6,
+            ..Default::default()
+        };
+        let top_result = srt_to_ass(input, &top);
+        assert_eq!(ass_style_columns(&top_result.ass, "Default")[21], "40");
+        assert_eq!(ass_style_columns(&top_result.ass, "Secondary")[21], "110");
+
+        // 中部对齐：MarginV 不生效，必须通过 \pos 让 Primary 严格位于 Secondary 上方。
+        let middle = SrtToAssOptions {
+            bilingual_split: true,
+            alignment: 5,
+            primary_font_size: 64,
+            secondary_font_size: Some(36),
+            gap: 6,
+            ..Default::default()
+        };
+        let middle_result = srt_to_ass(input, &middle);
+        let primary_y = dialogue_pos_y(&middle_result.ass, "Default").expect("primary pos");
+        let secondary_y = dialogue_pos_y(&middle_result.ass, "Secondary").expect("secondary pos");
+        assert!(primary_y < secondary_y, "primary {primary_y} vs secondary {secondary_y}");
+        assert_eq!(primary_y, 512);
+        assert_eq!(secondary_y, 568);
+
+        // 底部对齐被 clamp 到 res_y/2 时，不得让 Primary 与 Secondary 落在同一锚点。
+        let clamped_bottom = SrtToAssOptions {
+            bilingual_split: true,
+            play_res_y: 240,
+            alignment: 2,
+            margin_v: 120,
+            ..Default::default()
+        };
+        let clamped_result = srt_to_ass(input, &clamped_bottom);
+        let primary = ass_style_columns(&clamped_result.ass, "Default")[21]
+            .parse::<u32>()
+            .unwrap();
+        let secondary = ass_style_columns(&clamped_result.ass, "Secondary")[21]
+            .parse::<u32>()
+            .unwrap();
+        assert_ne!(primary, secondary, "primary {primary} secondary {secondary}");
+        assert!(primary > secondary, "primary {primary} secondary {secondary}");
+
+        // 底部对齐仅显式覆盖 secondaryMarginV：自动 Primary 仍须严格高于 Secondary。
+        let only_secondary_bottom = SrtToAssOptions {
+            bilingual_split: true,
+            play_res_y: 240,
+            alignment: 2,
+            secondary_margin_v: Some(120),
+            ..Default::default()
+        };
+        let only_secondary_result = srt_to_ass(input, &only_secondary_bottom);
+        let primary = ass_style_columns(&only_secondary_result.ass, "Default")[21]
+            .parse::<u32>()
+            .unwrap();
+        let secondary = ass_style_columns(&only_secondary_result.ass, "Secondary")[21]
+            .parse::<u32>()
+            .unwrap();
+        assert!(
+            primary > secondary,
+            "primary {primary} secondary {secondary}"
+        );
+
+        // 中部对齐即使显式覆盖 primaryMarginV，也必须输出两个不同的 \pos 且 Primary 在上方。
+        let middle_explicit_primary = SrtToAssOptions {
+            bilingual_split: true,
+            alignment: 5,
+            primary_margin_v: Some(70),
+            ..Default::default()
+        };
+        let middle_explicit_result = srt_to_ass(input, &middle_explicit_primary);
+        let primary_y =
+            dialogue_pos_y(&middle_explicit_result.ass, "Default").expect("primary pos");
+        let secondary_y =
+            dialogue_pos_y(&middle_explicit_result.ass, "Secondary").expect("secondary pos");
+        assert!(
+            primary_y < secondary_y,
+            "primary {primary_y} vs secondary {secondary_y}"
+        );
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_preserves_leading_an_tag_and_handles_unclosed_brace() {
+        let long = "a".repeat(55);
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{{\\an8}}{long}\n");
+        let result = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let dialogue = result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("dialogue");
+        assert!(dialogue.contains("{\\an8}"), "{dialogue}");
+        assert!(dialogue.contains("\\fscx87"), "{dialogue}");
+        assert!(!dialogue.contains("(\\an8)"), "{dialogue}");
+
+        let unclosed_input = format!("1\n00:00:01,000 --> 00:00:02,000\n{{{long}\n");
+        let unclosed_result = srt_to_ass(
+            &unclosed_input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let unclosed_dialogue = unclosed_result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("unclosed dialogue");
+        assert!(unclosed_dialogue.contains("{\\fscx85}("), "{unclosed_dialogue}");
+        assert!(unclosed_dialogue.contains(&format!("({long}")), "{unclosed_dialogue}");
+
+        // 非 \an 覆盖块的花括号会转义成可见括号，必须按可见文本据实缩放，
+        // 且与直接输入括号文本产生完全相同的缩放标签。
+        let closed_input = format!("1\n00:00:01,000 --> 00:00:02,000\n{{{long}}}\n");
+        let closed_result = srt_to_ass(
+            &closed_input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let closed_dialogue = closed_result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("closed dialogue");
+        assert!(
+            closed_dialogue.contains(&format!("({long})")),
+            "{closed_dialogue}"
+        );
+        let extract_scale_tag = |dialogue: &str| -> String {
+            let start = dialogue
+                .find("{\\fscx")
+                .unwrap_or_else(|| panic!("missing scale tag in {dialogue}"));
+            let rest = &dialogue[start..];
+            let end = rest.find('}').expect("closing brace") + 1;
+            rest[..end].to_string()
+        };
+        let closed_scale_tag = extract_scale_tag(closed_dialogue);
+        let parens = format!("({long})");
+        let parens_input = format!("1\n00:00:01,000 --> 00:00:02,000\n{parens}\n");
+        let parens_result = srt_to_ass(
+            &parens_input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let parens_dialogue = parens_result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("parens dialogue");
+        assert_eq!(closed_scale_tag, extract_scale_tag(parens_dialogue));
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_resets_scaling_across_newline_lines() {
+        let line1 = "a".repeat(75);
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{line1}\nShort\n");
+        let disabled = srt_to_ass(&input, &SrtToAssOptions::default());
+        assert!(!disabled.ass.contains("\\fscx100"));
+        assert!(!disabled.ass.contains("\\fs64"));
+
+        let enabled = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let dialogue = enabled
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("dialogue");
+        assert!(dialogue.contains("{\\fscx80\\fs51}"), "{dialogue}");
+        assert!(dialogue.contains("\\N{\\fscx100\\fs64}Short"), "{dialogue}");
+
+        let moderate = "a".repeat(55);
+        let mixed_input = format!("1\n00:00:01,000 --> 00:00:02,000\n{line1}\n{moderate}\n");
+        let mixed = srt_to_ass(
+            &mixed_input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                ..Default::default()
+            },
+        );
+        let mixed_dialogue = mixed
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("mixed dialogue");
+        assert!(mixed_dialogue.contains("{\\fscx80\\fs51}"), "{mixed_dialogue}");
+        assert!(
+            mixed_dialogue.contains("\\N{\\fs64\\fscx87}"),
+            "{mixed_dialogue}"
+        );
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_respects_exhausted_width_margins() {
+        let scaled = compute_auto_fit_override("aaaaaaa", 64, 1920, 850, 850, 100.0);
+        assert!(scaled.is_some(), "expected overflow scaling, got {scaled:?}");
+        assert_eq!(
+            compute_auto_fit_override("aaaaaaa", 64, 1920, u32::MAX, 1, 100.0),
+            None
+        );
+
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{}\n", "a".repeat(7));
+        let result = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                margin_l: 850,
+                margin_r: 850,
+                ..Default::default()
+            },
+        );
+        assert!(result.ass.contains("\\fscx"), "{}", result.ass);
+    }
+
+    #[test]
+    fn srt_to_ass_style_scale_x_columns_and_sanitization() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n";
+        let options = SrtToAssOptions {
+            bilingual_split: true,
+            primary_scale_x: 88.0,
+            secondary_scale_x: Some(96.0),
+            ..Default::default()
+        };
+        let result = srt_to_ass(input, &options);
+        let primary = ass_style_columns(&result.ass, "Default");
+        let secondary = ass_style_columns(&result.ass, "Secondary");
+        assert_eq!(primary[11], "88");
+        assert_eq!(primary[12], "100");
+        assert_eq!(secondary[11], "96");
+        assert_eq!(secondary[12], "100");
+
+        let fractional = SrtToAssOptions {
+            primary_scale_x: 88.5,
+            ..Default::default()
+        };
+        let fractional_result = srt_to_ass(input, &fractional);
+        assert_eq!(ass_style_columns(&fractional_result.ass, "Default")[11], "88.5");
+
+        let invalid = SrtToAssOptions {
+            bilingual_split: true,
+            primary_scale_x: f64::NAN,
+            secondary_scale_x: Some(0.0),
+            ..Default::default()
+        };
+        let invalid_result = srt_to_ass(input, &invalid);
+        assert_eq!(ass_style_columns(&invalid_result.ass, "Default")[11], "100");
+        assert_eq!(ass_style_columns(&invalid_result.ass, "Secondary")[11], "100");
+
+        let clamped = SrtToAssOptions {
+            bilingual_split: true,
+            primary_scale_x: 5.0,
+            secondary_scale_x: Some(999.0),
+            ..Default::default()
+        };
+        let clamped_result = srt_to_ass(input, &clamped);
+        assert_eq!(ass_style_columns(&clamped_result.ass, "Default")[11], "20");
+        assert_eq!(ass_style_columns(&clamped_result.ass, "Secondary")[11], "300");
+
+        let inherited = SrtToAssOptions {
+            bilingual_split: true,
+            primary_scale_x: 88.0,
+            secondary_scale_x: None,
+            ..Default::default()
+        };
+        let inherited_result = srt_to_ass(input, &inherited);
+        assert_eq!(
+            ass_style_columns(&inherited_result.ass, "Secondary")[11],
+            "88"
+        );
+    }
+
+    #[test]
+    fn srt_to_ass_bilingual_split_assigns_layer_1_to_primary_and_layer_0_to_secondary() {
+        let input = "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n\n2\n00:00:03,000 --> 00:00:04,000\n单独中文\n";
+        let options = SrtToAssOptions {
+            bilingual_split: true,
+            ..Default::default()
+        };
+        let result = srt_to_ass(input, &options);
+        assert_eq!(result.dialogue_count, 3);
+        let dialogues: Vec<&str> = result
+            .ass
+            .lines()
+            .filter(|line| line.starts_with("Dialogue:"))
+            .collect();
+        assert_eq!(
+            dialogues[0],
+            "Dialogue: 1,0:00:01.00,0:00:02.00,Default,,0,0,0,,中文"
+        );
+        assert_eq!(
+            dialogues[1],
+            "Dialogue: 0,0:00:01.00,0:00:02.00,Secondary,,0,0,0,,English"
+        );
+        assert_eq!(
+            dialogues[2],
+            "Dialogue: 0,0:00:03.00,0:00:04.00,Default,,0,0,0,,单独中文"
+        );
+    }
+
+    #[test]
+    fn srt_to_ass_auto_fit_respects_base_scale_x_and_resets_to_it() {
+        let fifty = "a".repeat(50);
+        assert_eq!(
+            compute_auto_fit_override(&fifty, 64, 1920, 20, 20, 100.0).as_deref(),
+            Some(r"{\fscx96}")
+        );
+        // 基础 ScaleX 80 时有效宽度已落回安全范围，不得再注入微缩标签。
+        assert_eq!(
+            compute_auto_fit_override(&fifty, 64, 1920, 20, 20, 80.0),
+            None
+        );
+
+        let long = "a".repeat(80);
+        let input = format!("1\n00:00:01,000 --> 00:00:02,000\n{long}\nShort\n");
+        let result = srt_to_ass(
+            &input,
+            &SrtToAssOptions {
+                auto_fit_long_line: true,
+                primary_scale_x: 88.0,
+                ..Default::default()
+            },
+        );
+        let dialogue = result
+            .ass
+            .lines()
+            .find(|line| line.starts_with("Dialogue:"))
+            .expect("dialogue");
+        assert!(dialogue.contains("{\\fscx70\\fs54}"), "{dialogue}");
+        assert!(dialogue.contains("\\N{\\fscx88\\fs64}Short"), "{dialogue}");
+        assert!(!dialogue.contains("\\fscx100"), "{dialogue}");
+
+        // 反例 1：base_scale_x 已处于 20 下限时，仅收紧 fscx 是无效标签，必须降低字号。
+        let low_base = auto_fit_tag_for_width(1000.0, 64, 200, 0, 0, 20.0);
+        assert_eq!(low_base.as_deref(), Some(r"{\fs54}"));
+        let low_width = 1000.0 * (20.0 / 100.0) * (54.0 / 64.0);
+        assert!(low_width <= 200.0 * 0.85, "width={low_width}");
+
+        // 反例 2：min_fscx 必须向下取整，避免 \fscx69 令宽度 690 超过 safe_width 687.65。
+        let narrow = auto_fit_tag_for_width(1000.0, 64, 809, 0, 0, 88.0);
+        assert_eq!(narrow.as_deref(), Some(r"{\fscx68}"));
+        let narrow_width = 1000.0 * (68.0 / 100.0);
+        assert!(narrow_width <= 809.0 * 0.85, "width={narrow_width}");
+
+        // 反例 3：fscx 与 fs 均已触及下限仍溢出（min_fscx=20, min_fs=51 ->
+        // 最小可达宽度 318.75 > safe_width 170），不得输出仍溢出的标签。
+        assert_eq!(
+            auto_fit_tag_for_width(2000.0, 64, 200, 0, 0, 20.0),
+            None
+        );
+
+        // 反例 4：font_size = 8..=11 时 min_fs 不得大于 font_size，否则 clamp 会 panic；
+        // 也不得放大字号，无法压到安全宽度时返回 None。
+        for font_size in 8..=11 {
+            let tag = auto_fit_tag_for_width(1000.0, font_size, 200, 0, 0, 20.0);
+            assert_eq!(tag, None, "font_size={font_size}");
+        }
+        assert_eq!(
+            auto_fit_tag_for_width(1000.0, 8, 200, 0, 0, 20.0),
+            None
+        );
     }
 }

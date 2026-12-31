@@ -9,7 +9,7 @@ use crate::presets::{find_ass_style_preset, AssStylePreset};
 use crate::subtitle::{format_srt, srt_to_ass, SrtCue, SrtToAssOptions};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::OnceLock;
 use thiserror::Error;
 
@@ -1843,6 +1843,693 @@ fn collapse_to_single_line(text: &str) -> String {
 }
 
 // ============================================================================
+// 统一字幕清理与中英文标点规则引擎
+// ============================================================================
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PunctuationMode {
+    #[default]
+    #[serde(alias = "keepAll")]
+    KeepAll,
+    #[serde(alias = "stripAll")]
+    StripAll,
+    #[serde(alias = "keepOnly")]
+    KeepOnly,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ZhPunctuationRule {
+    #[serde(default)]
+    pub mode: PunctuationMode,
+    #[serde(default)]
+    pub keep_chars: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EnPunctuationRule {
+    #[serde(default)]
+    pub mode: PunctuationMode,
+    #[serde(default)]
+    pub keep_chars: Option<String>,
+    #[serde(default = "default_true")]
+    pub preserve_contraction_apostrophe: bool,
+    #[serde(default = "default_true")]
+    pub replace_separators_with_space: bool,
+}
+
+impl Default for EnPunctuationRule {
+    fn default() -> Self {
+        Self {
+            mode: PunctuationMode::KeepAll,
+            keep_chars: None,
+            preserve_contraction_apostrophe: true,
+            replace_separators_with_space: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SubtitleCleanupRule {
+    #[serde(default)]
+    pub strip_html_tags: bool,
+    #[serde(default)]
+    pub strip_ass_tags: bool,
+    #[serde(default)]
+    pub collapse_lines: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn map_lines(text: &str, mut f: impl FnMut(&str) -> String) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    text.split('\n')
+        .map(|line| f(line.strip_suffix('\r').unwrap_or(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn html_format_tag_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r"(?i)</?(?:i|b|u|s|em|strong|font|span|br|p|div|small|big|sub|sup|ruby|rt|rp)(?:\s+[^<>]*)?\s*/?>",
+        )
+        .expect("valid html format tag regex")
+    })
+}
+
+fn ass_override_block_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"\{[^{}]*\}").expect("valid ass override regex"))
+}
+
+/// 应用字幕清理规则：去除 HTML/ASS 标签并按需折叠为单行。
+pub fn apply_subtitle_cleanup(text: &str, rule: &SubtitleCleanupRule) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let mut out = text.to_string();
+    if rule.strip_html_tags {
+        out = html_format_tag_regex().replace_all(&out, "").into_owned();
+    }
+    if rule.strip_ass_tags {
+        out = ass_override_block_regex().replace_all(&out, "").into_owned();
+    }
+    if rule.collapse_lines {
+        out = collapse_to_single_line(&out);
+    }
+    out
+}
+
+fn protected_text_regex() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        Regex::new(
+            r#"(?i)\{[^{}]*\}|</?(?:i|b|u|s|em|strong|font|span|br|p|div|small|big|sub|sup|ruby|rt|rp)(?:\s+[^<>]*)?\s*/?>|(?:https?://|www\.)[^\s<>{}'"`，。！？；：、（）【】《》「」『』…]+"#,
+        )
+        .expect("valid protected text regex")
+    })
+}
+
+fn line_chars_with_protection(line: &str) -> (Vec<char>, Vec<bool>) {
+    let chars: Vec<char> = line.chars().collect();
+    let mut protected = vec![false; chars.len()];
+    if chars.is_empty() {
+        return (chars, protected);
+    }
+    let mut byte_to_char = vec![usize::MAX; line.len() + 1];
+    for (ci, (bi, _)) in line.char_indices().enumerate() {
+        byte_to_char[bi] = ci;
+    }
+    byte_to_char[line.len()] = chars.len();
+    for m in protected_text_regex().find_iter(line) {
+        let start = byte_to_char[m.start()];
+        let end = byte_to_char[m.end()];
+        if start == usize::MAX || end == usize::MAX {
+            continue;
+        }
+        for flag in protected.iter_mut().take(end).skip(start) {
+            *flag = true;
+        }
+    }
+    (chars, protected)
+}
+
+fn collapse_spaces_and_trim(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut pending_space = false;
+    for ch in text.chars() {
+        if ch == ' ' || ch == '\t' {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        out.push(ch);
+    }
+    out.trim().to_string()
+}
+
+fn tokens_to_collapsed_string(tokens: Vec<(char, bool)>) -> String {
+    let mut out: Vec<(char, bool)> = Vec::with_capacity(tokens.len());
+    let mut pending_space = false;
+    for (ch, prot) in tokens {
+        if !prot && (ch == ' ' || ch == '\t') {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            continue;
+        }
+        if pending_space {
+            out.push((' ', false));
+            pending_space = false;
+        }
+        out.push((ch, prot));
+    }
+    out.into_iter().map(|(ch, _)| ch).collect()
+}
+
+fn is_digit_flanked(chars: &[char], protected: &[bool], i: usize) -> bool {
+    let prev_digit = i > 0
+        && !protected[i - 1]
+        && chars[i - 1].is_ascii_digit();
+    let next_digit = i + 1 < chars.len()
+        && !protected[i + 1]
+        && chars[i + 1].is_ascii_digit();
+    prev_digit && next_digit
+}
+
+fn is_zh_digit_protected_punct(chars: &[char], protected: &[bool], i: usize, ch: char) -> bool {
+    matches!(ch, '.' | ',' | ':' | '：') && is_digit_flanked(chars, protected, i)
+}
+
+fn is_en_digit_protected_punct(chars: &[char], protected: &[bool], i: usize, ch: char) -> bool {
+    matches!(ch, '.' | ',' | ':') && is_digit_flanked(chars, protected, i)
+}
+
+fn zh_has_visible_text_before(chars: &[char], protected: &[bool], i: usize) -> bool {
+    let mut j = i;
+    while j > 0 {
+        j -= 1;
+        if protected[j] {
+            continue;
+        }
+        if !chars[j].is_whitespace() {
+            return true;
+        }
+    }
+    false
+}
+
+fn zh_has_visible_text_after(chars: &[char], protected: &[bool], i: usize) -> bool {
+    let mut j = i + 1;
+    while j < chars.len() {
+        if !protected[j] && !chars[j].is_whitespace() {
+            return true;
+        }
+        j += 1;
+    }
+    false
+}
+
+fn zh_is_pause_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '，' | ',' | '、' | '；' | ';' | '：' | ':' | '。' | '.' | '—' | '–' | '…' | '⋯'
+    )
+}
+
+fn zh_is_removed_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '？' | '！'
+            | '?'
+            | '!'
+            | '《'
+            | '》'
+            | '〈'
+            | '〉'
+            | '“'
+            | '”'
+            | '‘'
+            | '’'
+            | '（'
+            | '）'
+            | '('
+            | ')'
+            | '【'
+            | '】'
+            | '「'
+            | '」'
+            | '『'
+            | '』'
+            | '~'
+            | '～'
+            | '·'
+            | '"'
+            | '\''
+    )
+}
+
+fn zh_is_any_punct(ch: char) -> bool {
+    zh_is_pause_punct(ch) || zh_is_removed_punct(ch)
+}
+
+fn collapse_zh_duplicate_punct(
+    chars: Vec<char>,
+    protected: Vec<bool>,
+) -> (Vec<char>, Vec<bool>) {
+    let mut out_chars = Vec::with_capacity(chars.len());
+    let mut out_protected = Vec::with_capacity(protected.len());
+    for (i, ch) in chars.into_iter().enumerate() {
+        if !protected[i] && matches!(ch, '，' | '。' | '、' | '；' | '：' | '？' | '！') {
+            if let Some(&prev) = out_chars.last() {
+                if prev == ch && !out_protected.last().copied().unwrap_or(false) {
+                    continue;
+                }
+            }
+        }
+        out_chars.push(ch);
+        out_protected.push(protected[i]);
+    }
+    (out_chars, out_protected)
+}
+
+fn strip_trailing_zh_comma(
+    mut chars: Vec<char>,
+    mut protected: Vec<bool>,
+) -> (Vec<char>, Vec<bool>) {
+    let mut last_non_ws: Option<usize> = None;
+    for i in (0..chars.len()).rev() {
+        if !chars[i].is_whitespace() {
+            last_non_ws = Some(i);
+            break;
+        }
+    }
+    if let Some(i) = last_non_ws {
+        if chars[i] == '，' && !protected[i] {
+            chars.remove(i);
+            protected.remove(i);
+            while let Some(&ch) = chars.last() {
+                if ch == ' ' || ch == '\t' {
+                    chars.pop();
+                    protected.pop();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    (chars, protected)
+}
+
+fn zh_auto_normalize(
+    mut chars: Vec<char>,
+    protected: Vec<bool>,
+) -> (Vec<char>, Vec<bool>) {
+    let n = chars.len();
+    for i in 0..n {
+        if protected[i] {
+            continue;
+        }
+        match chars[i] {
+            '?' => chars[i] = '？',
+            '!' => chars[i] = '！',
+            ',' => {
+                if !is_digit_flanked(&chars, &protected, i) {
+                    chars[i] = '，';
+                }
+            }
+            _ => {}
+        }
+    }
+    let (chars, protected) = collapse_zh_duplicate_punct(chars, protected);
+    strip_trailing_zh_comma(chars, protected)
+}
+
+fn zh_allowed_set(rule: &ZhPunctuationRule) -> HashSet<char> {
+    let mut allowed = HashSet::new();
+    if let Some(keep) = rule.keep_chars.as_deref() {
+        for ch in keep.chars() {
+            match ch {
+                ',' => {
+                    allowed.insert('，');
+                }
+                '?' => {
+                    allowed.insert('？');
+                }
+                '!' => {
+                    allowed.insert('！');
+                }
+                _ => {
+                    allowed.insert(ch);
+                }
+            }
+        }
+    }
+    allowed
+}
+
+fn zh_strip_all_line(chars: &[char], protected: &[bool]) -> String {
+    let mut out = String::new();
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if protected[i] || !zh_is_any_punct(ch) {
+            out.push(ch);
+            continue;
+        }
+        if zh_is_pause_punct(ch) {
+            if is_zh_digit_protected_punct(chars, protected, i, ch) {
+                out.push(ch);
+            } else if zh_has_visible_text_before(chars, protected, i)
+                && zh_has_visible_text_after(chars, protected, i)
+            {
+                out.push(' ');
+            }
+        }
+    }
+    collapse_spaces_and_trim(&out)
+}
+
+fn zh_keep_only_line(
+    chars: &[char],
+    protected: &[bool],
+    allowed: &HashSet<char>,
+) -> String {
+    let mut out_chars: Vec<char> = Vec::with_capacity(chars.len());
+    let mut out_protected: Vec<bool> = Vec::with_capacity(protected.len());
+    for i in 0..chars.len() {
+        let ch = chars[i];
+        if protected[i] {
+            out_chars.push(ch);
+            out_protected.push(true);
+            continue;
+        }
+        if !zh_is_any_punct(ch) {
+            out_chars.push(ch);
+            out_protected.push(false);
+            continue;
+        }
+        if allowed.contains(&ch) {
+            out_chars.push(ch);
+            out_protected.push(false);
+            continue;
+        }
+        if is_zh_digit_protected_punct(chars, protected, i, ch) {
+            out_chars.push(ch);
+            out_protected.push(false);
+            continue;
+        }
+        if zh_is_pause_punct(ch)
+            && zh_has_visible_text_before(chars, protected, i)
+            && zh_has_visible_text_after(chars, protected, i)
+        {
+            out_chars.push(' ');
+            out_protected.push(false);
+        }
+    }
+    let (out_chars, out_protected) = collapse_zh_duplicate_punct(out_chars, out_protected);
+    let (out_chars, _) = strip_trailing_zh_comma(out_chars, out_protected);
+    let text: String = out_chars.into_iter().collect();
+    collapse_spaces_and_trim(&text)
+}
+
+/// 应用中文标点规则（逐行处理并保留换行符）。
+pub fn apply_zh_punctuation_rule(text: &str, rule: &ZhPunctuationRule) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let allowed = matches!(rule.mode, PunctuationMode::KeepOnly).then(|| zh_allowed_set(rule));
+    map_lines(text, |line| {
+        let (chars, protected) = line_chars_with_protection(line);
+        let (chars, protected) = zh_auto_normalize(chars, protected);
+        match rule.mode {
+            PunctuationMode::KeepAll => chars.into_iter().collect(),
+            PunctuationMode::StripAll => zh_strip_all_line(&chars, &protected),
+            PunctuationMode::KeepOnly => {
+                let allowed = allowed.as_ref().expect("keep_only allowed set");
+                zh_keep_only_line(&chars, &protected, allowed)
+            }
+        }
+    })
+}
+
+fn en_is_punctuation(ch: char) -> bool {
+    ch.is_ascii_punctuation()
+        || matches!(
+            ch,
+            '，' | '。'
+                | '、'
+                | '；'
+                | '：'
+                | '？'
+                | '！'
+                | '“'
+                | '”'
+                | '‘'
+                | '’'
+                | '《'
+                | '》'
+                | '〈'
+                | '〉'
+                | '（'
+                | '）'
+                | '【'
+                | '】'
+                | '「'
+                | '」'
+                | '『'
+                | '』'
+                | '—'
+                | '–'
+                | '…'
+                | '⋯'
+                | '·'
+                | '～'
+        )
+}
+
+fn en_prev_unprotected_char(
+    chars: &[char],
+    protected: &[bool],
+    index: usize,
+) -> Option<char> {
+    let mut j = index;
+    while j > 0 {
+        j -= 1;
+        if protected[j] {
+            continue;
+        }
+        return Some(chars[j]);
+    }
+    None
+}
+
+fn en_next_unprotected_char(
+    chars: &[char],
+    protected: &[bool],
+    index: usize,
+) -> Option<char> {
+    let mut j = index + 1;
+    while j < chars.len() {
+        if !protected[j] {
+            return Some(chars[j]);
+        }
+        j += 1;
+    }
+    None
+}
+
+fn en_is_contraction_apostrophe(
+    chars: &[char],
+    protected: &[bool],
+    i: usize,
+) -> bool {
+    let prev_alpha = i > 0 && !protected[i - 1] && chars[i - 1].is_alphabetic();
+    let next_alpha = i + 1 < chars.len() && !protected[i + 1] && chars[i + 1].is_alphabetic();
+    prev_alpha && next_alpha
+}
+
+fn en_match_separator_unit(chars: &[char], protected: &[bool], i: usize) -> Option<usize> {
+    let ch = chars[i];
+    if ch == '-' && i + 1 < chars.len() && !protected[i + 1] && chars[i + 1] == '-' {
+        let mut len = 2;
+        while i + len < chars.len() && !protected[i + len] && chars[i + len] == '-' {
+            len += 1;
+        }
+        return Some(len);
+    }
+    if ch == '.' && i + 1 < chars.len() && !protected[i + 1] && chars[i + 1] == '.' {
+        let mut len = 2;
+        while i + len < chars.len() && !protected[i + len] && chars[i + len] == '.' {
+            len += 1;
+        }
+        return Some(len);
+    }
+    if matches!(ch, '—' | '–' | '…') {
+        let mut len = 1;
+        while i + len < chars.len() && !protected[i + len] && chars[i + len] == ch {
+            len += 1;
+        }
+        return Some(len);
+    }
+    None
+}
+
+fn en_separator_flanked_by_alnum(
+    chars: &[char],
+    protected: &[bool],
+    start: usize,
+    end_exclusive: usize,
+) -> bool {
+    let prev = en_prev_unprotected_char(chars, protected, start);
+    let next = en_next_unprotected_char(chars, protected, end_exclusive.saturating_sub(1));
+    prev.is_some_and(|ch| ch.is_alphanumeric())
+        && next.is_some_and(|ch| ch.is_alphanumeric())
+}
+
+fn en_push_token(
+    out: &mut Vec<(char, bool)>,
+    ch: char,
+    protected: bool,
+    rule: &EnPunctuationRule,
+) {
+    if !protected
+        && rule.replace_separators_with_space
+        && matches!(ch, '!' | '?')
+    {
+        while let Some(&(prev, prev_protected)) = out.last() {
+            if !prev_protected && (prev == ' ' || prev == '\t') {
+                out.pop();
+            } else {
+                break;
+            }
+        }
+    }
+    out.push((ch, protected));
+}
+
+fn en_keep_all_line(
+    chars: &[char],
+    protected: &[bool],
+    rule: &EnPunctuationRule,
+) -> String {
+    let mut out: Vec<(char, bool)> = Vec::with_capacity(chars.len());
+    for i in 0..chars.len() {
+        en_push_token(&mut out, chars[i], protected[i], rule);
+    }
+    tokens_to_collapsed_string(out)
+}
+
+fn en_apply_strict_line(
+    chars: &[char],
+    protected: &[bool],
+    allowed: &HashSet<char>,
+    rule: &EnPunctuationRule,
+) -> String {
+    let mut out: Vec<(char, bool)> = Vec::with_capacity(chars.len());
+    let mut i = 0usize;
+    while i < chars.len() {
+        let ch = chars[i];
+        if protected[i] {
+            en_push_token(&mut out, ch, true, rule);
+            i += 1;
+            continue;
+        }
+        if ch.is_whitespace() {
+            en_push_token(&mut out, ch, false, rule);
+            i += 1;
+            continue;
+        }
+        if (ch == '\'' || ch == '’')
+            && rule.preserve_contraction_apostrophe
+            && en_is_contraction_apostrophe(chars, protected, i)
+        {
+            en_push_token(&mut out, ch, false, rule);
+            i += 1;
+            continue;
+        }
+        if allowed.contains(&ch) {
+            en_push_token(&mut out, ch, false, rule);
+            i += 1;
+            continue;
+        }
+        if is_en_digit_protected_punct(chars, protected, i, ch) {
+            en_push_token(&mut out, ch, false, rule);
+            i += 1;
+            continue;
+        }
+        if let Some(unit_len) = en_match_separator_unit(chars, protected, i) {
+            if rule.replace_separators_with_space
+                && en_separator_flanked_by_alnum(chars, protected, i, i + unit_len)
+            {
+                en_push_token(&mut out, ' ', false, rule);
+            }
+            i += unit_len;
+            continue;
+        }
+        if matches!(ch, ',' | ';' | ':') {
+            if rule.replace_separators_with_space
+                && en_separator_flanked_by_alnum(chars, protected, i, i + 1)
+            {
+                en_push_token(&mut out, ' ', false, rule);
+            }
+            i += 1;
+            continue;
+        }
+        if en_is_punctuation(ch) {
+            i += 1;
+            continue;
+        }
+        en_push_token(&mut out, ch, false, rule);
+        i += 1;
+    }
+    tokens_to_collapsed_string(out)
+}
+
+/// 应用英文标点规则（逐行处理并保留换行符）。
+pub fn apply_en_punctuation_rule(text: &str, rule: &EnPunctuationRule) -> String {
+    if text.is_empty() {
+        return String::new();
+    }
+    let allowed = match rule.mode {
+        PunctuationMode::KeepAll => None,
+        PunctuationMode::StripAll => Some(HashSet::new()),
+        PunctuationMode::KeepOnly => {
+            let mut set = HashSet::new();
+            if let Some(keep) = rule.keep_chars.as_deref() {
+                for ch in keep.chars() {
+                    set.insert(ch);
+                }
+            }
+            Some(set)
+        }
+    };
+    map_lines(text, |line| {
+        let (chars, protected) = line_chars_with_protection(line);
+        match rule.mode {
+            PunctuationMode::KeepAll => en_keep_all_line(&chars, &protected, rule),
+            PunctuationMode::StripAll | PunctuationMode::KeepOnly => {
+                let allowed = allowed.as_ref().expect("allowed set for strict mode");
+                en_apply_strict_line(&chars, &protected, allowed, rule)
+            }
+        }
+    })
+}
+
+// ============================================================================
 // 多版本双语字幕派生
 // ============================================================================
 
@@ -1876,11 +2563,14 @@ pub enum BilingualOrder {
 
 /// 单个派生版本配置。
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct BilingualVariantSpec {
+    #[serde(default)]
     pub id: String,
     pub format: BilingualFormat,
     #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default, alias = "contentMode")]
     pub mode: BilingualMode,
     #[serde(default)]
     pub bilingual_order: BilingualOrder,
@@ -1892,8 +2582,15 @@ pub struct BilingualVariantSpec {
     pub strip_filler_words: bool,
     #[serde(default)]
     pub style_preset: Option<String>,
+    /// ASS 转换选项补丁（camelCase 字段），可覆盖 `style_preset` 的对应字段。
     #[serde(default)]
-    pub ass_options: Option<SrtToAssOptions>,
+    pub ass_options: Option<serde_json::Value>,
+    #[serde(default)]
+    pub cleanup: Option<SubtitleCleanupRule>,
+    #[serde(default)]
+    pub zh_punctuation: Option<ZhPunctuationRule>,
+    #[serde(default)]
+    pub en_punctuation: Option<EnPunctuationRule>,
 }
 
 /// 派生输入：二选一提供双语 SRT，或显式配对原文/译文 SRT。
@@ -1913,6 +2610,8 @@ pub struct DeriveBilingualInput {
 pub struct DerivedSubtitleVariant {
     pub id: String,
     pub format: BilingualFormat,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_name: Option<String>,
     pub suggested_extension: String,
     pub content: String,
     pub cue_count: usize,
@@ -1935,6 +2634,10 @@ pub enum BilingualDeriveError {
     CueCountMismatch { original: usize, translated: usize },
     #[error("unknown ASS style preset: {0}")]
     UnknownStylePreset(String),
+    #[error("invalid assOptions: {0}")]
+    InvalidAssOptions(String),
+    #[error("duplicate variant id: {0}")]
+    DuplicateVariantId(String),
 }
 
 struct BilingualCue {
@@ -2022,21 +2725,129 @@ fn parse_bilingual_input(input: &DeriveBilingualInput) -> Result<Vec<BilingualCu
     Ok(out)
 }
 
+fn merge_variant_ass_options(
+    base: SrtToAssOptions,
+    patch: &serde_json::Value,
+) -> Result<SrtToAssOptions, BilingualDeriveError> {
+    if patch.is_null() {
+        return Ok(base);
+    }
+    let Some(overrides) = patch.as_object() else {
+        return Err(BilingualDeriveError::InvalidAssOptions(
+            "assOptions 必须是对象".to_string(),
+        ));
+    };
+    let merged_value = serde_json::to_value(&base)
+        .map_err(|error| BilingualDeriveError::InvalidAssOptions(format!("序列化基础选项失败：{error}")))?;
+    let mut merged = match merged_value {
+        serde_json::Value::Object(map) => map,
+        _ => {
+            return Err(BilingualDeriveError::InvalidAssOptions(
+                "基础选项序列化结果不是对象".to_string(),
+            ))
+        }
+    };
+    let valid_keys: std::collections::BTreeSet<String> = merged.keys().cloned().collect();
+    for (key, value) in overrides {
+        if !valid_keys.contains(key) {
+            return Err(BilingualDeriveError::InvalidAssOptions(format!(
+                "未知的 assOptions 字段：{key}"
+            )));
+        }
+        merged.insert(key.clone(), value.clone());
+    }
+    serde_json::from_value::<SrtToAssOptions>(serde_json::Value::Object(merged))
+        .map_err(|error| BilingualDeriveError::InvalidAssOptions(format!("assOptions 参数无效：{error}")))
+}
+
 fn resolve_variant_ass_options(
     variant: &BilingualVariantSpec,
     style_preset_lookup: Option<&dyn Fn(&str) -> Option<AssStylePreset>>,
 ) -> Result<SrtToAssOptions, BilingualDeriveError> {
-    if let Some(preset_id) = variant.style_preset.as_deref() {
-        let preset = style_preset_lookup
-            .and_then(|lookup| lookup(preset_id))
-            .or_else(|| find_ass_style_preset(preset_id).cloned())
-            .ok_or_else(|| BilingualDeriveError::UnknownStylePreset(preset_id.to_string()))?;
-        return Ok(preset.to_srt_to_ass_options());
+    let base = match variant.style_preset.as_deref() {
+        Some(preset_id) => {
+            let trimmed = preset_id.trim();
+            let found = (!trimmed.is_empty())
+                .then(|| {
+                    style_preset_lookup
+                        .and_then(|lookup| lookup(trimmed))
+                        .or_else(|| find_ass_style_preset(trimmed).cloned())
+                })
+                .flatten();
+            match found {
+                Some(preset) => preset.to_srt_to_ass_options(),
+                None if trimmed.eq_ignore_ascii_case("custom") => SrtToAssOptions::default(),
+                None => {
+                    return Err(BilingualDeriveError::UnknownStylePreset(
+                        preset_id.to_string(),
+                    ))
+                }
+            }
+        }
+        None => SrtToAssOptions::default(),
+    };
+    match &variant.ass_options {
+        Some(patch) => merge_variant_ass_options(base, patch),
+        None => Ok(base),
     }
-    if let Some(options) = &variant.ass_options {
-        return Ok(options.clone());
+}
+
+fn format_id_slug(format: BilingualFormat) -> &'static str {
+    match format {
+        BilingualFormat::Srt => "srt",
+        BilingualFormat::Ass => "ass",
     }
-    Ok(SrtToAssOptions::default())
+}
+
+fn mode_id_slug(mode: BilingualMode) -> &'static str {
+    match mode {
+        BilingualMode::TargetOnly => "target_only",
+        BilingualMode::OriginalOnly => "original_only",
+        BilingualMode::Bilingual => "bilingual",
+    }
+}
+
+fn resolve_derived_variant_id(
+    variant: &BilingualVariantSpec,
+    index: usize,
+    reserved_ids: &HashSet<String>,
+    used_ids: &mut HashSet<String>,
+) -> String {
+    if !variant.id.trim().is_empty() {
+        let id = variant.id.clone();
+        used_ids.insert(id.clone());
+        return id;
+    }
+    let file_stem = variant
+        .file_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(|name| {
+            let base = name.rsplit(['/', '\\']).next().unwrap_or(name);
+            match base.rfind('.') {
+                Some(dot) if dot > 0 => &base[..dot],
+                _ => base,
+            }
+        })
+        .filter(|stem| !stem.is_empty());
+    let base = match file_stem {
+        Some(stem) => stem.to_string(),
+        None => format!(
+            "{}_{}_{}",
+            format_id_slug(variant.format),
+            mode_id_slug(variant.mode),
+            index
+        ),
+    };
+    let mut candidate = base.clone();
+    let mut suffix = 2usize;
+    while reserved_ids.contains(&candidate) || used_ids.contains(&candidate) {
+        candidate = format!("{base}_{suffix}");
+        suffix += 1;
+    }
+    used_ids.insert(candidate.clone());
+    candidate
 }
 
 /// 根据输入双语字幕按多个版本配置派生 SRT / ASS 输出。
@@ -2050,32 +2861,81 @@ pub fn derive_bilingual_subtitles(
     let cues = parse_bilingual_input(input)?;
     let cue_count = cues.len();
     let mut derived = Vec::with_capacity(variants.len());
-
+    let mut reserved_ids: HashSet<String> = HashSet::new();
     for variant in variants {
+        if !variant.id.trim().is_empty() {
+            let explicit = variant.id.clone();
+            if !reserved_ids.insert(explicit.clone()) {
+                return Err(BilingualDeriveError::DuplicateVariantId(explicit));
+            }
+        }
+    }
+    let mut used_ids: HashSet<String> = HashSet::new();
+
+    for (variant_index, variant) in variants.iter().enumerate() {
+        let variant_id =
+            resolve_derived_variant_id(variant, variant_index, &reserved_ids, &mut used_ids);
+        let collapse_lines = match variant.mode {
+            BilingualMode::Bilingual => true,
+            BilingualMode::TargetOnly | BilingualMode::OriginalOnly => variant
+                .cleanup
+                .as_ref()
+                .map(|cleanup| cleanup.collapse_lines)
+                .unwrap_or(true),
+        };
         let mut srt_cues: Vec<SrtCue> = Vec::with_capacity(cues.len());
         for cue in &cues {
             let mut target = cue.target.clone();
-            if variant.normalize_punctuation {
-                target = normalize_translated_ellipsis(&target, &cue.original);
-                target = normalize_chinese_punctuation(&target, &cue.original);
+            let mut original = cue.original.clone();
+
+            if let Some(cleanup) = &variant.cleanup {
+                target = apply_subtitle_cleanup(&target, cleanup);
+                original = apply_subtitle_cleanup(&original, cleanup);
             }
-            if variant.strip_filler_words {
-                let cleaned = apply_conservative_filler_cleanup(&target);
-                if !cleaned.trim().is_empty() || target.trim().is_empty() {
-                    target = cleaned;
+
+            if let Some(rule) = &variant.zh_punctuation {
+                target = apply_zh_punctuation_rule(&target, rule);
+                if variant.strip_filler_words {
+                    let cleaned = apply_conservative_filler_cleanup(&target);
+                    if !cleaned.trim().is_empty() || target.trim().is_empty() {
+                        target = cleaned;
+                    }
                 }
-            }
-            if variant.strip_chinese_punctuation {
-                let stripped = strip_chinese_punctuation_for_bilingual(&target);
-                if !stripped.trim().is_empty() || target.trim().is_empty() {
-                    target = stripped;
+            } else {
+                if variant.normalize_punctuation {
+                    target = normalize_translated_ellipsis(&target, &cue.original);
+                    target = normalize_chinese_punctuation(&target, &cue.original);
+                }
+                if variant.strip_filler_words {
+                    let cleaned = apply_conservative_filler_cleanup(&target);
+                    if !cleaned.trim().is_empty() || target.trim().is_empty() {
+                        target = cleaned;
+                    }
+                }
+                if variant.strip_chinese_punctuation {
+                    let stripped = strip_chinese_punctuation_for_bilingual(&target);
+                    if !stripped.trim().is_empty() || target.trim().is_empty() {
+                        target = stripped;
+                    }
                 }
             }
 
-            let target_line = collapse_to_single_line(&target);
-            let original_line = collapse_to_single_line(&cue.original);
-            let target_has = !target_line.is_empty();
-            let original_has = !original_line.is_empty();
+            if let Some(rule) = &variant.en_punctuation {
+                original = apply_en_punctuation_rule(&original, rule);
+            }
+
+            let target_line = if collapse_lines {
+                collapse_to_single_line(&target)
+            } else {
+                target
+            };
+            let original_line = if collapse_lines {
+                collapse_to_single_line(&original)
+            } else {
+                original
+            };
+            let target_has = !target_line.trim().is_empty();
+            let original_has = !original_line.trim().is_empty();
 
             let body = match variant.mode {
                 BilingualMode::TargetOnly => {
@@ -2128,8 +2988,9 @@ pub fn derive_bilingual_subtitles(
         .to_string();
 
         derived.push(DerivedSubtitleVariant {
-            id: variant.id.clone(),
+            id: variant_id,
             format: variant.format,
+            file_name: variant.file_name.clone(),
             suggested_extension,
             content,
             cue_count: output_cue_count,
@@ -2726,6 +3587,10 @@ Let's go...
                 strip_filler_words: false,
                 style_preset: None,
                 ass_options: None,
+                file_name: None,
+                cleanup: None,
+                zh_punctuation: None,
+                en_punctuation: None,
             },
             BilingualVariantSpec {
                 id: "bilingual-no-punct-ass".to_string(),
@@ -2737,6 +3602,10 @@ Let's go...
                 strip_filler_words: true,
                 style_preset: Some("box".to_string()),
                 ass_options: None,
+                file_name: None,
+                cleanup: None,
+                zh_punctuation: None,
+                en_punctuation: None,
             },
             BilingualVariantSpec {
                 id: "bilingual-default-ass".to_string(),
@@ -2748,6 +3617,10 @@ Let's go...
                 strip_filler_words: false,
                 style_preset: Some("default".to_string()),
                 ass_options: None,
+                file_name: None,
+                cleanup: None,
+                zh_punctuation: None,
+                en_punctuation: None,
             },
         ];
 
@@ -2777,8 +3650,9 @@ Let's go...
         assert!(ass_box.content.contains("走吧"), "{}", ass_box.content);
         assert!(ass_box.content.contains("额 走吧") == false, "{}", ass_box.content);
         assert!(ass_box.content.contains("Hello? Really!"), "{}", ass_box.content);
-        // 双语条应拆分为 Default（中文）+ Secondary（外语）两条对话。
-        assert_eq!(ass_box.content.matches("Dialogue: 0,").count(), 4, "{}", ass_box.content);
+        // 双语条应拆分为 Default（中文，Layer 1）+ Secondary（外语，Layer 0）两条对话。
+        assert_eq!(ass_box.content.matches("Dialogue: 1,").count(), 2, "{}", ass_box.content);
+        assert_eq!(ass_box.content.matches("Dialogue: 0,").count(), 2, "{}", ass_box.content);
 
         let ass_default = &result.variants[2];
         assert_eq!(ass_default.id, "bilingual-default-ass");
@@ -2815,6 +3689,10 @@ Let's go...
             strip_filler_words: false,
             style_preset: None,
             ass_options: None,
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
         }];
         let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
         assert_eq!(result.cue_count, 1);
@@ -2864,6 +3742,10 @@ Let's go...
             strip_filler_words: false,
             style_preset: Some("custom".to_string()),
             ass_options: None,
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
         }];
         let result = derive_bilingual_subtitles(&input, &variants, Some(&lookup)).unwrap();
         assert!(result.variants[0].content.contains("PlayResX: 1280"));
@@ -2879,10 +3761,153 @@ Let's go...
             strip_filler_words: false,
             style_preset: Some("does-not-exist".to_string()),
             ass_options: None,
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
         }];
         assert!(matches!(
             derive_bilingual_subtitles(&input, &unknown, None),
             Err(BilingualDeriveError::UnknownStylePreset(_))
+        ));
+    }
+
+    #[test]
+    fn derive_merges_style_preset_and_ass_options_patch() {
+        let input = DeriveBilingualInput {
+            bilingual_srt: Some(simple_srt(&[
+                ("00:00:01,000 --> 00:00:02,000", "中文\nEnglish line"),
+            ])),
+            original_srt: None,
+            translated_srt: None,
+        };
+        let variants = vec![BilingualVariantSpec {
+            id: "merged-ass".to_string(),
+            format: BilingualFormat::Ass,
+            mode: BilingualMode::Bilingual,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: false,
+            strip_filler_words: false,
+            style_preset: Some("default".to_string()),
+            ass_options: Some(serde_json::json!({
+                "primaryMarginV": 88,
+                "secondaryMarginV": 24,
+                "secondaryOutline": 5.5,
+                "secondaryShadow": 3.0,
+                "autoFitLongLine": true
+            })),
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
+        }];
+        let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
+        let content = &result.variants[0].content;
+        assert!(content.contains("Style: Default,Noto Sans SC,20,"), "{content}");
+        assert!(content.contains("Style: Secondary,Roboto,15,"), "{content}");
+
+        let default_line = content
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .unwrap();
+        let default_cols: Vec<&str> = default_line.split(',').collect();
+        assert_eq!(default_cols[21], "88");
+        let secondary_line = content
+            .lines()
+            .find(|line| line.starts_with("Style: Secondary,"))
+            .unwrap();
+        let secondary_cols: Vec<&str> = secondary_line.split(',').collect();
+        assert_eq!(secondary_cols[16], "5.5");
+        assert_eq!(secondary_cols[17], "3");
+        assert_eq!(secondary_cols[21], "24");
+
+        // stylePreset "custom" 无自定义预设时回退默认选项，并叠加 assOptions。
+        let custom_variants = vec![BilingualVariantSpec {
+            id: "custom-ass".to_string(),
+            format: BilingualFormat::Ass,
+            mode: BilingualMode::Bilingual,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: false,
+            strip_filler_words: false,
+            style_preset: Some("CUSTOM".to_string()),
+            ass_options: Some(serde_json::json!({
+                "playResX": 1280,
+                "primaryMarginV": 77
+            })),
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
+        }];
+        let custom_result =
+            derive_bilingual_subtitles(&input, &custom_variants, None).unwrap();
+        let custom_content = &custom_result.variants[0].content;
+        assert!(custom_content.contains("PlayResX: 1280"), "{custom_content}");
+        let custom_default = custom_content
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .unwrap();
+        assert_eq!(custom_default.split(',').nth(21), Some("77"));
+
+        // 反序列化 JSON 时允许部分 assOptions 字段。
+        let parsed: Vec<BilingualVariantSpec> = serde_json::from_value(serde_json::json!([
+            {
+                "id": "parsed-ass",
+                "format": "ass",
+                "stylePreset": "default",
+                "assOptions": { "secondaryMarginV": 30 }
+            }
+        ]))
+        .unwrap();
+        assert_eq!(parsed[0].style_preset.as_deref(), Some("default"));
+        let parsed_result = derive_bilingual_subtitles(&input, &parsed, None).unwrap();
+        let parsed_secondary = parsed_result.variants[0]
+            .content
+            .lines()
+            .find(|line| line.starts_with("Style: Secondary,"))
+            .unwrap();
+        assert_eq!(parsed_secondary.split(',').nth(21), Some("30"));
+
+        // 非法类型或未知字段需明确失败。
+        let bad_type = vec![BilingualVariantSpec {
+            id: "bad".to_string(),
+            format: BilingualFormat::Ass,
+            mode: BilingualMode::TargetOnly,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: false,
+            strip_filler_words: false,
+            style_preset: Some("default".to_string()),
+            ass_options: Some(serde_json::json!("not-an-object")),
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
+        }];
+        assert!(matches!(
+            derive_bilingual_subtitles(&input, &bad_type, None),
+            Err(BilingualDeriveError::InvalidAssOptions(_))
+        ));
+        let unknown_key = vec![BilingualVariantSpec {
+            id: "bad-key".to_string(),
+            format: BilingualFormat::Ass,
+            mode: BilingualMode::TargetOnly,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: false,
+            strip_filler_words: false,
+            style_preset: Some("default".to_string()),
+            ass_options: Some(serde_json::json!({"notARealField": 1})),
+            file_name: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
+        }];
+        assert!(matches!(
+            derive_bilingual_subtitles(&input, &unknown_key, None),
+            Err(BilingualDeriveError::InvalidAssOptions(_))
         ));
     }
 
@@ -3031,6 +4056,436 @@ Let's go...
         assert_eq!(
             apply_conservative_filler_cleanup("啊 啊 我觉得他走了"),
             "我觉得他走了"
+        );
+    }
+
+    // ------------------------------------------------------------------
+    // 5) 统一字幕清理与中英文标点规则引擎
+    // ------------------------------------------------------------------
+
+    #[test]
+    fn zh_punctuation_keep_all_normalizes_and_collapses_duplicates() {
+        let rule = ZhPunctuationRule {
+            mode: PunctuationMode::KeepAll,
+            keep_chars: None,
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("你好,世界?!", &rule),
+            "你好，世界？！"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好，，世界？？真的！！", &rule),
+            "你好，世界？真的！"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("等等……我来了。。", &rule),
+            "等等……我来了。"
+        );
+        assert_eq!(apply_zh_punctuation_rule("你好，", &rule), "你好");
+        assert_eq!(
+            apply_zh_punctuation_rule("价格 1,000 元, 时间 12:30", &rule),
+            "价格 1,000 元， 时间 12:30"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("第一行，\n第二行", &rule),
+            "第一行\n第二行"
+        );
+    }
+
+    #[test]
+    fn zh_punctuation_strip_all_replaces_pauses_and_protects_numbers() {
+        let rule = ZhPunctuationRule {
+            mode: PunctuationMode::StripAll,
+            keep_chars: None,
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("你好，世界。真的吗？太好了！", &rule),
+            "你好 世界 真的吗太好了"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好,世界;再见:好的", &rule),
+            "你好 世界 再见 好的"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("圆周率 3.14，时间 12:30，数字 1,000", &rule),
+            "圆周率 3.14 时间 12:30 数字 1,000"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("《书名》“引号”（注释）【标签】", &rule),
+            "书名引号注释标签"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好。\n世界，再见", &rule),
+            "你好\n世界 再见"
+        );
+    }
+
+    #[test]
+    fn zh_punctuation_keep_only_supports_full_and_half_width_keep_chars() {
+        let full = ZhPunctuationRule {
+            mode: PunctuationMode::KeepOnly,
+            keep_chars: Some("，？！".to_string()),
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("你好，世界？！", &full),
+            "你好，世界？！"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好。世界《书》", &full),
+            "你好 世界书"
+        );
+        assert_eq!(apply_zh_punctuation_rule("你好，", &full), "你好");
+        let protected_only = ZhPunctuationRule {
+            mode: PunctuationMode::KeepOnly,
+            keep_chars: Some("？！".to_string()),
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("3.14，12:30，1,000", &protected_only),
+            "3.14 12:30 1,000"
+        );
+
+        let half = ZhPunctuationRule {
+            mode: PunctuationMode::KeepOnly,
+            keep_chars: Some(",?!".to_string()),
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("你好,世界?!", &half),
+            "你好，世界？！"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好,世界,,真的??", &half),
+            "你好，世界，真的？"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("你好,世界", &half),
+            "你好，世界"
+        );
+    }
+
+    #[test]
+    fn en_punctuation_keep_all_strip_all_and_keep_only() {
+        let keep_all = EnPunctuationRule::default();
+        assert_eq!(
+            apply_en_punctuation_rule("What ?  Really !", &keep_all),
+            "What? Really!"
+        );
+        assert_eq!(
+            apply_en_punctuation_rule("don't  stop", &keep_all),
+            "don't stop"
+        );
+
+        let strip_all = EnPunctuationRule {
+            mode: PunctuationMode::StripAll,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_en_punctuation_rule("Hello, world!", &strip_all),
+            "Hello world"
+        );
+        assert_eq!(
+            apply_en_punctuation_rule("don't ask, I'm sure", &strip_all),
+            "don't ask I'm sure"
+        );
+        assert_eq!(
+            apply_en_punctuation_rule("wait--what", &strip_all),
+            "wait what"
+        );
+        assert_eq!(apply_en_punctuation_rule("a,b", &strip_all), "a b");
+        assert_eq!(
+            apply_en_punctuation_rule("no...way", &strip_all),
+            "no way"
+        );
+        assert_eq!(apply_en_punctuation_rule("'hello'", &strip_all), "hello");
+        assert_eq!(
+            apply_en_punctuation_rule("3.14 at 12:30 costs 1,000", &strip_all),
+            "3.14 at 12:30 costs 1,000"
+        );
+        assert_eq!(
+            apply_en_punctuation_rule("Hello! Really?\nNext, line", &strip_all),
+            "Hello Really\nNext line"
+        );
+
+        let keep_only = EnPunctuationRule {
+            mode: PunctuationMode::KeepOnly,
+            keep_chars: Some("!?".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_en_punctuation_rule("Hello ! Really ?", &keep_only),
+            "Hello! Really?"
+        );
+        assert_eq!(
+            apply_en_punctuation_rule("don't,stop! now;go?", &keep_only),
+            "don't stop! now go?"
+        );
+
+        let no_preserve = EnPunctuationRule {
+            mode: PunctuationMode::StripAll,
+            preserve_contraction_apostrophe: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_en_punctuation_rule("don't", &no_preserve),
+            "dont"
+        );
+
+        let no_space = EnPunctuationRule {
+            mode: PunctuationMode::StripAll,
+            replace_separators_with_space: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_en_punctuation_rule("wait--what a,b", &no_space),
+            "waitwhat ab"
+        );
+        let keep_all_no_space = EnPunctuationRule {
+            mode: PunctuationMode::KeepAll,
+            replace_separators_with_space: false,
+            ..Default::default()
+        };
+        assert_eq!(
+            apply_en_punctuation_rule("What ?  yes", &keep_all_no_space),
+            "What ? yes"
+        );
+    }
+
+    #[test]
+    fn cleanup_strips_html_ass_and_collapses_lines() {
+        let html = SubtitleCleanupRule {
+            strip_html_tags: true,
+            strip_ass_tags: false,
+            collapse_lines: false,
+        };
+        assert_eq!(
+            apply_subtitle_cleanup("<i>Hi</i> <b>there</b>", &html),
+            "Hi there"
+        );
+        assert_eq!(
+            apply_subtitle_cleanup("<font color=\"red\">x</font>", &html),
+            "x"
+        );
+        assert_eq!(apply_subtitle_cleanup("a < b", &html), "a < b");
+        assert_eq!(
+            apply_subtitle_cleanup("<s>old</s><u>new</u><br/>next", &html),
+            "oldnewnext"
+        );
+
+        let ass = SubtitleCleanupRule {
+            strip_html_tags: false,
+            strip_ass_tags: true,
+            collapse_lines: false,
+        };
+        assert_eq!(
+            apply_subtitle_cleanup("{\\an8}Text {\\i1}tail", &ass),
+            "Text tail"
+        );
+        assert_eq!(
+            apply_subtitle_cleanup("{\\pos(100,200)}x", &ass),
+            "x"
+        );
+
+        let collapse = SubtitleCleanupRule {
+            strip_html_tags: false,
+            strip_ass_tags: false,
+            collapse_lines: true,
+        };
+        assert_eq!(
+            apply_subtitle_cleanup("第一行\n第二行", &collapse),
+            "第一行 第二行"
+        );
+        assert_eq!(
+            apply_subtitle_cleanup("line one\r\n  line two ", &collapse),
+            "line one line two"
+        );
+
+        let zh_strip = ZhPunctuationRule {
+            mode: PunctuationMode::StripAll,
+            keep_chars: None,
+        };
+        assert_eq!(
+            apply_zh_punctuation_rule("<i>你好</i>，世界", &zh_strip),
+            "<i>你好</i> 世界"
+        );
+        assert_eq!(
+            apply_zh_punctuation_rule("{\\an8}你好，世界", &zh_strip),
+            "{\\an8}你好 世界"
+        );
+    }
+
+    #[test]
+    fn derive_cleanup_and_punctuation_rules_end_to_end() {
+        let input = DeriveBilingualInput {
+            bilingual_srt: Some(simple_srt(&[(
+                "00:00:01,000 --> 00:00:02,000",
+                "{\\an8}<i>你好，</i>\n<i>世界！</i>\n<i>Hello,</i>\n<i>world!</i>",
+            )])),
+            ..Default::default()
+        };
+        let variants = vec![
+            BilingualVariantSpec {
+                id: "collapsed".to_string(),
+                format: BilingualFormat::Srt,
+                file_name: Some("collapsed.srt".to_string()),
+                mode: BilingualMode::Bilingual,
+                bilingual_order: BilingualOrder::TargetFirst,
+                strip_chinese_punctuation: false,
+                normalize_punctuation: false,
+                strip_filler_words: false,
+                style_preset: None,
+                ass_options: None,
+                cleanup: Some(SubtitleCleanupRule {
+                    strip_html_tags: true,
+                    strip_ass_tags: true,
+                    collapse_lines: true,
+                }),
+                zh_punctuation: Some(ZhPunctuationRule {
+                    mode: PunctuationMode::KeepAll,
+                    keep_chars: None,
+                }),
+                en_punctuation: Some(EnPunctuationRule {
+                    mode: PunctuationMode::KeepOnly,
+                    keep_chars: Some("!?".to_string()),
+                    ..Default::default()
+                }),
+            },
+            BilingualVariantSpec {
+                id: "preserved".to_string(),
+                format: BilingualFormat::Srt,
+                file_name: None,
+                mode: BilingualMode::TargetOnly,
+                bilingual_order: BilingualOrder::TargetFirst,
+                strip_chinese_punctuation: false,
+                normalize_punctuation: false,
+                strip_filler_words: false,
+                style_preset: None,
+                ass_options: None,
+                cleanup: Some(SubtitleCleanupRule {
+                    strip_html_tags: true,
+                    strip_ass_tags: true,
+                    collapse_lines: false,
+                }),
+                zh_punctuation: Some(ZhPunctuationRule {
+                    mode: PunctuationMode::KeepAll,
+                    keep_chars: None,
+                }),
+                en_punctuation: None,
+            },
+        ];
+        let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
+        assert_eq!(result.variants[0].file_name.as_deref(), Some("collapsed.srt"));
+        let collapsed_content = &result.variants[0].content;
+        assert!(
+            collapsed_content.contains("你好， 世界！\nHello world!"),
+            "{collapsed_content}"
+        );
+        let preserved_content = &result.variants[1].content;
+        assert!(
+            preserved_content.contains("你好\n世界！"),
+            "{preserved_content}"
+        );
+    }
+
+    fn first_srt_cue_text(content: &str) -> String {
+        let block = content.split("\n\n").next().unwrap_or("");
+        block.lines().skip(2).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn derive_bilingual_always_collapses_languages_while_monolingual_respects_flag() {
+        let input = DeriveBilingualInput {
+            bilingual_srt: None,
+            original_srt: Some(simple_srt(&[(
+                "00:00:01,000 --> 00:00:02,000",
+                "line one\nline two",
+            )])),
+            translated_srt: Some(simple_srt(&[(
+                "00:00:01,000 --> 00:00:02,000",
+                "第一行\n第二行",
+            )])),
+        };
+        let cleanup = SubtitleCleanupRule {
+            strip_html_tags: false,
+            strip_ass_tags: false,
+            collapse_lines: false,
+        };
+        let make_variant = |id: &str, mode: BilingualMode| BilingualVariantSpec {
+            id: id.to_string(),
+            format: BilingualFormat::Srt,
+            file_name: None,
+            mode,
+            bilingual_order: BilingualOrder::TargetFirst,
+            strip_chinese_punctuation: false,
+            normalize_punctuation: false,
+            strip_filler_words: false,
+            style_preset: None,
+            ass_options: None,
+            cleanup: Some(cleanup.clone()),
+            zh_punctuation: None,
+            en_punctuation: None,
+        };
+        let variants = vec![
+            make_variant("bi", BilingualMode::Bilingual),
+            make_variant("zh", BilingualMode::TargetOnly),
+        ];
+        let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
+        let bilingual_text = first_srt_cue_text(&result.variants[0].content);
+        assert_eq!(bilingual_text, "第一行 第二行\nline one line two");
+        assert_eq!(bilingual_text.lines().count(), 2);
+        let monolingual_text = first_srt_cue_text(&result.variants[1].content);
+        assert_eq!(monolingual_text, "第一行\n第二行");
+    }
+
+    #[test]
+    fn derive_ids_auto_generation_avoids_reserved_explicit_ids() {
+        let input = DeriveBilingualInput {
+            bilingual_srt: Some(simple_srt(&[(
+                "00:00:01,000 --> 00:00:02,000",
+                "你好\nHello",
+            )])),
+            ..Default::default()
+        };
+        let variants: Vec<BilingualVariantSpec> = serde_json::from_value(serde_json::json!([
+            {"format": "srt", "mode": "bilingual"},
+            {"id": "srt_bilingual_0", "format": "srt", "mode": "bilingual"}
+        ]))
+        .unwrap();
+        let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
+        assert_eq!(result.variants[1].id, "srt_bilingual_0");
+        assert_eq!(result.variants[0].id, "srt_bilingual_0_2");
+        assert_ne!(result.variants[0].id, result.variants[1].id);
+
+        let variants: Vec<BilingualVariantSpec> = serde_json::from_value(serde_json::json!([
+            {"fileName": "movie.srt", "format": "srt"},
+            {"id": "movie", "format": "srt"},
+            {"id": "movie_2", "format": "srt"}
+        ]))
+        .unwrap();
+        let result = derive_bilingual_subtitles(&input, &variants, None).unwrap();
+        assert_eq!(result.variants[0].id, "movie_3");
+        assert_eq!(result.variants[1].id, "movie");
+        assert_eq!(result.variants[2].id, "movie_2");
+        let unique: HashSet<&str> = result.variants.iter().map(|v| v.id.as_str()).collect();
+        assert_eq!(unique.len(), 3);
+    }
+
+    #[test]
+    fn derive_rejects_duplicate_explicit_variant_ids() {
+        let input = DeriveBilingualInput {
+            bilingual_srt: Some(simple_srt(&[(
+                "00:00:01,000 --> 00:00:02,000",
+                "你好\nHello",
+            )])),
+            ..Default::default()
+        };
+        let variants: Vec<BilingualVariantSpec> = serde_json::from_value(serde_json::json!([
+            {"id": "dup", "format": "srt"},
+            {"id": "dup", "format": "ass"}
+        ]))
+        .unwrap();
+        let error = derive_bilingual_subtitles(&input, &variants, None).unwrap_err();
+        assert!(
+            matches!(error, BilingualDeriveError::DuplicateVariantId(ref id) if id == "dup"),
+            "unexpected error: {error}"
         );
     }
 }

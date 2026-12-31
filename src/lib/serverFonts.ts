@@ -3,7 +3,7 @@ import path from 'node:path';
 
 export type ServerFontSource = 'builtin' | 'custom';
 export type ServerFontLangGroup = 'zh' | 'other';
-export type ServerFontFormat = 'ttf' | 'otf' | 'woff2' | 'woff';
+export type ServerFontFormat = 'ttf' | 'otf' | 'ttc' | 'woff2' | 'woff';
 
 export interface ServerFontItem {
   source: ServerFontSource;
@@ -58,6 +58,7 @@ export class FontFileError extends Error {
 const ALLOWED_EXTENSIONS: Record<string, ServerFontFormat> = {
   '.ttf': 'ttf',
   '.otf': 'otf',
+  '.ttc': 'ttc',
   '.woff2': 'woff2',
   '.woff': 'woff',
 };
@@ -65,6 +66,7 @@ const ALLOWED_EXTENSIONS: Record<string, ServerFontFormat> = {
 const CONTENT_TYPES: Record<ServerFontFormat, string> = {
   ttf: 'font/ttf',
   otf: 'font/otf',
+  ttc: 'font/collection',
   woff2: 'font/woff2',
   woff: 'font/woff',
 };
@@ -131,7 +133,7 @@ function fallbackFamilyFromFileName(fileName: string): string {
 }
 
 const ZH_FONT_PATTERN =
-  /(noto\s*sans\s*(sc|tc|hk|cjk)|noto\s*serif\s*(sc|tc|hk|cjk)|source\s*han|sarasa|wenquanyi|wqy|droid\s*sans\s*fallback|microsoft\s*yahei|pingfang|simhei|simsun|fangsong|kaiti|heiti|songti|arial\s*unicode|思源|黑体|宋体|楷体|圆体|仿宋|雅黑|中文|chinese|cjk)/i;
+  /(harmonyos\s*sans\s*sc|harmonyos|source\s*han|noto\s*sans\s*(sc|tc|hk|cjk)|noto\s*serif\s*(sc|tc|hk|cjk)|pingfang|hiragino|microsoft\s*yahei|simhei|simsun|kaiti|fangsong|lxgw|wenquanyi|wqy|alibaba|misans|oppo\s*sans|vivo\s*sans|siyuan|fangzheng|hanyi|fzlth|hyqihei|sarasa|droid\s*sans\s*fallback|heiti|songti|arial\s*unicode|思源|鸿蒙|方正|汉仪|霞鹜|黑体|宋体|楷体|圆体|仿宋|雅黑|微软雅黑|中文|chinese|cjk)/i;
 
 export function inferLangGroup(family: string, fileName = ''): ServerFontLangGroup {
   return ZH_FONT_PATTERN.test(`${family} ${fileName}`) ? 'zh' : 'other';
@@ -540,7 +542,7 @@ export async function resolveSafeFontFile(
   }
   const format = formatFromFileName(fileName);
   if (!format) {
-    throw new FontFileError(400, 'INVALID_FORMAT', '仅允许 ttf/otf/woff2/woff 字体文件');
+    throw new FontFileError(400, 'INVALID_FORMAT', '仅允许 ttf/otf/ttc/woff2/woff 字体文件');
   }
 
   const dirs = resolveDirs(options);

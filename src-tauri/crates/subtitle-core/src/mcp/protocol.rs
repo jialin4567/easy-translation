@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::fs::{File, Metadata};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant as StdInstant};
 
@@ -28,8 +28,15 @@ use crate::pgs::normalize::{
 };
 use crate::pgs::types::{PgsEngineId, PgsFps, PgsJobInput, PgsResolution};
 use crate::pgs::{PgsCancelResult, SupReadResult};
+use crate::presets::{
+    find_ass_style_preset, is_builtin_ass_style_preset_id, is_builtin_ass_style_preset_name,
+    AssLineStyle, AssStylePreset,
+};
 use crate::subtitle::{clean_srt, srt_to_ass, CleanSrtOptions, SrtToAssOptions};
-use crate::vault::VaultScope;
+use crate::vault::{
+    AppPresetsStore, AuthorizedVaultError, CustomStylePreset, PresetsSyncState, VaultError,
+    VaultScope,
+};
 use crate::subtitle_ops::{
     adjust_srt_timeline, derive_bilingual_subtitles, validate_srt_timeline, AdjustTimelineOptions,
     BilingualFormat, BilingualMode, BilingualOrder, BilingualVariantSpec, DeriveBilingualInput,
@@ -749,6 +756,8 @@ pub(crate) struct DispatchControl {
     #[cfg(test)]
     pub(crate) blocking_permits_wait_hook: Option<Arc<Notify>>,
     #[cfg(test)]
+    pub(crate) before_admit_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    #[cfg(test)]
     pub(crate) before_commit_lock_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     #[cfg(test)]
     pub(crate) after_export_publish_hook: Option<Arc<dyn Fn(&Path) + Send + Sync>>,
@@ -775,6 +784,8 @@ impl DispatchControl {
             protocol_version: McpProtocolVersion::V2025_03_26,
             #[cfg(test)]
             blocking_permits_wait_hook: None,
+            #[cfg(test)]
+            before_admit_hook: None,
             #[cfg(test)]
             before_commit_lock_hook: None,
             #[cfg(test)]
@@ -833,6 +844,8 @@ impl DispatchControl {
             protocol_version,
             #[cfg(test)]
             blocking_permits_wait_hook: None,
+            #[cfg(test)]
+            before_admit_hook: None,
             #[cfg(test)]
             before_commit_lock_hook: None,
             #[cfg(test)]
@@ -929,6 +942,10 @@ impl DispatchControl {
         commit_gate: Option<&'a CommitGate>,
     ) -> Result<Option<CommitGuard<'a>>, SideEffectReject> {
         let requirements = required.into_requirements();
+        #[cfg(test)]
+        if let Some(hook) = &self.before_admit_hook {
+            hook();
+        }
         if let Some(gate) = &self.auth_gate {
             return gate.try_admit_side_effect(
                 self.fixed_generation,
@@ -1083,6 +1100,208 @@ impl RpcError {
     }
 }
 
+/// `SrtToAssOptions` 对应的 JSON Schema properties（字段与类型严格对齐 Rust 结构体）。
+fn srt_to_ass_options_schema_properties() -> Value {
+    json!({
+        "title": {
+            "type": ["string", "null"],
+            "description": "ASS 标题"
+        },
+        "playResX": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "画布宽度 PlayResX"
+        },
+        "playResY": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "画布高度 PlayResY"
+        },
+        "primaryFont": {
+            "type": "string",
+            "description": "主样式（Default）字体"
+        },
+        "primaryFontSize": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "主样式（Default）字号"
+        },
+        "primaryScaleX": {
+            "type": "number",
+            "minimum": 20,
+            "maximum": 300,
+            "description": "主样式（Default）水平缩放 ScaleX（20..=300，默认 100）"
+        },
+        "secondaryFont": {
+            "type": ["string", "null"],
+            "description": "次要样式（Secondary）字体"
+        },
+        "secondaryFontSize": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "次要样式（Secondary）字号"
+        },
+        "secondaryScaleX": {
+            "type": ["number", "null"],
+            "minimum": 20,
+            "maximum": 300,
+            "description": "次要样式（Secondary）水平缩放 ScaleX（缺省复用 primaryScaleX）"
+        },
+        "primaryColor": {
+            "type": "string",
+            "description": "主样式主色（&HAABBGGRR 或 #RRGGBB）"
+        },
+        "secondaryColor": {
+            "type": ["string", "null"],
+            "description": "次要样式主色"
+        },
+        "outlineColor": {
+            "type": "string",
+            "description": "主样式描边颜色"
+        },
+        "secondaryOutlineColor": {
+            "type": ["string", "null"],
+            "description": "次要样式描边颜色"
+        },
+        "backColor": {
+            "type": "string",
+            "description": "阴影/背景颜色"
+        },
+        "outline": {
+            "type": "number",
+            "description": "主样式描边宽度"
+        },
+        "secondaryOutline": {
+            "type": ["number", "null"],
+            "description": "次要样式描边宽度"
+        },
+        "shadow": {
+            "type": "number",
+            "description": "主样式阴影"
+        },
+        "secondaryShadow": {
+            "type": ["number", "null"],
+            "description": "次要样式阴影"
+        },
+        "primaryBold": {
+            "type": "boolean",
+            "description": "主样式是否粗体"
+        },
+        "primaryItalic": {
+            "type": "boolean",
+            "description": "主样式是否斜体"
+        },
+        "secondaryBold": {
+            "type": ["boolean", "null"],
+            "description": "次要样式是否粗体"
+        },
+        "secondaryItalic": {
+            "type": ["boolean", "null"],
+            "description": "次要样式是否斜体"
+        },
+        "marginL": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "左边距 MarginL"
+        },
+        "marginR": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "右边距 MarginR"
+        },
+        "marginV": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "基础垂直边距 MarginV（Secondary 缺省复用）"
+        },
+        "gap": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "双语拆分时主/次样式垂直间距"
+        },
+        "primaryMarginV": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "显式覆盖 Default 样式 MarginV"
+        },
+        "secondaryMarginV": {
+            "type": ["integer", "null"],
+            "minimum": 0,
+            "description": "显式覆盖 Secondary 样式 MarginV"
+        },
+        "autoFitLongLine": {
+            "type": "boolean",
+            "description": "是否对超长行自动微缩（\\fscx / \\fs）"
+        },
+        "alignment": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 9,
+            "description": "ASS 对齐方式（1..=9，默认 2 底部居中）"
+        },
+        "encoding": {
+            "type": "integer",
+            "minimum": 0,
+            "description": "样式编码（默认 1）"
+        },
+        "bilingualSplit": {
+            "type": "boolean",
+            "description": "是否将双语字幕条拆分为 Default（中文）与 Secondary（外语）事件"
+        }
+    })
+}
+
+/// 单个 `AssLineStyle` 的 JSON Schema properties（供保存自定义样式预设工具复用）。
+fn ass_line_style_schema_properties() -> Value {
+    json!({
+        "font": {
+            "type": "string",
+            "minLength": 1,
+            "description": "字体名（去首尾空白后非空）"
+        },
+        "fontSize": {
+            "type": "number",
+            "minimum": 8,
+            "maximum": 300,
+            "description": "字号（8..=300）"
+        },
+        "scaleX": {
+            "type": "number",
+            "minimum": 20,
+            "maximum": 300,
+            "description": "水平缩放 ScaleX（20..=300，默认 100）"
+        },
+        "color": {
+            "type": "string",
+            "description": "主色（#RRGGBB / #RRGGBBAA / &HAABBGGRR）"
+        },
+        "outlineColor": {
+            "type": "string",
+            "description": "描边颜色（#RRGGBB / #RRGGBBAA / &HAABBGGRR）"
+        },
+        "outlineWidth": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 20,
+            "description": "描边宽度（0..=20）"
+        },
+        "shadow": {
+            "type": "number",
+            "minimum": 0,
+            "maximum": 20,
+            "description": "阴影（0..=20）"
+        },
+        "bold": {
+            "type": "boolean",
+            "description": "是否粗体"
+        },
+        "italic": {
+            "type": "boolean",
+            "description": "是否斜体"
+        }
+    })
+}
+
 /// 核心工具定义（顺序稳定）。
 pub fn tool_infos() -> Vec<McpToolInfo> {
     vec![
@@ -1149,8 +1368,9 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                     },
                     "options": {
                         "type": "object",
-                        "description": "可选转换选项：title、playResX、playResY、primaryFont、primaryFontSize、secondaryFont、secondaryFontSize、primaryColor、outlineColor、backColor、outline、shadow、marginV、alignment、bilingualSplit",
-                        "additionalProperties": true
+                        "description": "可选转换选项：title、playResX、playResY、primaryFont、primaryFontSize、secondaryFont、secondaryFontSize、primaryColor、secondaryColor、outlineColor、secondaryOutlineColor、backColor、outline、secondaryOutline、shadow、secondaryShadow、primaryBold、primaryItalic、secondaryBold、secondaryItalic、marginL、marginR、marginV、gap、primaryMarginV、secondaryMarginV、alignment、encoding、bilingualSplit、autoFitLongLine",
+                        "properties": srt_to_ass_options_schema_properties(),
+                        "additionalProperties": false
                     }
                 }
             }),
@@ -1314,6 +1534,158 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
             annotations: McpToolAnnotations::READ_ONLY,
         },
         McpToolInfo {
+            name: "subtitle_save_style_preset",
+            description: "新建或更新自定义 ASS 样式预设（支持多套自定义方案）；可用 basePreset 指定基础预设并覆盖部分字段，支持 isDefault 设默认/清除默认；拒绝覆写内置预设与重名方案，所有字段严格校验；至少需提供 name、basePreset、isDefault 或样式字段之一。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "可选；自定义预设 ID（ASCII [A-Za-z0-9_-]，1..=64 字符）。提供时匹配已有自定义预设（忽略大小写）原位更新，或将新建此 ID；省略且同时省略 name 时沿用旧版 custom 槽位；省略但提供 name 时自动生成唯一 ID；拒绝内置预设 ID/名称"
+                    },
+                    "name": {
+                        "type": "string",
+                        "description": "可选；自定义展示名（去首尾空白后 1..=64 个字符；更新时省略保留原名称，创建且 id=custom 时默认「自定义」，其他新建省略时使用 id）；拒绝内置预设名称"
+                    },
+                    "basePreset": {
+                        "type": "string",
+                        "description": "可选；作为样式基底的内置或自定义预设 ID/名称，新建设省略时使用内置 default，更新时省略沿用当前方案样式；未知预设将被拒绝"
+                    },
+                    "isDefault": {
+                        "type": "boolean",
+                        "description": "可选；true 设为默认，false 在本方案为当前默认时清除默认并回退内置 default，省略保持默认不变"
+                    },
+                    "primaryMarginV": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "显式覆盖中文 Default 样式 MarginV（0..=2000），null 清除覆盖"
+                    },
+                    "secondaryMarginV": {
+                        "type": ["integer", "null"],
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "显式覆盖外语 Secondary 样式 MarginV（0..=2000），null 清除覆盖"
+                    },
+                    "autoFitLongLine": {
+                        "type": ["boolean", "null"],
+                        "description": "超长行自动微缩开关，null 清除显式设置"
+                    },
+                    "bilingualSeparateLayers": {
+                        "type": ["boolean", "null"],
+                        "description": "双语字幕是否拆分独立图层，null 清除显式设置"
+                    },
+                    "align": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 9,
+                        "description": "ASS 对齐方式（1..=9）"
+                    },
+                    "marginV": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "基础垂直边距 MarginV（0..=2000）"
+                    },
+                    "marginL": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "左边距 MarginL（0..=2000）"
+                    },
+                    "marginR": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "右边距 MarginR（0..=2000）"
+                    },
+                    "gap": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 2000,
+                        "description": "双语拆分主/次样式垂直间距（0..=2000）"
+                    },
+                    "resX": {
+                        "type": "integer",
+                        "minimum": 320,
+                        "maximum": 7680,
+                        "description": "画布宽度 PlayResX（320..=7680）"
+                    },
+                    "resY": {
+                        "type": "integer",
+                        "minimum": 320,
+                        "maximum": 7680,
+                        "description": "画布高度 PlayResY（320..=7680）"
+                    },
+                    "encoding": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "maximum": 255,
+                        "description": "样式编码（0..=255）"
+                    },
+                    "zh": {
+                        "type": "object",
+                        "description": "主样式（中文 Default）字段，可部分覆盖",
+                        "properties": ass_line_style_schema_properties(),
+                        "additionalProperties": false
+                    },
+                    "other": {
+                        "type": "object",
+                        "description": "次要样式（外语 Secondary）字段，可部分覆盖",
+                        "properties": ass_line_style_schema_properties(),
+                        "additionalProperties": false
+                    }
+                },
+                "anyOf": [
+                    { "required": ["name"] },
+                    { "required": ["basePreset"] },
+                    { "required": ["isDefault"] },
+                    { "required": ["align"] },
+                    { "required": ["marginV"] },
+                    { "required": ["primaryMarginV"] },
+                    { "required": ["secondaryMarginV"] },
+                    { "required": ["marginL"] },
+                    { "required": ["marginR"] },
+                    { "required": ["gap"] },
+                    { "required": ["resX"] },
+                    { "required": ["resY"] },
+                    { "required": ["encoding"] },
+                    { "required": ["autoFitLongLine"] },
+                    { "required": ["bilingualSeparateLayers"] },
+                    {
+                        "required": ["zh"],
+                        "properties": {
+                            "zh": { "minProperties": 1 }
+                        }
+                    },
+                    {
+                        "required": ["other"],
+                        "properties": {
+                            "other": { "minProperties": 1 }
+                        }
+                    }
+                ],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::NON_DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
+            name: "subtitle_delete_style_preset",
+            description: "按 ID 删除指定自定义 ASS 样式预设；仅允许删除 builtIn=false 的方案，拒绝内置预设与不存在的 ID；若删除的是当前默认方案则自动回退内置默认预设。",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "id": {
+                        "type": "string",
+                        "description": "要删除的自定义样式预设 ID（忽略 ASCII 大小写）"
+                    }
+                },
+                "required": ["id"],
+                "additionalProperties": false
+            }),
+            annotations: McpToolAnnotations::DESTRUCTIVE_WRITE,
+        },
+        McpToolInfo {
             name: "subtitle_validate_timeline",
             description: "严格校验 SRT 时间轴（空块、错乱索引、时间码、重叠等），返回结构化问题列表；支持内联 srt 或白名单 filePath。",
             input_schema: json!({
@@ -1394,7 +1766,82 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                     },
                     "variants": {
                         "type": "array",
-                        "items": {"type": "object"},
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "版本 ID（用于输出文件名后缀；省略时自动生成）"},
+                                "fileName": {
+                                    "type": "string",
+                                    "description": "可选导出文件名（需与 format 扩展名一致，不含路径分隔符）"
+                                },
+                                "format": {"type": "string", "enum": ["srt", "ass"]},
+                                "mode": {
+                                    "type": "string",
+                                    "enum": ["target_only", "original_only", "bilingual"],
+                                    "description": "输出语言模式，默认 bilingual"
+                                },
+                                "contentMode": {
+                                    "type": "string",
+                                    "enum": ["target_only", "original_only", "bilingual"],
+                                    "description": "输出语言模式别名（等同 mode）"
+                                },
+                                "bilingualOrder": {
+                                    "type": "string",
+                                    "enum": ["target_first", "original_first"],
+                                    "description": "双语行顺序，默认 target_first"
+                                },
+                                "stripChinesePunctuation": {"type": "boolean"},
+                                "normalizePunctuation": {"type": "boolean"},
+                                "stripFillerWords": {"type": "boolean"},
+                                "cleanup": {
+                                    "type": "object",
+                                    "description": "字幕清理规则",
+                                    "properties": {
+                                        "stripHtmlTags": {"type": "boolean"},
+                                        "stripAssTags": {"type": "boolean"},
+                                        "collapseLines": {"type": "boolean"}
+                                    },
+                                    "additionalProperties": false
+                                },
+                                "zhPunctuation": {
+                                    "type": "object",
+                                    "description": "中文标点规则",
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": ["keep_all", "keepAll", "strip_all", "stripAll", "keep_only", "keepOnly"]
+                                        },
+                                        "keepChars": {"type": "string"}
+                                    },
+                                    "additionalProperties": false
+                                },
+                                "enPunctuation": {
+                                    "type": "object",
+                                    "description": "英文标点规则",
+                                    "properties": {
+                                        "mode": {
+                                            "type": "string",
+                                            "enum": ["keep_all", "keepAll", "strip_all", "stripAll", "keep_only", "keepOnly"]
+                                        },
+                                        "keepChars": {"type": "string"},
+                                        "preserveContractionApostrophe": {"type": "boolean"},
+                                        "replaceSeparatorsWithSpace": {"type": "boolean"}
+                                    },
+                                    "additionalProperties": false
+                                },
+                                "stylePreset": {
+                                    "type": "string",
+                                    "description": "ASS 样式预设 ID、展示名或 custom（custom 表示基于默认选项）"
+                                },
+                                "assOptions": {
+                                    "type": "object",
+                                    "description": "ASS 转换选项补丁（覆盖 stylePreset 字段）",
+                                    "properties": srt_to_ass_options_schema_properties(),
+                                    "additionalProperties": false
+                                }
+                            },
+                            "additionalProperties": false
+                        },
                         "description": "可选派生版本配置；省略时默认输出纯中文带标点 .srt 与中英双语中文去标点 .ass"
                     },
                     "outputDir": {
@@ -1501,7 +1948,7 @@ pub fn tool_infos() -> Vec<McpToolInfo> {
                     },
                     "profile": {
                         "type": "string",
-                        "description": "可选清理页 AI 模型方案 ID 或名称"
+                        "description": "可选模型方案 ID 或名称：支持 \"cleaner\" / \"清理页 AI 审阅\" 使用清理页独立配置，或任意已配置的翻译方案 ID/名称；未找到时返回错误，不会回退到清理页配置"
                     },
                     "language": {
                         "type": "string",
@@ -1709,7 +2156,9 @@ pub fn tool_authorization_requirements(name: &str) -> Option<AuthorizationRequir
         | "subtitle_pgs_save_job_sup"
         | "subtitle_adjust_timeline"
         | "subtitle_derive_bilingual"
-        | "subtitle_export_file" => Some(AuthorizationRequirements::local_process()),
+        | "subtitle_export_file"
+        | "subtitle_save_style_preset"
+        | "subtitle_delete_style_preset" => Some(AuthorizationRequirements::local_process()),
         _ => None,
     }
 }
@@ -2431,8 +2880,13 @@ pub fn internal_error_response(message: &str) -> RpcHttpResponse {
     jsonrpc_error_response(Value::Null, -32603, message)
 }
 
-async fn run_blocking_with_control<T, F>(
+const PRESET_COMMIT_PENDING: u8 = 0;
+const PRESET_COMMIT_COMMITTED: u8 = 1;
+const PRESET_COMMIT_ABORTED: u8 = 2;
+
+async fn run_blocking_core<T, F>(
     control: &DispatchControl,
+    commit_phase: Option<&Arc<AtomicU8>>,
     work: F,
 ) -> Result<T, AbortReason>
 where
@@ -2465,18 +2919,62 @@ where
         let _permit = permit;
         work(worker_token, std_deadline)
     });
-    tokio::select! {
+    let abort_reason = tokio::select! {
         biased;
-        res = &mut handle => res.map_err(|_| control.classify_abort(AbortReason::Cancelled)),
+        res = &mut handle => {
+            return res.map_err(|_| control.classify_abort(AbortReason::Cancelled));
+        }
         _ = cancel_token.cancelled() => {
             control.cancel.cancel();
-            Err(control.classify_cancel())
+            control.classify_cancel()
         }
         _ = tokio::time::sleep_until(control.deadline) => {
             control.cancel.cancel();
-            Err(AbortReason::Timeout)
+            AbortReason::Timeout
+        }
+    };
+    if let Some(phase) = commit_phase {
+        // 无锁 CAS 线性化判定：成功抢先将 PENDING -> ABORTED 则立即中止返回
+        // （不依赖 blocking threadpool 或锁，max_blocking_threads(1) 下也不会卡死）；
+        // 若发布端已抢先完成 PENDING -> COMMITTED，则等待不可逆提交结束并返回真实结果。
+        if phase
+            .compare_exchange(
+                PRESET_COMMIT_PENDING,
+                PRESET_COMMIT_ABORTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return handle
+                .await
+                .map_err(|_| control.classify_abort(AbortReason::Cancelled));
         }
     }
+    Err(abort_reason)
+}
+
+async fn run_blocking_with_control<T, F>(
+    control: &DispatchControl,
+    work: F,
+) -> Result<T, AbortReason>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken, StdInstant) -> T + Send + 'static,
+{
+    run_blocking_core(control, None, work).await
+}
+
+async fn run_blocking_authorized_commit<T, F>(
+    control: &DispatchControl,
+    commit_phase: Arc<AtomicU8>,
+    work: F,
+) -> Result<T, AbortReason>
+where
+    T: Send + 'static,
+    F: FnOnce(CancelToken, StdInstant) -> T + Send + 'static,
+{
+    run_blocking_core(control, Some(&commit_phase), work).await
 }
 
 async fn await_with_control<T, Fut>(control: &DispatchControl, fut: Fut) -> Result<T, AbortReason>
@@ -2979,6 +3477,12 @@ async fn call_tool(
             }
             tool_list_style_presets(ctx, control).await
         }
+        "subtitle_save_style_preset" => {
+            tool_save_style_preset(ctx, &arguments, control).await
+        }
+        "subtitle_delete_style_preset" => {
+            tool_delete_style_preset(ctx, &arguments, control).await
+        }
         "subtitle_validate_timeline" => tool_validate_timeline(ctx, &arguments, control).await,
         "subtitle_adjust_timeline" => tool_adjust_timeline(ctx, &arguments, control).await,
         "subtitle_derive_bilingual" => tool_derive_bilingual(ctx, &arguments, control).await,
@@ -3107,6 +3611,12 @@ fn app_info(ctx: &McpContext) -> Value {
         "portable": ctx.paths.portable,
         "dataDir": display_path(&ctx.paths.data_dir),
         "customFontsDir": display_path(&ctx.paths.custom_fonts_dir),
+        "customFontsDirs": ctx
+            .paths
+            .custom_font_dirs()
+            .into_iter()
+            .map(display_path)
+            .collect::<Vec<_>>(),
         "builtinFontsDir": display_path(&ctx.paths.builtin_fonts_dir),
         "pgsTmpDir": display_path(&ctx.paths.pgs_tmp_dir),
         "webviewDataDir": ctx.paths.webview_data_dir.as_ref().map(|path| display_path(path)),
@@ -3244,6 +3754,11 @@ fn merge_srt_to_ass_options(
         }
     };
     for (key, value) in overrides {
+        if !merged.contains_key(key) {
+            return Err(RpcError::invalid_params(format!(
+                "options 参数包含未知字段：{key}"
+            )));
+        }
         merged.insert(key.clone(), value.clone());
     }
     serde_json::from_value::<SrtToAssOptions>(Value::Object(merged))
@@ -3332,6 +3847,9 @@ async fn tool_srt_to_ass(
             .await?;
             match lookup {
                 Ok(Some(preset)) => preset.to_srt_to_ass_options(),
+                Ok(None) if name.trim().eq_ignore_ascii_case("custom") => {
+                    SrtToAssOptions::default()
+                }
                 Ok(None) => {
                     return Ok(Ok(ToolOutcome::Error(format!(
                         "未知样式预设：{name}"
@@ -3801,6 +4319,83 @@ async fn tool_pgs_save_job_sup(
     }
 }
 
+/// 列表、保存与删除响应共用的样式预设 JSON 结构，保证各处对同一预设逐字段一致。
+fn style_preset_item(
+    id: &str,
+    name: &str,
+    preset: &AssStylePreset,
+    built_in: bool,
+    is_default: bool,
+) -> Result<Value, serde_json::Error> {
+    let mut object = match serde_json::to_value(preset)? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    object.insert("id".to_string(), Value::String(id.to_string()));
+    object.insert("name".to_string(), Value::String(name.to_string()));
+    object.insert("builtIn".to_string(), Value::Bool(built_in));
+    object.insert("isDefault".to_string(), Value::Bool(is_default));
+    Ok(Value::Object(object))
+}
+
+fn effective_default_style_preset_id(state: &PresetsSyncState) -> String {
+    state
+        .default_style_preset_id
+        .clone()
+        .unwrap_or_else(|| "default".to_string())
+}
+
+fn find_snapshot_style_preset(
+    snapshot: &PresetsSyncState,
+    needle: &str,
+) -> Option<AssStylePreset> {
+    let trimmed = needle.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(preset) = find_ass_style_preset(trimmed) {
+        return Some(preset.clone());
+    }
+    let key = trimmed.to_lowercase();
+    let custom_alias_key = "自定义".to_lowercase();
+    snapshot
+        .custom_style_presets
+        .iter()
+        .find(|custom| {
+            custom.id.to_lowercase() == key
+                || custom.name.to_lowercase() == key
+                || (custom.id.eq_ignore_ascii_case("custom") && key == custom_alias_key)
+        })
+        .map(|custom| custom.style.clone())
+}
+
+fn is_style_preset_id_available(snapshot: &PresetsSyncState, candidate: &str) -> bool {
+    let key = candidate.trim().to_lowercase();
+    let builtin_collision = find_ass_style_preset(candidate).is_some()
+        || is_builtin_ass_style_preset_id(candidate)
+        || is_builtin_ass_style_preset_name(candidate);
+    let custom_collision = snapshot.custom_style_presets.iter().any(|preset| {
+        preset.id.trim().to_lowercase() == key || preset.name.trim().to_lowercase() == key
+    });
+    !builtin_collision && !custom_collision
+}
+
+fn generate_unique_style_preset_id(snapshot: &PresetsSyncState) -> String {
+    for _ in 0..32 {
+        let uuid = uuid::Uuid::new_v4().simple().to_string();
+        let candidate = format!("preset_{}", &uuid[..8]);
+        if is_style_preset_id_available(snapshot, &candidate) {
+            return candidate;
+        }
+    }
+    loop {
+        let candidate = format!("preset_{}", uuid::Uuid::new_v4().simple());
+        if is_style_preset_id_available(snapshot, &candidate) {
+            return candidate;
+        }
+    }
+}
+
 async fn tool_list_style_presets(
     ctx: &McpContext,
     control: &DispatchControl,
@@ -3808,33 +4403,901 @@ async fn tool_list_style_presets(
     let presets_store = Arc::clone(&ctx.presets);
     let listed =
         run_blocking_with_control(control, move |_token, _deadline| {
-            presets_store.list_all_style_presets()
+            presets_store.list_style_preset_entries()
         })
         .await?;
     match listed {
         Ok(entries) => {
+            let default_preset_id = entries
+                .iter()
+                .find(|entry| entry.is_default)
+                .map(|entry| entry.id.clone())
+                .unwrap_or_else(|| "default".to_string());
             let mut presets = Vec::with_capacity(entries.len());
-            for (id, preset) in entries {
-                let built_in = id != "custom";
-                let mut object = match serde_json::to_value(&preset) {
-                    Ok(Value::Object(map)) => map,
-                    Ok(_) => Map::new(),
+            for entry in entries {
+                match style_preset_item(
+                    &entry.id,
+                    &entry.name,
+                    &entry.preset,
+                    entry.built_in,
+                    entry.is_default,
+                ) {
+                    Ok(item) => presets.push(item),
                     Err(error) => {
                         return Ok(Err(RpcError::internal(format!(
                             "序列化样式预设失败：{error}"
                         ))))
                     }
-                };
-                object.insert("id".to_string(), Value::String(id));
-                object.insert("builtIn".to_string(), Value::Bool(built_in));
-                presets.push(Value::Object(object));
+                }
             }
             let count = presets.len();
-            Ok(to_json(json!({ "count": count, "presets": presets }))
-                .map(ToolOutcome::SuccessJson))
+            Ok(to_json(json!({
+                "count": count,
+                "defaultPresetId": default_preset_id,
+                "presets": presets
+            }))
+            .map(ToolOutcome::SuccessJson))
         }
         Err(error) => Ok(Ok(ToolOutcome::Error(format!(
             "读取样式预设失败：{error}"
+        )))),
+    }
+}
+
+#[derive(Clone, Default)]
+struct AssLineStylePatch {
+    font: Option<String>,
+    font_size: Option<f64>,
+    scale_x: Option<f64>,
+    color: Option<String>,
+    outline_color: Option<String>,
+    outline_width: Option<f64>,
+    shadow: Option<f64>,
+    bold: Option<bool>,
+    italic: Option<bool>,
+}
+
+impl AssLineStylePatch {
+    fn has_any_field(&self) -> bool {
+        self.font.is_some()
+            || self.font_size.is_some()
+            || self.scale_x.is_some()
+            || self.color.is_some()
+            || self.outline_color.is_some()
+            || self.outline_width.is_some()
+            || self.shadow.is_some()
+            || self.bold.is_some()
+            || self.italic.is_some()
+    }
+
+    fn apply_to(&self, target: &mut AssLineStyle) {
+        if let Some(font) = &self.font {
+            target.font = font.clone();
+        }
+        if let Some(value) = self.font_size {
+            target.font_size = value;
+        }
+        if let Some(value) = self.scale_x {
+            target.scale_x = value;
+        }
+        if let Some(color) = &self.color {
+            target.color = color.clone();
+        }
+        if let Some(color) = &self.outline_color {
+            target.outline_color = color.clone();
+        }
+        if let Some(value) = self.outline_width {
+            target.outline_width = value;
+        }
+        if let Some(value) = self.shadow {
+            target.shadow = value;
+        }
+        if let Some(value) = self.bold {
+            target.bold = value;
+        }
+        if let Some(value) = self.italic {
+            target.italic = value;
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct AssStylePresetPatch {
+    align: Option<u8>,
+    margin_v: Option<u32>,
+    primary_margin_v: Option<Option<u32>>,
+    secondary_margin_v: Option<Option<u32>>,
+    margin_l: Option<u32>,
+    margin_r: Option<u32>,
+    gap: Option<u32>,
+    res_x: Option<u32>,
+    res_y: Option<u32>,
+    encoding: Option<u32>,
+    auto_fit_long_line: Option<Option<bool>>,
+    bilingual_separate_layers: Option<Option<bool>>,
+    zh: Option<AssLineStylePatch>,
+    other: Option<AssLineStylePatch>,
+}
+
+impl AssStylePresetPatch {
+    fn has_any_style_field(&self) -> bool {
+        self.align.is_some()
+            || self.margin_v.is_some()
+            || self.primary_margin_v.is_some()
+            || self.secondary_margin_v.is_some()
+            || self.margin_l.is_some()
+            || self.margin_r.is_some()
+            || self.gap.is_some()
+            || self.res_x.is_some()
+            || self.res_y.is_some()
+            || self.encoding.is_some()
+            || self.auto_fit_long_line.is_some()
+            || self.bilingual_separate_layers.is_some()
+            || self
+                .zh
+                .as_ref()
+                .is_some_and(AssLineStylePatch::has_any_field)
+            || self
+                .other
+                .as_ref()
+                .is_some_and(AssLineStylePatch::has_any_field)
+    }
+
+    fn apply_to(&self, preset: &mut AssStylePreset) {
+        if let Some(value) = self.align {
+            preset.align = value;
+        }
+        if let Some(value) = self.margin_v {
+            preset.margin_v = value;
+        }
+        if let Some(value) = self.primary_margin_v {
+            preset.primary_margin_v = value;
+        }
+        if let Some(value) = self.secondary_margin_v {
+            preset.secondary_margin_v = value;
+        }
+        if let Some(value) = self.margin_l {
+            preset.margin_l = value;
+        }
+        if let Some(value) = self.margin_r {
+            preset.margin_r = value;
+        }
+        if let Some(value) = self.gap {
+            preset.gap = value;
+        }
+        if let Some(value) = self.res_x {
+            preset.res_x = value;
+        }
+        if let Some(value) = self.res_y {
+            preset.res_y = value;
+        }
+        if let Some(value) = self.encoding {
+            preset.encoding = value;
+        }
+        if let Some(value) = self.auto_fit_long_line {
+            preset.auto_fit_long_line = value;
+        }
+        if let Some(value) = self.bilingual_separate_layers {
+            preset.bilingual_separate_layers = value;
+        }
+        if let Some(zh) = &self.zh {
+            zh.apply_to(&mut preset.zh);
+        }
+        if let Some(other) = &self.other {
+            other.apply_to(&mut preset.other);
+        }
+    }
+}
+
+#[derive(Clone)]
+struct StylePresetSaveRequest {
+    id: Option<String>,
+    name: Option<String>,
+    base_preset: Option<String>,
+    is_default: Option<bool>,
+    style_patch: AssStylePresetPatch,
+}
+
+fn parse_patch_f64(value: &Value, field: &str, min: f64, max: f64) -> Result<f64, RpcError> {
+    let Some(number) = value.as_f64() else {
+        return Err(RpcError::invalid_params(format!("参数 {field} 必须是数字")));
+    };
+    if !number.is_finite() {
+        return Err(RpcError::invalid_params(format!(
+            "参数 {field} 必须是有限数字"
+        )));
+    }
+    if number < min || number > max {
+        return Err(RpcError::invalid_params(format!(
+            "参数 {field} 超出范围（{min}..={max}）"
+        )));
+    }
+    Ok(number)
+}
+
+fn parse_patch_u32(
+    value: &Value,
+    field: &str,
+    min: u32,
+    max: u32,
+) -> Result<u32, RpcError> {
+    let Some(number) = value.as_f64() else {
+        return Err(RpcError::invalid_params(format!("参数 {field} 必须是整数")));
+    };
+    if !number.is_finite() || number.fract() != 0.0 {
+        return Err(RpcError::invalid_params(format!("参数 {field} 必须是整数")));
+    }
+    if number < min as f64 || number > max as f64 {
+        return Err(RpcError::invalid_params(format!(
+            "参数 {field} 超出范围（{min}..={max}）"
+        )));
+    }
+    Ok(number as u32)
+}
+
+fn parse_patch_bool(value: &Value, field: &str) -> Result<bool, RpcError> {
+    value
+        .as_bool()
+        .ok_or_else(|| RpcError::invalid_params(format!("参数 {field} 必须是布尔值")))
+}
+
+fn is_valid_ass_color_input(input: &str) -> bool {
+    let trimmed = input.trim();
+    if let Some(hex) = trimmed.strip_prefix('#') {
+        return matches!(hex.len(), 6 | 8)
+            && hex.chars().all(|ch| ch.is_ascii_hexdigit());
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("&H")
+        .or_else(|| trimmed.strip_prefix("&h"))
+    else {
+        return false;
+    };
+    let hex = rest.strip_suffix('&').unwrap_or(rest);
+    (1..=8).contains(&hex.len()) && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+}
+
+fn parse_patch_color(
+    value: &Value,
+    field: &str,
+) -> Result<String, RpcError> {
+    let Some(text) = value.as_str() else {
+        return Err(RpcError::invalid_params(format!(
+            "参数 {field} 必须是颜色字符串"
+        )));
+    };
+    let trimmed = text.trim();
+    if !is_valid_ass_color_input(trimmed) {
+        return Err(RpcError::invalid_params(format!(
+            "参数 {field} 不是合法颜色（支持 #RRGGBB / #RRGGBBAA / &HAABBGGRR）"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn parse_line_style_patch(
+    value: &Value,
+    field: &str,
+) -> Result<AssLineStylePatch, RpcError> {
+    let Some(obj) = value.as_object() else {
+        return Err(RpcError::invalid_params(format!("参数 {field} 必须是对象")));
+    };
+    const ALLOWED: [&str; 9] = [
+        "font",
+        "fontSize",
+        "scaleX",
+        "color",
+        "outlineColor",
+        "outlineWidth",
+        "shadow",
+        "bold",
+        "italic",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(RpcError::invalid_params(format!(
+                "参数 {field} 包含未知字段：{key}"
+            )));
+        }
+    }
+    let mut patch = AssLineStylePatch::default();
+    if let Some(value) = obj.get("font") {
+        let Some(text) = value.as_str() else {
+            return Err(RpcError::invalid_params(format!(
+                "参数 {field}.font 必须是字符串"
+            )));
+        };
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(RpcError::invalid_params(format!(
+                "参数 {field}.font 不能为空"
+            )));
+        }
+        patch.font = Some(trimmed.to_string());
+    }
+    if let Some(value) = obj.get("fontSize") {
+        patch.font_size = Some(parse_patch_f64(
+            value,
+            &format!("{field}.fontSize"),
+            8.0,
+            300.0,
+        )?);
+    }
+    if let Some(value) = obj.get("scaleX") {
+        patch.scale_x = Some(parse_patch_f64(
+            value,
+            &format!("{field}.scaleX"),
+            20.0,
+            300.0,
+        )?);
+    }
+    if let Some(value) = obj.get("color") {
+        patch.color = Some(parse_patch_color(value, &format!("{field}.color"))?);
+    }
+    if let Some(value) = obj.get("outlineColor") {
+        patch.outline_color = Some(parse_patch_color(
+            value,
+            &format!("{field}.outlineColor"),
+        )?);
+    }
+    if let Some(value) = obj.get("outlineWidth") {
+        patch.outline_width = Some(parse_patch_f64(
+            value,
+            &format!("{field}.outlineWidth"),
+            0.0,
+            20.0,
+        )?);
+    }
+    if let Some(value) = obj.get("shadow") {
+        patch.shadow = Some(parse_patch_f64(
+            value,
+            &format!("{field}.shadow"),
+            0.0,
+            20.0,
+        )?);
+    }
+    if let Some(value) = obj.get("bold") {
+        patch.bold = Some(parse_patch_bool(value, &format!("{field}.bold"))?);
+    }
+    if let Some(value) = obj.get("italic") {
+        patch.italic = Some(parse_patch_bool(value, &format!("{field}.italic"))?);
+    }
+    Ok(patch)
+}
+
+fn parse_nullable_patch_u32(
+    value: &Value,
+    field: &str,
+    min: u32,
+    max: u32,
+) -> Result<Option<u32>, RpcError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(parse_patch_u32(value, field, min, max)?))
+}
+
+fn parse_nullable_patch_bool(value: &Value, field: &str) -> Result<Option<bool>, RpcError> {
+    if value.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(parse_patch_bool(value, field)?))
+}
+
+fn parse_style_preset_save_request(args: &Value) -> Result<StylePresetSaveRequest, RpcError> {
+    let Some(obj) = args.as_object() else {
+        return Err(RpcError::invalid_params("arguments 必须是对象"));
+    };
+    if obj.is_empty() {
+        return Err(RpcError::invalid_params(
+            "至少需要提供一个样式预设字段（name、basePreset、isDefault 或样式字段）",
+        ));
+    }
+    const ALLOWED: [&str; 18] = [
+        "id",
+        "name",
+        "basePreset",
+        "isDefault",
+        "align",
+        "marginV",
+        "primaryMarginV",
+        "secondaryMarginV",
+        "marginL",
+        "marginR",
+        "gap",
+        "resX",
+        "resY",
+        "encoding",
+        "autoFitLongLine",
+        "bilingualSeparateLayers",
+        "zh",
+        "other",
+    ];
+    for key in obj.keys() {
+        if !ALLOWED.contains(&key.as_str()) {
+            return Err(RpcError::invalid_params(format!("未知参数：{key}")));
+        }
+    }
+    let id = match obj.get("id") {
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(RpcError::invalid_params("参数 id 必须是字符串"));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::invalid_params("参数 id 不能为空"));
+            }
+            if find_ass_style_preset(trimmed).is_some()
+                || is_builtin_ass_style_preset_id(trimmed)
+                || is_builtin_ass_style_preset_name(trimmed)
+            {
+                return Err(RpcError::invalid_params(format!(
+                    "不能覆盖内置样式预设：{trimmed}"
+                )));
+            }
+            if trimmed.len() > 64 {
+                return Err(RpcError::invalid_params(format!(
+                    "参数 id 过长（最多 64 个字符）：{trimmed}"
+                )));
+            }
+            if !trimmed
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-')
+            {
+                return Err(RpcError::invalid_params(format!(
+                    "参数 id 仅允许 ASCII 字母、数字、下划线与连字符：{trimmed}"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let name = match obj.get("name") {
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(RpcError::invalid_params("参数 name 必须是字符串"));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::invalid_params("参数 name 不能为空"));
+            }
+            if trimmed.chars().count() > 64 {
+                return Err(RpcError::invalid_params(format!(
+                    "参数 name 过长（最多 64 个字符）：{trimmed}"
+                )));
+            }
+            if find_ass_style_preset(trimmed).is_some()
+                || is_builtin_ass_style_preset_id(trimmed)
+                || is_builtin_ass_style_preset_name(trimmed)
+            {
+                return Err(RpcError::invalid_params(format!(
+                    "自定义样式预设名称不能使用内置预设：{trimmed}"
+                )));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let base_preset = match obj.get("basePreset") {
+        Some(value) => {
+            let Some(text) = value.as_str() else {
+                return Err(RpcError::invalid_params("参数 basePreset 必须是字符串"));
+            };
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Err(RpcError::invalid_params("参数 basePreset 不能为空"));
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
+    let is_default = match obj.get("isDefault") {
+        Some(value) => Some(parse_patch_bool(value, "isDefault")?),
+        None => None,
+    };
+    let mut patch = AssStylePresetPatch::default();
+    if let Some(value) = obj.get("align") {
+        patch.align = Some(parse_patch_u32(value, "align", 1, 9)? as u8);
+    }
+    if let Some(value) = obj.get("marginV") {
+        patch.margin_v = Some(parse_patch_u32(value, "marginV", 0, 2000)?);
+    }
+    if let Some(value) = obj.get("primaryMarginV") {
+        patch.primary_margin_v = Some(parse_nullable_patch_u32(
+            value,
+            "primaryMarginV",
+            0,
+            2000,
+        )?);
+    }
+    if let Some(value) = obj.get("secondaryMarginV") {
+        patch.secondary_margin_v = Some(parse_nullable_patch_u32(
+            value,
+            "secondaryMarginV",
+            0,
+            2000,
+        )?);
+    }
+    if let Some(value) = obj.get("marginL") {
+        patch.margin_l = Some(parse_patch_u32(value, "marginL", 0, 2000)?);
+    }
+    if let Some(value) = obj.get("marginR") {
+        patch.margin_r = Some(parse_patch_u32(value, "marginR", 0, 2000)?);
+    }
+    if let Some(value) = obj.get("gap") {
+        patch.gap = Some(parse_patch_u32(value, "gap", 0, 2000)?);
+    }
+    if let Some(value) = obj.get("resX") {
+        patch.res_x = Some(parse_patch_u32(value, "resX", 320, 7680)?);
+    }
+    if let Some(value) = obj.get("resY") {
+        patch.res_y = Some(parse_patch_u32(value, "resY", 320, 7680)?);
+    }
+    if let Some(value) = obj.get("encoding") {
+        patch.encoding = Some(parse_patch_u32(value, "encoding", 0, 255)?);
+    }
+    if let Some(value) = obj.get("autoFitLongLine") {
+        patch.auto_fit_long_line = Some(parse_nullable_patch_bool(value, "autoFitLongLine")?);
+    }
+    if let Some(value) = obj.get("bilingualSeparateLayers") {
+        patch.bilingual_separate_layers =
+            Some(parse_nullable_patch_bool(value, "bilingualSeparateLayers")?);
+    }
+    if let Some(value) = obj.get("zh") {
+        patch.zh = Some(parse_line_style_patch(value, "zh")?);
+    }
+    if let Some(value) = obj.get("other") {
+        patch.other = Some(parse_line_style_patch(value, "other")?);
+    }
+    if name.is_none()
+        && base_preset.is_none()
+        && is_default.is_none()
+        && !patch.has_any_style_field()
+    {
+        return Err(RpcError::invalid_params(
+            "至少需要提供一个可保存的样式预设字段（name、basePreset、isDefault 或样式字段；仅 id 或空 zh/other 对象无效）",
+        ));
+    }
+    Ok(StylePresetSaveRequest {
+        id,
+        name,
+        base_preset,
+        is_default,
+        style_patch: patch,
+    })
+}
+
+enum StylePresetBlockingStep<T> {
+    Done(T),
+    RpcError(RpcError),
+    ToolError(String),
+    VaultError(VaultError),
+}
+
+fn map_authorized_preset_result<T>(
+    result: Result<T, AuthorizedVaultError<SideEffectReject>>,
+) -> Result<StylePresetBlockingStep<T>, AbortReason> {
+    match result {
+        Ok(value) => Ok(StylePresetBlockingStep::Done(value)),
+        Err(AuthorizedVaultError::Rejected(reject)) => Err(side_effect_reject_to_abort(reject)),
+        Err(AuthorizedVaultError::Vault(err)) => Ok(StylePresetBlockingStep::VaultError(err)),
+    }
+}
+
+fn authorize_tracked_preset_publish(
+    ctrl: &DispatchControl,
+    req: AuthorizationRequirements,
+    commit_phase: &Arc<AtomicU8>,
+    publish: crate::vault::StagedPresetsPublish<'_>,
+) -> Result<Result<(), VaultError>, SideEffectReject> {
+    match ctrl.execute_authorized_commit(req, move || {
+        if commit_phase
+            .compare_exchange(
+                PRESET_COMMIT_PENDING,
+                PRESET_COMMIT_COMMITTED,
+                Ordering::SeqCst,
+                Ordering::SeqCst,
+            )
+            .is_err()
+        {
+            return Err(SideEffectReject::Cancelled);
+        }
+        Ok(publish.commit())
+    }) {
+        Ok(Ok(result)) => Ok(result),
+        Ok(Err(reject)) | Err(reject) => Err(reject),
+    }
+}
+
+async fn run_authorized_presets_loop<T, F>(
+    presets_store: &Arc<AppPresetsStore>,
+    control: &DispatchControl,
+    requirements: AuthorizationRequirements,
+    action_label: &str,
+    op: F,
+) -> Result<Result<T, Result<ToolOutcome, RpcError>>, AbortReason>
+where
+    T: Send + 'static,
+    F: Fn(
+            &AppPresetsStore,
+            &PresetsSyncState,
+            &DispatchControl,
+            AuthorizationRequirements,
+            &Arc<AtomicU8>,
+        ) -> Result<StylePresetBlockingStep<T>, AbortReason>
+        + Clone
+        + Send
+        + Sync
+        + 'static,
+{
+    let mut attempt = 0u8;
+    loop {
+        // 每次尝试（含 RevisionConflict 重试）都须在读取快照与提交前重新准入。
+        if let Err(reject) = control.try_admit_side_effect(requirements, None) {
+            return Err(side_effect_reject_to_abort(reject));
+        }
+        let store = Arc::clone(presets_store);
+        let ctrl = control.clone();
+        let op_fn = op.clone();
+        let commit_phase = Arc::new(AtomicU8::new(PRESET_COMMIT_PENDING));
+        let commit_phase_worker = Arc::clone(&commit_phase);
+        let step = run_blocking_authorized_commit(control, commit_phase, move |token, deadline| {
+            if StdInstant::now() >= deadline {
+                return Err(AbortReason::Timeout);
+            }
+            if token.is_cancelled() {
+                return Err(ctrl.classify_cancel());
+            }
+            let snapshot = match store.load_snapshot() {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    return Ok(StylePresetBlockingStep::ToolError(format!(
+                        "读取样式预设失败：{error}"
+                    )));
+                }
+            };
+            op_fn(&store, &snapshot, &ctrl, requirements, &commit_phase_worker)
+        })
+        .await??;
+        match step {
+            StylePresetBlockingStep::Done(value) => return Ok(Ok(value)),
+            StylePresetBlockingStep::VaultError(VaultError::RevisionConflict { .. })
+                if attempt == 0 =>
+            {
+                attempt += 1;
+            }
+            StylePresetBlockingStep::VaultError(VaultError::InvalidInput(message)) => {
+                return Ok(Err(Err(RpcError::invalid_params(format!(
+                    "{action_label}失败：{message}"
+                )))));
+            }
+            StylePresetBlockingStep::VaultError(error) => {
+                return Ok(Err(Ok(ToolOutcome::Error(format!(
+                    "{action_label}失败：{error}"
+                )))));
+            }
+            StylePresetBlockingStep::RpcError(err) => return Ok(Err(Err(err))),
+            StylePresetBlockingStep::ToolError(message) => {
+                return Ok(Err(Ok(ToolOutcome::Error(message))));
+            }
+        }
+    }
+}
+
+async fn tool_save_style_preset(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let request = match parse_style_preset_save_request(args) {
+        Ok(request) => request,
+        Err(err) => return Ok(Err(err)),
+    };
+    let Some(default_preset) = find_ass_style_preset("default").cloned() else {
+        return Ok(Ok(ToolOutcome::Error(
+            "缺少内置 default 样式预设".to_string(),
+        )));
+    };
+    let requirements = AuthorizationRequirements::local_process();
+    let saved = match run_authorized_presets_loop(
+        &ctx.presets,
+        control,
+        requirements,
+        "保存样式预设",
+        move |store, snapshot, ctrl, req, commit_phase| {
+            let legacy_custom_target = request.id.is_none() && request.name.is_none();
+            let existing = if let Some(id) = request.id.as_deref() {
+                snapshot
+                    .custom_style_presets
+                    .iter()
+                    .find(|entry| entry.id.eq_ignore_ascii_case(id))
+            } else if legacy_custom_target {
+                snapshot
+                    .custom_style_presets
+                    .iter()
+                    .find(|entry| entry.id.eq_ignore_ascii_case("custom"))
+            } else {
+                None
+            };
+            let created = existing.is_none();
+            let target_id = if let Some(id) = request.id.as_deref() {
+                existing.map(|entry| entry.id.clone()).unwrap_or_else(|| {
+                    if id.eq_ignore_ascii_case("custom") {
+                        "custom".to_string()
+                    } else {
+                        id.to_string()
+                    }
+                })
+            } else if request.name.is_some() {
+                generate_unique_style_preset_id(snapshot)
+            } else {
+                existing
+                    .map(|entry| entry.id.clone())
+                    .unwrap_or_else(|| "custom".to_string())
+            };
+            let mut style = if let Some(base) = request.base_preset.as_deref() {
+                match find_snapshot_style_preset(snapshot, base) {
+                    Some(preset) => preset,
+                    None => {
+                        return Ok(StylePresetBlockingStep::RpcError(RpcError::invalid_params(
+                            format!("未知的 basePreset 样式预设：{base}"),
+                        )));
+                    }
+                }
+            } else if let Some(entry) = existing {
+                entry.style.clone()
+            } else {
+                default_preset.clone()
+            };
+            request.style_patch.apply_to(&mut style);
+            let name = match &request.name {
+                Some(name) => name.clone(),
+                None => existing.map(|entry| entry.name.clone()).unwrap_or_else(|| {
+                    if target_id.eq_ignore_ascii_case("custom") {
+                        "自定义".to_string()
+                    } else {
+                        target_id.clone()
+                    }
+                }),
+            };
+            style.name = None;
+            let expected_revision = snapshot.revision;
+            let preset_for_save = CustomStylePreset {
+                id: target_id,
+                name,
+                style,
+            };
+            let result = store.upsert_custom_style_preset_authorized(
+                preset_for_save,
+                request.is_default,
+                expected_revision,
+                |publish| authorize_tracked_preset_publish(ctrl, req, commit_phase, publish),
+            );
+            map_authorized_preset_result(result.map(|(preset, state)| (preset, state, created)))
+        },
+    )
+    .await?
+    {
+        Ok(saved) => saved,
+        Err(early) => return Ok(early),
+    };
+    let (preset, state, created) = saved;
+    let default_preset_id = effective_default_style_preset_id(&state);
+    let is_default = preset.id.eq_ignore_ascii_case(&default_preset_id);
+    match style_preset_item(
+        &preset.id,
+        &preset.name,
+        &preset.style,
+        false,
+        is_default,
+    ) {
+        Ok(item) => Ok(to_json(json!({
+            "preset": item,
+            "created": created,
+            "defaultPresetId": default_preset_id,
+            "revision": state.revision
+        }))
+        .map(ToolOutcome::SuccessJson)),
+        Err(error) => Ok(Err(RpcError::internal(format!(
+            "序列化样式预设失败：{error}"
+        )))),
+    }
+}
+
+fn parse_delete_style_preset_id(args: &Value) -> Result<String, RpcError> {
+    let Some(obj) = args.as_object() else {
+        return Err(RpcError::invalid_params("arguments 必须是对象"));
+    };
+    for key in obj.keys() {
+        if key != "id" {
+            return Err(RpcError::invalid_params(format!("未知参数：{key}")));
+        }
+    }
+    let Some(value) = obj.get("id") else {
+        return Err(RpcError::invalid_params("缺少必填参数 id"));
+    };
+    let Some(text) = value.as_str() else {
+        return Err(RpcError::invalid_params("参数 id 必须是字符串"));
+    };
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(RpcError::invalid_params("参数 id 不能为空"));
+    }
+    if find_ass_style_preset(trimmed).is_some()
+        || is_builtin_ass_style_preset_id(trimmed)
+        || is_builtin_ass_style_preset_name(trimmed)
+    {
+        return Err(RpcError::invalid_params(format!(
+            "不能删除内置样式预设：{trimmed}"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
+async fn tool_delete_style_preset(
+    ctx: &McpContext,
+    args: &Value,
+    control: &DispatchControl,
+) -> Result<Result<ToolOutcome, RpcError>, AbortReason> {
+    let requested_id = match parse_delete_style_preset_id(args) {
+        Ok(id) => id,
+        Err(err) => return Ok(Err(err)),
+    };
+    let requirements = AuthorizationRequirements::local_process();
+    let deleted = match run_authorized_presets_loop(
+        &ctx.presets,
+        control,
+        requirements,
+        "删除样式预设",
+        move |store, snapshot, ctrl, req, commit_phase| {
+            let Some(existing) = snapshot
+                .custom_style_presets
+                .iter()
+                .find(|entry| entry.id.eq_ignore_ascii_case(&requested_id))
+            else {
+                return Ok(StylePresetBlockingStep::RpcError(RpcError::invalid_params(
+                    format!("找不到自定义样式预设：{requested_id}"),
+                )));
+            };
+            let target_id = existing.id.clone();
+            let was_default = snapshot
+                .default_style_preset_id
+                .as_deref()
+                .unwrap_or("default")
+                .eq_ignore_ascii_case(&target_id);
+            let expected_revision = snapshot.revision;
+            let result = store.delete_custom_style_preset_authorized(
+                &target_id,
+                expected_revision,
+                |publish| authorize_tracked_preset_publish(ctrl, req, commit_phase, publish),
+            );
+            map_authorized_preset_result(
+                result.map(|(removed, state)| (removed, state, was_default)),
+            )
+        },
+    )
+    .await?
+    {
+        Ok(deleted) => deleted,
+        Err(early) => return Ok(early),
+    };
+    let (removed, state, was_default) = deleted;
+    let default_preset_id = effective_default_style_preset_id(&state);
+    match style_preset_item(
+        &removed.id,
+        &removed.name,
+        &removed.style,
+        false,
+        was_default,
+    ) {
+        Ok(item) => Ok(to_json(json!({
+            "deletedPreset": item,
+            "defaultPresetId": default_preset_id,
+            "revision": state.revision
+        }))
+        .map(ToolOutcome::SuccessJson)),
+        Err(error) => Ok(Err(RpcError::internal(format!(
+            "序列化样式预设失败：{error}"
         )))),
     }
 }
@@ -3996,6 +5459,7 @@ fn default_derive_variants() -> Vec<BilingualVariantSpec> {
         BilingualVariantSpec {
             id: "target_only_srt".to_string(),
             format: BilingualFormat::Srt,
+            file_name: None,
             mode: BilingualMode::TargetOnly,
             bilingual_order: BilingualOrder::TargetFirst,
             strip_chinese_punctuation: false,
@@ -4003,10 +5467,14 @@ fn default_derive_variants() -> Vec<BilingualVariantSpec> {
             strip_filler_words: false,
             style_preset: None,
             ass_options: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
         },
         BilingualVariantSpec {
             id: "bilingual_ass".to_string(),
             format: BilingualFormat::Ass,
+            file_name: None,
             mode: BilingualMode::Bilingual,
             bilingual_order: BilingualOrder::TargetFirst,
             strip_chinese_punctuation: true,
@@ -4014,6 +5482,9 @@ fn default_derive_variants() -> Vec<BilingualVariantSpec> {
             strip_filler_words: false,
             style_preset: None,
             ass_options: None,
+            cleanup: None,
+            zh_punctuation: None,
+            en_punctuation: None,
         },
     ]
 }
@@ -4071,6 +5542,24 @@ impl DerivedExportFileReport {
             "error": self.error,
         })
     }
+}
+
+#[cfg(any(windows, test))]
+fn windows_batch_target_key(path: &str) -> String {
+    // 与 Windows NTFS $UpCase 的 BMP UTF-16 单码元映射保持一致：仅对 BMP 内 1 对 1 大写映射折叠，
+    // 避免 ß -> SS 多字符展开及补充平面字符（如 U+10400/U+10428）被误判为同文件冲突。
+    path.chars()
+        .map(|c| {
+            if (c as u32) > 0xFFFF {
+                return c;
+            }
+            let mut upper = c.to_uppercase();
+            match (upper.next(), upper.next()) {
+                (Some(single), None) if (single as u32) <= 0xFFFF => single,
+                _ => c,
+            }
+        })
+        .collect()
 }
 
 fn derive_abort_message(reason: AbortReason) -> &'static str {
@@ -4281,17 +5770,6 @@ async fn tool_derive_bilingual(
             .unwrap_or("subtitles")
             .to_string(),
     };
-    let planned_files: Vec<(String, String, String)> = variants
-        .iter()
-        .map(|variant| {
-            let format_name = match variant.format {
-                BilingualFormat::Srt => "srt",
-                BilingualFormat::Ass => "ass",
-            };
-            let file_name = format!("{base_name}.{}.{}", variant.id, format_name);
-            (variant.id.clone(), format_name.to_string(), file_name)
-        })
-        .collect();
     let policy = control.current_policy();
     let control_worker = control.clone();
     let ctx_worker = ctx.clone();
@@ -4304,8 +5782,10 @@ async fn tool_derive_bilingual(
     };
     let progress = Arc::new(Mutex::new(Vec::<DerivedExportFileReport>::new()));
     let cue_count = Arc::new(AtomicUsize::new(0));
+    let planned_files = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
     let progress_worker = Arc::clone(&progress);
     let cue_count_worker = Arc::clone(&cue_count);
+    let planned_files_worker = Arc::clone(&planned_files);
 
     let work_result = run_blocking_with_control(control, move |token, deadline| {
         if token.is_cancelled() || StdInstant::now() >= deadline {
@@ -4316,13 +5796,38 @@ async fn tool_derive_bilingual(
             Ok(result) => result,
             Err(error) => return DeriveWorkResult::ToolError(format!("派生字幕失败：{error}")),
         };
+        let derived_plan: Vec<(String, String, String)> = derived
+            .variants
+            .iter()
+            .map(|variant| {
+                let format_name = match variant.format {
+                    BilingualFormat::Srt => "srt",
+                    BilingualFormat::Ass => "ass",
+                };
+                let file_name = variant.file_name.clone().unwrap_or_else(|| {
+                    format!(
+                        "{base_name}.{}.{}",
+                        variant.id, variant.suggested_extension
+                    )
+                });
+                (variant.id.clone(), format_name.to_string(), file_name)
+            })
+            .collect();
+        {
+            let mut plan = planned_files_worker
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            plan.clear();
+            plan.extend(derived_plan.iter().cloned());
+        }
         cue_count_worker.store(derived.cue_count, Ordering::SeqCst);
+        let mut written_targets: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
         let mut stop_message: Option<String> = None;
-        for variant in &derived.variants {
-            let format_name = match variant.format {
-                BilingualFormat::Srt => "srt",
-                BilingualFormat::Ass => "ass",
-            };
+        for (variant, planned) in derived.variants.iter().zip(derived_plan.iter()) {
+            let planned_id = planned.0.clone();
+            let format_name = planned.1.clone();
+            let file_name = planned.2.clone();
             let allowed_extensions: &[&str] = match variant.format {
                 BilingualFormat::Srt => &[".srt"],
                 BilingualFormat::Ass => &[".ass"],
@@ -4331,24 +5836,52 @@ async fn tool_derive_bilingual(
                 BilingualFormat::Srt => ".srt",
                 BilingualFormat::Ass => ".ass",
             };
-            let file_name = format!(
-                "{base_name}.{}.{}",
-                variant.id, variant.suggested_extension
-            );
             if let Some(message) = stop_message.clone() {
                 progress_worker
                     .lock()
                     .unwrap_or_else(|poisoned| poisoned.into_inner())
                     .push(DerivedExportFileReport::failed(
-                        variant.id.clone(),
-                        format_name.to_string(),
+                        planned_id,
+                        format_name,
                         file_name,
                         message,
                     ));
                 continue;
             }
-            let report_id = variant.id.clone();
-            let report_format = format_name.to_string();
+            let resolved_target_key = match fs_policy::resolve_export_target(
+                &policy,
+                &data_dir,
+                output_dir_path.as_deref(),
+                &file_name,
+                allowed_extensions,
+                default_ext,
+            ) {
+                Ok(target) => {
+                    let raw_path = target.target_path().to_string_lossy().into_owned();
+                    #[cfg(windows)]
+                    let key = windows_batch_target_key(&raw_path);
+                    #[cfg(not(windows))]
+                    let key = raw_path;
+                    Some(key)
+                }
+                Err(_) => None,
+            };
+            if let Some(key) = &resolved_target_key {
+                if written_targets.contains(key) {
+                    progress_worker
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .push(DerivedExportFileReport::failed(
+                            planned_id,
+                            format_name,
+                            file_name,
+                            "同批次导出目标文件冲突，拒绝覆盖前序变体产物".to_string(),
+                        ));
+                    continue;
+                }
+            }
+            let report_id = planned_id.clone();
+            let report_format = format_name.clone();
             let progress_callback = Arc::clone(&progress_worker);
             let on_published = Some(Box::new(
                 move |saved_path: String, confirmed_file_name: String, size_bytes: u64| {
@@ -4379,6 +5912,9 @@ async fn tool_derive_bilingual(
             ) {
                 Ok(_payload) => {
                     // written 回执已由 on_published 在发布提交闸门锁内记录。
+                    if let Some(key) = resolved_target_key {
+                        written_targets.insert(key);
+                    }
                 }
                 Err(ControlledExportError::Failed(message)) => {
                     let already_written = progress_worker
@@ -4386,7 +5922,7 @@ async fn tool_derive_bilingual(
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .iter()
                         .any(|file| {
-                            file.id == variant.id
+                            file.id == planned_id
                                 && file.status == "written"
                         });
                     if !already_written {
@@ -4394,9 +5930,9 @@ async fn tool_derive_bilingual(
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push(DerivedExportFileReport::failed(
-                                variant.id.clone(),
-                                format_name.to_string(),
-                                file_name,
+                                planned_id.clone(),
+                                format_name.clone(),
+                                file_name.clone(),
                                 message,
                             ));
                     }
@@ -4417,7 +5953,7 @@ async fn tool_derive_bilingual(
                                 .iter()
                                 .filter(|file| file.status == "written")
                                 .count(),
-                            reports.iter().any(|file| file.id == variant.id),
+                            reports.iter().any(|file| file.id == planned_id),
                         )
                     };
                     if written_count == 0 {
@@ -4430,9 +5966,9 @@ async fn tool_derive_bilingual(
                             .lock()
                             .unwrap_or_else(|poisoned| poisoned.into_inner())
                             .push(DerivedExportFileReport::failed(
-                                variant.id.clone(),
-                                format_name.to_string(),
-                                file_name,
+                                planned_id.clone(),
+                                format_name.clone(),
+                                file_name.clone(),
                                 message.clone(),
                             ));
                     }
@@ -4460,7 +5996,11 @@ async fn tool_derive_bilingual(
                 return Err(reason);
             }
             let message = derive_abort_message(reason).to_string();
-            for (id, format, file_name) in planned_files.iter().skip(confirmed.len()) {
+            let planned = planned_files
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clone();
+            for (id, format, file_name) in planned.iter().skip(confirmed.len()) {
                 confirmed.push(DerivedExportFileReport::failed(
                     id.clone(),
                     format.clone(),
@@ -4928,6 +6468,7 @@ async fn tool_ai_create_review_job(
         }
     };
 
+    let profile_id = config.profile_id.clone();
     let mut input = AiReviewJobInput::default();
     input.srt = srt;
     if let Some(language) = language {
@@ -4959,7 +6500,12 @@ async fn tool_ai_create_review_job(
         })
         .map_err(side_effect_reject_to_abort)?;
     match created {
-        Ok(snapshot) => Ok(to_json(snapshot).map(ToolOutcome::SuccessJson)),
+        Ok(snapshot) => Ok(to_json(snapshot).map(|mut payload| {
+            if let Some(object) = payload.as_object_mut() {
+                object.insert("profileId".to_string(), json!(profile_id));
+            }
+            ToolOutcome::SuccessJson(payload)
+        })),
         Err(error) => Ok(Ok(ToolOutcome::Error(format!(
             "创建 AI 审阅任务失败：{error}"
         )))),
@@ -6222,18 +7768,20 @@ mod windows_exports {
         GENERIC_WRITE, HANDLE, OBJ_CASE_INSENSITIVE, STATUS_OBJECT_NAME_COLLISION,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        FileDispositionInfo, FileRenameInfo, GetFileInformationByHandle,
-        SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE,
-        FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
-        FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-        FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_RENAME_INFO, FILE_RENAME_INFO_0,
-        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, SYNCHRONIZE,
+        FileDispositionInfo, GetFileInformationByHandle, SetFileInformationByHandle,
+        BY_HANDLE_FILE_INFORMATION, DELETE, FILE_ADD_FILE, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT, FILE_DISPOSITION_INFO,
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_LIST_DIRECTORY,
+        FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+        FILE_TRAVERSE, SYNCHRONIZE,
     };
 
     const FILE_CREATE: u32 = 2;
     const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
     const FILE_NON_DIRECTORY_FILE: u32 = 0x0000_0040;
     const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+    const FILE_RENAME_INFORMATION_CLASS: u32 = 10;
+    const ERROR_ALREADY_EXISTS: i32 = 183;
 
     #[repr(C)]
     struct UNICODE_STRING {
@@ -6278,6 +7826,13 @@ mod windows_exports {
             create_options: u32,
             ea_buffer: *const c_void,
             ea_length: u32,
+        ) -> i32;
+        fn NtSetInformationFile(
+            file_handle: HANDLE,
+            io_status_block: *mut IO_STATUS_BLOCK,
+            file_information: *const c_void,
+            length: u32,
+            file_information_class: u32,
         ) -> i32;
         fn RtlNtStatusToDosError(status: i32) -> u32;
     }
@@ -6607,20 +8162,43 @@ mod windows_exports {
             target_name: &str,
             replace_if_exists: bool,
         ) -> Result<(), std::io::Error> {
-            let utf16_name: Vec<u16> = std::ffi::OsStr::new(target_name).encode_wide().collect();
-            let name_bytes = utf16_name.len() * std::mem::size_of::<u16>();
-            let header_offset = std::mem::offset_of!(FILE_RENAME_INFO, FileName);
-            let total_bytes =
-                (header_offset + name_bytes).max(std::mem::size_of::<FILE_RENAME_INFO>());
+            let target_name = crate::mcp::fs_policy::validate_windows_relative_rename_name(
+                target_name,
+            )
+            .map_err(|message| std::io::Error::new(std::io::ErrorKind::InvalidInput, message))?;
+            let dir_handle = self.dir_handle.as_raw_handle() as HANDLE;
+            let dir_info = query_handle_info(dir_handle, "exports 目录")
+                .map_err(|error| std::io::Error::new(std::io::ErrorKind::Other, error))?;
+            if dir_info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0
+                || dir_info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0
+                || identity_from_info(&dir_info) != self.dir_id
+            {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::Other,
+                    "exports 目录在提交前身份异常，拒绝重命名",
+                ));
+            }
+            let utf16_name: Vec<u16> = target_name.encode_utf16().collect();
+            let header_offset =
+                std::mem::offset_of!(crate::mcp::fs_policy::NtFileRenameInformation, file_name);
+            let (name_bytes, total_bytes) =
+                crate::mcp::fs_policy::compute_file_rename_buffer_layout(
+                    header_offset,
+                    std::mem::size_of::<crate::mcp::fs_policy::NtFileRenameInformation>(),
+                    utf16_name.len(),
+                )
+                .map_err(|message| {
+                    std::io::Error::new(std::io::ErrorKind::InvalidInput, message)
+                })?;
             let u64_len = total_bytes.div_ceil(std::mem::size_of::<u64>());
             let mut buffer = vec![0u64; u64_len];
             unsafe {
-                let info_ptr = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-                (*info_ptr).Anonymous = FILE_RENAME_INFO_0 {
-                    ReplaceIfExists: replace_if_exists,
-                };
-                (*info_ptr).RootDirectory = self.dir_handle.as_raw_handle() as HANDLE;
-                (*info_ptr).FileNameLength = name_bytes as u32;
+                let info_ptr = buffer
+                    .as_mut_ptr()
+                    .cast::<crate::mcp::fs_policy::NtFileRenameInformation>();
+                (*info_ptr).replace_if_exists = if replace_if_exists { 1 } else { 0 };
+                (*info_ptr).root_directory = dir_handle;
+                (*info_ptr).file_name_length = name_bytes;
                 let dst = buffer
                     .as_mut_ptr()
                     .cast::<u8>()
@@ -6628,18 +8206,26 @@ mod windows_exports {
                     .cast::<u16>();
                 std::ptr::copy_nonoverlapping(utf16_name.as_ptr(), dst, utf16_name.len());
             }
-            let ok = unsafe {
-                SetFileInformationByHandle(
+            let mut io_status = IO_STATUS_BLOCK {
+                anonymous: IO_STATUS_BLOCK_0 { status: 0 },
+                information: 0,
+            };
+            let status = unsafe {
+                NtSetInformationFile(
                     file.as_raw_handle() as HANDLE,
-                    FileRenameInfo,
+                    &mut io_status,
                     buffer.as_ptr().cast::<c_void>(),
                     total_bytes as u32,
+                    FILE_RENAME_INFORMATION_CLASS,
                 )
             };
-            if ok == 0 {
-                Err(std::io::Error::last_os_error())
-            } else {
+            if status >= 0 {
                 Ok(())
+            } else if status == STATUS_OBJECT_NAME_COLLISION {
+                Err(std::io::Error::from_raw_os_error(ERROR_ALREADY_EXISTS))
+            } else {
+                let dos_err = unsafe { RtlNtStatusToDosError(status) };
+                Err(std::io::Error::from_raw_os_error(dos_err as i32))
             }
         }
 
@@ -6695,6 +8281,59 @@ mod windows_exports {
                 }
                 Err(error) => Err(format!("创建导出文件失败：{error}")),
             }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::fs;
+        use tempfile::tempdir;
+
+        fn file_identity(path: &Path) -> WinFileIdentity {
+            let file = File::open(path).unwrap();
+            let info = query_handle_info(file.as_raw_handle() as HANDLE, "测试文件").unwrap();
+            identity_from_info(&info)
+        }
+
+        #[test]
+        fn windows_publish_overwrite_stays_bound_to_verified_dir_on_path_swap() {
+            let dir = tempdir().unwrap();
+            let data_dir = dir.path().join("data");
+            let exports_dir = data_dir.join("exports");
+            fs::create_dir_all(&exports_dir).unwrap();
+            fs::write(exports_dir.join("same.srt"), b"ORIGINAL-INSIDE").unwrap();
+
+            let stage_root = VerifiedExportsDir::open(&exports_dir, &data_dir).unwrap();
+            let target_dir = VerifiedExportsDir::open(&exports_dir, &data_dir).unwrap();
+            let (mut file, guard) = stage_root.create_temp_file(".export-test.tmp").unwrap();
+            file.write_all(b"REPLACED-INSIDE").unwrap();
+            file.sync_all().unwrap();
+
+            let moved_dir = data_dir.join("exports-original");
+            fs::rename(&exports_dir, &moved_dir).unwrap();
+            fs::create_dir_all(&exports_dir).unwrap();
+            let sentinel = exports_dir.join("same.srt");
+            fs::write(&sentinel, b"SENTINEL-OUTSIDE").unwrap();
+            let sentinel_id = file_identity(&sentinel);
+
+            stage_root
+                .publish_overwrite_into(&target_dir, file, guard, "same.srt")
+                .unwrap();
+
+            assert_eq!(fs::read(&sentinel).unwrap(), b"SENTINEL-OUTSIDE");
+            assert_eq!(file_identity(&sentinel), sentinel_id);
+            assert_eq!(
+                fs::read(moved_dir.join("same.srt")).unwrap(),
+                b"REPLACED-INSIDE"
+            );
+            let leftovers: Vec<String> = fs::read_dir(&moved_dir)
+                .unwrap()
+                .flatten()
+                .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                .filter(|name| name.starts_with(".export-"))
+                .collect();
+            assert!(leftovers.is_empty(), "不应残留临时文件：{leftovers:?}");
         }
     }
 }
@@ -7724,7 +9363,7 @@ mod tests {
         assert_eq!(batch[1]["id"], 2);
         assert_eq!(
             batch[1]["result"]["tools"].as_array().map(Vec::len),
-            Some(23)
+            Some(25)
         );
 
         let (status, body) = run_rpc(
@@ -7753,7 +9392,7 @@ mod tests {
     fn tool_annotations_permission_and_catalog_matrix() {
         use McpAccessMode::{ReadOnly, ReadWrite};
 
-        let expected: [(&str, McpAccessMode, McpPermissionTier, bool, bool, bool); 23] = [
+        let expected: [(&str, McpAccessMode, McpPermissionTier, bool, bool, bool); 25] = [
             ("subtitle_app_info", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
             ("subtitle_list_fonts", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
             ("subtitle_pgs_capabilities", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
@@ -7766,6 +9405,8 @@ mod tests {
             ("subtitle_pgs_cancel_job", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
             ("subtitle_pgs_save_job_sup", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
             ("subtitle_list_style_presets", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
+            ("subtitle_save_style_preset", ReadWrite, McpPermissionTier::LocalProcess, false, false, false),
+            ("subtitle_delete_style_preset", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
             ("subtitle_validate_timeline", ReadOnly, McpPermissionTier::ReadInfo, true, false, false),
             ("subtitle_adjust_timeline", ReadWrite, McpPermissionTier::LocalProcess, false, false, false),
             ("subtitle_derive_bilingual", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
@@ -7779,7 +9420,7 @@ mod tests {
             ("subtitle_ai_cancel_job", ReadWrite, McpPermissionTier::LocalProcess, false, true, false),
         ];
         let tools = tool_infos();
-        assert_eq!(tools.len(), 23);
+        assert_eq!(tools.len(), 25);
         for (name, access, tier, read_only_hint, destructive_hint, requires_file_access) in expected {
             let tool = tools
                 .iter()
@@ -7815,7 +9456,7 @@ mod tests {
         }));
 
         let catalog = tool_catalog_items();
-        assert_eq!(catalog.len(), 23);
+        assert_eq!(catalog.len(), 25);
         for (name, access, tier, _, _, _) in expected {
             let item = catalog.iter().find(|item| item.name == name).unwrap();
             assert_eq!(item.access, access);
@@ -7885,6 +9526,29 @@ mod tests {
             !ctx.paths.data_dir.join("exports/READONLY.sup").exists(),
             "只读模式不得写入 exports"
         );
+
+        // 只读模式同样必须拒绝保存自定义样式预设且无副作用。
+        let (_, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_save_style_preset",
+                    "arguments": {"zh": {"scaleX": 88}}
+                }
+            }),
+        )
+        .await;
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("subtitle_save_style_preset"), "{text}");
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 0);
+        assert!(snapshot.custom_ass_style.is_none());
     }
 
     #[tokio::test]
@@ -7937,6 +9601,30 @@ mod tests {
         assert!(text.contains("subtitle_clean_srt"), "{text}");
         assert!(text.contains("local_process"), "{text}");
         assert!(text.contains("只读"), "{text}");
+
+        // local_process: false 时 subtitle_save_style_preset 必须被拒绝且零副作用。
+        let (_, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_save_style_preset",
+                    "arguments": {"zh": {"scaleX": 88}}
+                }
+            }),
+        )
+        .await;
+        let result = &body.unwrap()["result"];
+        assert_eq!(result["isError"], true, "{result}");
+        let text = result["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("subtitle_save_style_preset"), "{text}");
+        assert!(text.contains("local_process"), "{text}");
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 0);
+        assert!(snapshot.custom_ass_style.is_none());
 
         // 同时拥有 read_info + local_process：两类工具均可调用。
         let rw_policy = McpPolicySnapshot::new(McpPermissions::default(), Vec::new(), 1);
@@ -9585,6 +11273,35 @@ mod tests {
         body["result"].clone()
     }
 
+    async fn call_tool_protocol_error(
+        ctx: &McpContext,
+        control: &DispatchControl,
+        name: &str,
+        arguments: Value,
+    ) -> (i64, String) {
+        let (status, body) = run_rpc(
+            ctx,
+            control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": name, "arguments": arguments}
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.expect("response body");
+        let code = body["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("expected JSON-RPC error, got {body}"));
+        let message = body["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (code, message)
+    }
+
     fn success_payload(result: &Value) -> Value {
         assert_eq!(
             result["isError"].as_bool(),
@@ -9643,11 +11360,11 @@ mod tests {
         let (_dir, ctx) = protocol_test_context_with_renderer(None);
         let control = policy_control(McpPermissions::all(), Vec::new());
 
-        // 样式预设：内置 4 个 + 同步的自定义预设。
+        // 样式预设：内置 6 个 + 同步的自定义预设。
         let listed = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed["count"].as_u64(), Some(4));
+        assert_eq!(listed["count"].as_u64(), Some(6));
         let presets = listed["presets"].as_array().expect("presets array");
         for id in ["box", "cinematic", "default", "large"] {
             let item = presets
@@ -9667,7 +11384,7 @@ mod tests {
         let listed_custom = success_payload(
             &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
         );
-        assert_eq!(listed_custom["count"].as_u64(), Some(5));
+        assert_eq!(listed_custom["count"].as_u64(), Some(7));
         let custom_item = listed_custom["presets"]
             .as_array()
             .unwrap()
@@ -9788,6 +11505,1163 @@ mod tests {
         )
         .await;
         assert_eq!(unknown_preset["isError"], true);
+    }
+
+    #[tokio::test]
+    async fn save_style_preset_persists_scale_x_and_merges_partial_updates() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+        let initial = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(initial.revision, 0);
+        assert!(initial.custom_ass_style.is_none());
+
+        let saved = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "id": "Custom",
+                    "name": " 我的自定义 ",
+                    "zh": {"scaleX": 88},
+                    "other": {"scaleX": 96}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(saved["revision"].as_u64(), Some(1));
+        assert_eq!(saved["preset"]["id"], "custom");
+        assert_eq!(saved["preset"]["builtIn"], false);
+        assert_eq!(saved["preset"]["name"], "我的自定义");
+        assert_eq!(saved["preset"]["zh"]["scaleX"].as_f64(), Some(88.0));
+        assert_eq!(saved["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+        assert_eq!(saved["preset"]["zh"]["font"], "Noto Sans SC");
+        assert_eq!(saved["preset"]["other"]["font"], "Roboto");
+
+        // 重新打开持久化存储：名称必须落盘，且 list 的 custom 项与 save 返回的 preset 完全一致。
+        let reopened_store = Arc::new(crate::vault::AppPresetsStore::new(&ctx.paths.data_dir));
+        let reopened_ctx = McpContext {
+            presets: reopened_store,
+            ..ctx.clone()
+        };
+        let listed = success_payload(
+            &call_tool_result(
+                &reopened_ctx,
+                &control,
+                "subtitle_list_style_presets",
+                json!({}),
+            )
+            .await,
+        );
+        assert_eq!(listed["count"].as_u64(), Some(7));
+        let custom_item = listed["presets"]
+            .as_array()
+            .expect("presets array")
+            .iter()
+            .find(|item| item["id"] == "custom")
+            .expect("custom preset entry");
+        assert_eq!(custom_item["builtIn"], false);
+        assert_eq!(custom_item["name"], "我的自定义");
+        assert_eq!(custom_item["zh"]["scaleX"].as_f64(), Some(88.0));
+        assert_eq!(custom_item["other"]["scaleX"].as_f64(), Some(96.0));
+        assert_eq!(custom_item, &saved["preset"]);
+
+        let converted = success_payload(
+            &call_tool_result(
+                &reopened_ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({
+                    "srt": "1\n00:00:01,000 --> 00:00:02,000\n中文\nEnglish\n",
+                    "preset": "custom"
+                }),
+            )
+            .await,
+        );
+        let ass = converted["ass"].as_str().expect("ass text");
+        let default_line = ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("default style");
+        let secondary_line = ass
+            .lines()
+            .find(|line| line.starts_with("Style: Secondary,"))
+            .expect("secondary style");
+        assert!(default_line.contains(",88,100,"), "{default_line}");
+        assert_eq!(default_line.split(',').nth(11), Some("88"));
+        assert_eq!(default_line.split(',').nth(12), Some("100"));
+        assert!(secondary_line.contains(",96,100,"), "{secondary_line}");
+        assert_eq!(secondary_line.split(',').nth(11), Some("96"));
+        assert_eq!(secondary_line.split(',').nth(12), Some("100"));
+
+        let updated = success_payload(
+            &call_tool_result(
+                &reopened_ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "align": 8,
+                    "zh": {"fontSize": 30},
+                    "other": {"color": "#112233"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(updated["revision"].as_u64(), Some(2));
+        assert_eq!(updated["preset"]["name"], "我的自定义");
+        assert_eq!(updated["preset"]["align"], 8);
+        assert_eq!(updated["preset"]["zh"]["fontSize"].as_f64(), Some(30.0));
+        assert_eq!(updated["preset"]["zh"]["scaleX"].as_f64(), Some(88.0));
+        assert_eq!(updated["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+        assert_eq!(updated["preset"]["other"]["color"], "#112233");
+        assert_eq!(updated["preset"]["zh"]["font"], "Noto Sans SC");
+
+        let listed_after_update = success_payload(
+            &call_tool_result(
+                &reopened_ctx,
+                &control,
+                "subtitle_list_style_presets",
+                json!({}),
+            )
+            .await,
+        );
+        let updated_custom_item = listed_after_update["presets"]
+            .as_array()
+            .expect("presets array")
+            .iter()
+            .find(|item| item["id"] == "custom")
+            .expect("custom preset entry");
+        assert_eq!(updated_custom_item["name"], "我的自定义");
+        assert_eq!(updated_custom_item, &updated["preset"]);
+    }
+
+    #[tokio::test]
+    async fn save_style_preset_revocation() {
+        let read_only_policy = || {
+            McpPolicySnapshot::new(
+                McpPermissions {
+                    read_info: true,
+                    local_process: false,
+                    ai_tools: false,
+                    file_access: false,
+                },
+                Vec::new(),
+                1,
+            )
+        };
+
+        // 1) 快照读取后、首次提交前撤销 local_process：必须拒绝且零副作用。
+        {
+            let (_dir, ctx) = protocol_test_context_with_renderer(None);
+            let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+            let (gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let hook_gate = Arc::clone(&gate);
+            let hook_calls = Arc::clone(&calls);
+            control.before_commit_lock_hook = Some(Arc::new(move || {
+                if hook_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    hook_gate.advance_policy(read_only_policy());
+                }
+            }));
+            let result = tool_save_style_preset(
+                &ctx,
+                &json!({"zh": {"scaleX": 88}}),
+                &control,
+            )
+            .await;
+            assert!(matches!(result, Err(AbortReason::Unauthorized)));
+            let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+            assert_eq!(snapshot.revision, 0);
+            assert!(snapshot.custom_ass_style.is_none());
+            assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+                entry
+                    .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                    .unwrap_or(false)
+            }));
+        }
+
+        // 2a) 首次提交因并发更新触发 RevisionConflict；第二次准入前撤销 local_process：
+        //     RevisionConflict 在进入最终提交锁之前即被发现，重试在准入阶段被拒绝、
+        //     不得进入提交锁，只有并发更新落盘。
+        {
+            let (_dir, ctx) = protocol_test_context_with_renderer(None);
+            let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+            let (gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+            let admit_calls = Arc::new(AtomicUsize::new(0));
+            let commit_calls = Arc::new(AtomicUsize::new(0));
+            let mutate_calls = Arc::new(AtomicUsize::new(0));
+            let hook_gate = Arc::clone(&gate);
+            let hook_store = Arc::clone(&ctx.presets);
+            let hook_admit_calls = Arc::clone(&admit_calls);
+            let hook_commit_calls = Arc::clone(&commit_calls);
+            let hook_mutate_calls = Arc::clone(&mutate_calls);
+            control.before_admit_hook = Some(Arc::new(move || {
+                if hook_admit_calls.fetch_add(1, Ordering::SeqCst) == 1 {
+                    hook_gate.advance_policy(read_only_policy());
+                }
+            }));
+            control.before_commit_lock_hook = Some(Arc::new(move || {
+                hook_commit_calls.fetch_add(1, Ordering::SeqCst);
+            }));
+            ctx.presets
+                .set_before_mutate_lock_hook(Some(Arc::new(move || {
+                    if hook_mutate_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let snapshot = hook_store
+                            .load_snapshot()
+                            .expect("snapshot for concurrent save");
+                        let mut concurrent = find_ass_style_preset("box")
+                            .expect("box preset")
+                            .clone();
+                        concurrent.align = 8;
+                        concurrent.name = Some("并发更新".to_string());
+                        hook_store
+                            .save_custom_ass_style(Some(concurrent), snapshot.revision)
+                            .expect("concurrent save");
+                    }
+                })));
+            let result = tool_save_style_preset(
+                &ctx,
+                &json!({"id": "custom", "name": "我的补丁", "zh": {"scaleX": 88}}),
+                &control,
+            )
+            .await;
+            assert!(matches!(result, Err(AbortReason::Unauthorized)));
+            assert_eq!(
+                admit_calls.load(Ordering::SeqCst),
+                2,
+                "RevisionConflict 重试必须重新进入准入"
+            );
+            assert_eq!(
+                commit_calls.load(Ordering::SeqCst),
+                0,
+                "RevisionConflict 与被撤销重试均不得进入最终提交锁"
+            );
+            let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+            assert_eq!(snapshot.revision, 1, "被撤销的重试不得提升 revision");
+            assert!(snapshot.custom_ass_style.is_none());
+            let custom = snapshot
+                .custom_style_presets
+                .iter()
+                .find(|preset| preset.id == "custom")
+                .expect("concurrent custom");
+            assert_eq!(custom.style.align, 8);
+            assert_eq!(custom.name, "并发更新");
+            assert_eq!(custom.style.zh.scale_x, 100.0, "被撤销的补丁不得应用");
+        }
+
+        // 2b) 未撤销：RevisionConflict 重试重新准入并再次提交，合并并发更新与本次补丁。
+        {
+            let (_dir, ctx) = protocol_test_context_with_renderer(None);
+            let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+            let (_gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+            let admit_calls = Arc::new(AtomicUsize::new(0));
+            let commit_calls = Arc::new(AtomicUsize::new(0));
+            let mutate_calls = Arc::new(AtomicUsize::new(0));
+            let hook_store = Arc::clone(&ctx.presets);
+            let hook_admit_calls = Arc::clone(&admit_calls);
+            let hook_commit_calls = Arc::clone(&commit_calls);
+            let hook_mutate_calls = Arc::clone(&mutate_calls);
+            control.before_admit_hook = Some(Arc::new(move || {
+                hook_admit_calls.fetch_add(1, Ordering::SeqCst);
+            }));
+            control.before_commit_lock_hook = Some(Arc::new(move || {
+                hook_commit_calls.fetch_add(1, Ordering::SeqCst);
+            }));
+            ctx.presets
+                .set_before_mutate_lock_hook(Some(Arc::new(move || {
+                    if hook_mutate_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let snapshot = hook_store
+                            .load_snapshot()
+                            .expect("snapshot for concurrent save");
+                        let mut concurrent = find_ass_style_preset("box")
+                            .expect("box preset")
+                            .clone();
+                        concurrent.align = 8;
+                        concurrent.name = Some("并发更新".to_string());
+                        hook_store
+                            .save_custom_ass_style(Some(concurrent), snapshot.revision)
+                            .expect("concurrent save");
+                    }
+                })));
+            let result = tool_save_style_preset(
+                &ctx,
+                &json!({"marginV": 77, "zh": {"scaleX": 88}}),
+                &control,
+            )
+            .await;
+            let payload = match result {
+                Ok(Ok(ToolOutcome::SuccessJson(value))) => value,
+                _ => panic!("expected save success after retry"),
+            };
+            assert_eq!(
+                admit_calls.load(Ordering::SeqCst),
+                2,
+                "RevisionConflict 重试必须重新进入准入"
+            );
+            assert_eq!(
+                commit_calls.load(Ordering::SeqCst),
+                1,
+                "仅通过修订号校验的重试尝试进入最终提交锁"
+            );
+            assert_eq!(payload["revision"].as_u64(), Some(2));
+            assert_eq!(payload["preset"]["align"], 8);
+            assert_eq!(payload["preset"]["marginV"], 77);
+            assert_eq!(payload["preset"]["name"], "并发更新");
+            assert_eq!(payload["preset"]["zh"]["scaleX"].as_f64(), Some(88.0));
+            let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+            assert_eq!(snapshot.revision, 2);
+            assert!(snapshot.custom_ass_style.is_none());
+            let custom = snapshot
+                .custom_style_presets
+                .iter()
+                .find(|preset| preset.id == "custom")
+                .expect("custom preset");
+            assert_eq!(custom.style.align, 8);
+            assert_eq!(custom.style.margin_v, 77);
+            assert_eq!(custom.name, "并发更新");
+            assert_eq!(custom.style.zh.scale_x, 88.0);
+        }
+    }
+
+    #[tokio::test]
+    async fn save_style_preset_rejects_invalid_arguments_without_side_effects() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+        let save_schema = tool_infos()
+            .into_iter()
+            .find(|info| info.name == "subtitle_save_style_preset")
+            .expect("save style preset tool schema")
+            .input_schema;
+
+        fn schema_value_matches(schema: &Value, value: &Value) -> bool {
+            fn type_matches(schema_type: &Value, value: &Value) -> bool {
+                fn one(kind: &str, v: &Value) -> bool {
+                    match kind {
+                        "string" => v.is_string(),
+                        "integer" => v.is_i64() || v.is_u64(),
+                        "number" => v.is_number(),
+                        "boolean" => v.is_boolean(),
+                        "null" => v.is_null(),
+                        "object" => v.is_object(),
+                        "array" => v.is_array(),
+                        _ => true,
+                    }
+                }
+                match schema_type {
+                    Value::String(kind) => one(kind, value),
+                    Value::Array(items) => items
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|kind| one(kind, value)),
+                    _ => true,
+                }
+            }
+            if let Some(schema_type) = schema.get("type") {
+                if !type_matches(schema_type, value) {
+                    return false;
+                }
+            }
+            if let Some(text) = value.as_str() {
+                if let Some(min_len) = schema.get("minLength").and_then(Value::as_u64) {
+                    if (text.chars().count() as u64) < min_len {
+                        return false;
+                    }
+                }
+            }
+            if let Some(number) = value.as_f64() {
+                if let Some(min) = schema.get("minimum").and_then(Value::as_f64) {
+                    if number < min {
+                        return false;
+                    }
+                }
+                if let Some(max) = schema.get("maximum").and_then(Value::as_f64) {
+                    if number > max {
+                        return false;
+                    }
+                }
+            }
+            if let Some(obj) = value.as_object() {
+                if let Some(min_props) = schema.get("minProperties").and_then(Value::as_u64) {
+                    if (obj.len() as u64) < min_props {
+                        return false;
+                    }
+                }
+                if let Some(required) = schema.get("required").and_then(Value::as_array) {
+                    if required
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .any(|key| !obj.contains_key(key))
+                    {
+                        return false;
+                    }
+                }
+                let props = schema.get("properties").and_then(Value::as_object);
+                let deny_unknown =
+                    schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+                for (key, val) in obj {
+                    let Some(prop_schema) = props.and_then(|p| p.get(key)) else {
+                        if deny_unknown {
+                            return false;
+                        }
+                        continue;
+                    };
+                    if !schema_value_matches(prop_schema, val) {
+                        return false;
+                    }
+                }
+            }
+            if let Some(any_of) = schema.get("anyOf").and_then(Value::as_array) {
+                if !any_of.iter().any(|sub| schema_value_matches(sub, value)) {
+                    return false;
+                }
+            }
+            true
+        }
+
+        // 边界反例 1：`{"id":"p1","zh":{},"other":{}}` 必须同时被 JSON Schema 与解析器拒绝且不递增 revision。
+        for noop_args in [
+            json!({"id": "p1", "zh": {}, "other": {}}),
+            json!({"id": "CUSTOM"}),
+            json!({"id": "preset_abc"}),
+            json!({"zh": {}, "other": {}}),
+            json!({}),
+        ] {
+            assert!(
+                !schema_value_matches(&save_schema, &noop_args),
+                "JSON Schema 必须拒绝无意义空补丁：{noop_args}"
+            );
+            let (code, message) = call_tool_protocol_error(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                noop_args,
+            )
+            .await;
+            assert_eq!(code, -32602, "{message}");
+            assert!(message.contains("至少"), "{message}");
+        }
+
+        for (args, expected_fragment) in [
+            (json!({"id": "default", "align": 2}), "内置"),
+            (json!({"id": "cinematic", "align": 2}), "内置"),
+            (json!({"id": "默认", "align": 2}), "内置"),
+            (json!({"name": "默认", "align": 2}), "内置"),
+            (json!({"name": "4K 影院双语（鸿蒙）", "align": 2}), "内置"),
+            (json!({"id": "bad id", "align": 2}), "id"),
+            (json!({"id": "bad.id", "align": 2}), "id"),
+            (json!({"id": "a".repeat(65), "align": 2}), "id"),
+            (json!({"name": "名".repeat(65), "align": 2}), "name"),
+            (json!({"unknownKey": 1}), "未知参数"),
+            (json!({"zh": {"notAField": 1}}), "未知字段"),
+            (json!({"other": {"scaleX": 10}}), "scaleX"),
+            (json!({"zh": {"scaleX": 301}}), "scaleX"),
+            (json!({"zh": {"fontSize": 7}}), "fontSize"),
+            (json!({"other": {"fontSize": 301}}), "fontSize"),
+            (json!({"align": 0}), "align"),
+            (json!({"resX": 319}), "resX"),
+            (json!({"marginV": 2001}), "marginV"),
+            (json!({"primaryMarginV": 2001}), "primaryMarginV"),
+            (json!({"secondaryMarginV": -1}), "secondaryMarginV"),
+            (json!({"autoFitLongLine": "yes"}), "autoFitLongLine"),
+            (json!({"bilingualSeparateLayers": 1}), "bilingualSeparateLayers"),
+            (json!({"isDefault": "yes"}), "isDefault"),
+            (json!({"basePreset": 123}), "basePreset"),
+            (json!({"basePreset": "  "}), "basePreset"),
+            (json!({"encoding": 256}), "encoding"),
+            (json!({"name": "   "}), "name"),
+            (json!({"zh": {"color": "red"}}), "color"),
+            (json!({"zh": {"font": "  "}}), "font"),
+            (json!({"zh": {"bold": "yes"}}), "bold"),
+        ] {
+            let (code, message) = call_tool_protocol_error(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                args,
+            )
+            .await;
+            assert_eq!(code, -32602, "{message}");
+            assert!(
+                message.contains(expected_fragment),
+                "期望错误信息包含 {expected_fragment}，实际：{message}"
+            );
+        }
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 0);
+        assert!(snapshot.custom_ass_style.is_none());
+
+        // 边界反例 2：`{"id":"p1","primaryMarginV":null,"zh":{}}` 必须同时被 JSON Schema 与解析器接受，
+        // 并把既有 `p1.primaryMarginV=120` 清除为 `None`。
+        let seed_p1 = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"id": "p1", "name": "方案一", "primaryMarginV": 120}),
+            )
+            .await,
+        );
+        assert_eq!(seed_p1["preset"]["primaryMarginV"], 120);
+        let clear_args = json!({"id": "p1", "primaryMarginV": null, "zh": {}});
+        assert!(
+            schema_value_matches(&save_schema, &clear_args),
+            "JSON Schema 必须接受含有效可保存字段及空 zh 对象的补丁：{clear_args}"
+        );
+        let cleared_p1 = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                clear_args,
+            )
+            .await,
+        );
+        assert!(
+            cleared_p1["preset"].get("primaryMarginV").is_none(),
+            "primaryMarginV: null 应清除覆写：{}",
+            cleared_p1["preset"]
+        );
+        let snapshot_after_clear = ctx.presets.load_snapshot().expect("presets snapshot");
+        let p1_after = snapshot_after_clear
+            .custom_style_presets
+            .iter()
+            .find(|preset| preset.id == "p1")
+            .expect("p1");
+        assert_eq!(p1_after.style.primary_margin_v, None);
+        assert_eq!(snapshot_after_clear.revision, 2);
+
+        // #RRGGBBAA 与 ASS &H 颜色均合法，且在无既有 custom 时回退内置 default 预设。
+        let accepted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "zh": {"color": "#112233FF", "outlineColor": "&H00FF00FF&"},
+                    "other": {"color": "#AABBCC"}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(accepted["preset"]["zh"]["color"], "#112233FF");
+        assert_eq!(accepted["preset"]["zh"]["outlineColor"], "&H00FF00FF&");
+        assert_eq!(accepted["preset"]["other"]["color"], "#AABBCC");
+        assert_eq!(accepted["preset"]["zh"]["font"], "Noto Sans SC");
+    }
+
+    #[tokio::test]
+    async fn save_style_preset_renders_css_alpha_colors() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+        let saved = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "zh": {
+                        "color": "#112233FF",
+                        "outlineColor": "#44556600"
+                    }
+                }),
+            )
+            .await,
+        );
+        assert_eq!(saved["preset"]["zh"]["color"], "#112233FF");
+        assert_eq!(saved["preset"]["zh"]["outlineColor"], "#44556600");
+
+        let converted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({
+                    "srt": "1\n00:00:01,000 --> 00:00:02,000\n中文\n",
+                    "preset": "custom"
+                }),
+            )
+            .await,
+        );
+        let ass = converted["ass"].as_str().expect("ass text");
+        let default_line = ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("default style");
+        let columns: Vec<&str> = default_line.split(',').collect();
+        assert_eq!(columns[3], "&H00332211", "{default_line}");
+        assert_eq!(columns[5], "&HFF665544", "{default_line}");
+    }
+
+    #[tokio::test]
+    async fn multi_style_presets_save_and_list_roundtrip() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+
+        let listed = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed["count"].as_u64(), Some(6));
+        assert_eq!(listed["defaultPresetId"], "default");
+        let initial_items = listed["presets"].as_array().expect("presets array");
+        assert_eq!(initial_items.len(), 6);
+        for (id, name) in [
+            ("default", "默认"),
+            ("cinematic", "电影感"),
+            ("large", "大字号"),
+            ("box", "底框"),
+            ("cinema_4k_harmony", "4K 影院双语（鸿蒙）"),
+            ("cinema_1080p_harmony", "1080p 影院双语（鸿蒙）"),
+        ] {
+            let item = initial_items
+                .iter()
+                .find(|item| item["id"] == id)
+                .unwrap_or_else(|| panic!("missing builtin preset {id}"));
+            assert_eq!(item["name"], name);
+            assert_eq!(item["builtIn"], true);
+            assert_eq!(item["isDefault"], id == "default");
+        }
+        let harmony = initial_items
+            .iter()
+            .find(|item| item["id"] == "cinema_4k_harmony")
+            .expect("cinema_4k_harmony");
+        assert_eq!(harmony["primaryMarginV"].as_u64(), Some(120));
+        assert_eq!(harmony["secondaryMarginV"].as_u64(), Some(42));
+        assert_eq!(harmony["zh"]["scaleX"].as_f64(), Some(88.0));
+        assert_eq!(harmony["other"]["scaleX"].as_f64(), Some(96.0));
+
+        let created = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "id": "cinema_4k_custom",
+                    "name": " 4K 自定义 ",
+                    "basePreset": "cinema_4k_harmony",
+                    "isDefault": true,
+                    "primaryMarginV": 130,
+                    "secondaryMarginV": 44,
+                    "autoFitLongLine": true,
+                    "bilingualSeparateLayers": false,
+                    "zh": {"scaleX": 90}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(created["created"], true);
+        assert_eq!(created["defaultPresetId"], "cinema_4k_custom");
+        assert_eq!(created["revision"].as_u64(), Some(1));
+        assert_eq!(created["preset"]["id"], "cinema_4k_custom");
+        assert_eq!(created["preset"]["name"], "4K 自定义");
+        assert_eq!(created["preset"]["builtIn"], false);
+        assert_eq!(created["preset"]["isDefault"], true);
+        assert_eq!(created["preset"]["resX"], 3840);
+        assert_eq!(created["preset"]["resY"], 2160);
+        assert_eq!(created["preset"]["marginV"], 42);
+        assert_eq!(created["preset"]["primaryMarginV"], 130);
+        assert_eq!(created["preset"]["secondaryMarginV"], 44);
+        assert_eq!(created["preset"]["autoFitLongLine"], true);
+        assert_eq!(created["preset"]["bilingualSeparateLayers"], false);
+        assert_eq!(created["preset"]["zh"]["font"], "HarmonyOS Sans SC");
+        assert_eq!(created["preset"]["zh"]["scaleX"].as_f64(), Some(90.0));
+        assert_eq!(created["preset"]["other"]["font"], "Open Sans SemiCondensed");
+        assert_eq!(created["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+
+        let auto = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"name": "自动命名方案", "align": 8}),
+            )
+            .await,
+        );
+        assert_eq!(auto["created"], true);
+        assert_eq!(auto["revision"].as_u64(), Some(2));
+        assert_eq!(auto["defaultPresetId"], "cinema_4k_custom");
+        let auto_id = auto["preset"]["id"].as_str().expect("auto id");
+        assert!(auto_id.starts_with("preset_"), "{auto_id}");
+        assert_eq!(auto_id.len(), 15, "{auto_id}");
+        assert!(auto_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_' || byte == b'-'));
+        assert_eq!(auto["preset"]["name"], "自动命名方案");
+        assert_eq!(auto["preset"]["align"], 8);
+        assert_eq!(auto["preset"]["marginV"], 22);
+        assert_eq!(auto["preset"]["isDefault"], false);
+
+        let updated = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "id": "CINEMA_4K_CUSTOM",
+                    "name": "4K 改名",
+                    "primaryMarginV": null,
+                    "zh": {"fontSize": 160}
+                }),
+            )
+            .await,
+        );
+        assert_eq!(updated["created"], false);
+        assert_eq!(updated["revision"].as_u64(), Some(3));
+        assert_eq!(updated["defaultPresetId"], "cinema_4k_custom");
+        assert_eq!(updated["preset"]["id"], "cinema_4k_custom");
+        assert_eq!(updated["preset"]["name"], "4K 改名");
+        assert_eq!(updated["preset"]["isDefault"], true);
+        assert_eq!(updated["preset"]["zh"]["fontSize"].as_f64(), Some(160.0));
+        assert_eq!(updated["preset"]["zh"]["scaleX"].as_f64(), Some(90.0));
+        assert_eq!(updated["preset"]["other"]["scaleX"].as_f64(), Some(96.0));
+        assert!(
+            updated["preset"].get("primaryMarginV").is_none(),
+            "null 应清除 primaryMarginV：{}",
+            updated["preset"]
+        );
+
+        let listed_after = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed_after["count"].as_u64(), Some(8));
+        assert_eq!(listed_after["defaultPresetId"], "cinema_4k_custom");
+        let items = listed_after["presets"].as_array().expect("presets array");
+        assert_eq!(items.iter().filter(|item| item["builtIn"] == true).count(), 6);
+        assert_eq!(items.iter().filter(|item| item["builtIn"] == false).count(), 2);
+        let default_items: Vec<&str> = items
+            .iter()
+            .filter(|item| item["isDefault"] == true)
+            .filter_map(|item| item["id"].as_str())
+            .collect();
+        assert_eq!(default_items, vec!["cinema_4k_custom"]);
+        let custom_item = items
+            .iter()
+            .find(|item| item["id"] == "cinema_4k_custom")
+            .expect("custom preset entry");
+        assert_eq!(custom_item, &updated["preset"]);
+        let auto_item = items
+            .iter()
+            .find(|item| item["id"] == auto_id)
+            .expect("auto id preset entry");
+        assert_eq!(auto_item["builtIn"], false);
+        assert_eq!(auto_item["isDefault"], false);
+        assert_eq!(auto_item["name"], "自动命名方案");
+
+        let cleared = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"id": "cinema_4k_custom", "isDefault": false}),
+            )
+            .await,
+        );
+        assert_eq!(cleared["created"], false);
+        assert_eq!(cleared["revision"].as_u64(), Some(4));
+        assert_eq!(cleared["defaultPresetId"], "default");
+        assert_eq!(cleared["preset"]["isDefault"], false);
+        let listed_cleared = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed_cleared["defaultPresetId"], "default");
+        let cleared_items = listed_cleared["presets"].as_array().expect("presets array");
+        let default_item = cleared_items
+            .iter()
+            .find(|item| item["id"] == "default")
+            .expect("default preset item");
+        assert_eq!(default_item["isDefault"], true);
+        assert_eq!(
+            cleared_items
+                .iter()
+                .filter(|item| item["isDefault"] == true)
+                .count(),
+            1
+        );
+
+        // 内置 ID / 名称、重名、未知 basePreset、空补丁均以 -32602 拒绝且不提升 revision。
+        for (args, expected_fragment) in [
+            (json!({"id": "cinematic", "align": 2}), "内置"),
+            (json!({"name": "电影感", "align": 2}), "内置"),
+            (
+                json!({"id": "duplicate_id", "name": "4K 改名", "align": 2}),
+                "重复",
+            ),
+            (
+                json!({"name": "未知基底方案", "basePreset": "not-exists", "align": 2}),
+                "basePreset",
+            ),
+            (json!({"id": "cinema_4k_custom"}), "至少"),
+        ] {
+            let (code, message) = call_tool_protocol_error(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                args,
+            )
+            .await;
+            assert_eq!(code, -32602, "{message}");
+            assert!(
+                message.contains(expected_fragment),
+                "期望错误信息包含 {expected_fragment}，实际：{message}"
+            );
+        }
+        assert_eq!(
+            ctx.presets.load_snapshot().unwrap().revision,
+            4,
+            "被拒绝的保存不得提升 revision"
+        );
+
+        // 旧版省略 id 与 name 的调用仍原地维护 custom 槽位。
+        let legacy_first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"align": 3, "marginV": 33, "zh": {"fontSize": 24}}),
+            )
+            .await,
+        );
+        assert_eq!(legacy_first["created"], true);
+        assert_eq!(legacy_first["preset"]["id"], "custom");
+        assert_eq!(legacy_first["preset"]["name"], "自定义");
+        let legacy_second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"marginV": 44}),
+            )
+            .await,
+        );
+        assert_eq!(legacy_second["created"], false);
+        assert_eq!(legacy_second["revision"].as_u64(), Some(6));
+        assert_eq!(legacy_second["preset"]["id"], "custom");
+        assert_eq!(legacy_second["preset"]["name"], "自定义");
+        assert_eq!(legacy_second["preset"]["marginV"], 44);
+        assert_eq!(legacy_second["preset"]["align"], 3);
+        assert_eq!(
+            legacy_second["preset"]["zh"]["fontSize"].as_f64(),
+            Some(24.0)
+        );
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.custom_style_presets.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn delete_style_preset_handles_default_fallback_and_guards() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+
+        let first = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({
+                    "id": "p1",
+                    "name": "方案一",
+                    "align": 3,
+                    "isDefault": true
+                }),
+            )
+            .await,
+        );
+        assert_eq!(first["defaultPresetId"], "p1");
+        let second = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"id": "p2", "name": "方案二", "marginV": 55}),
+            )
+            .await,
+        );
+        assert_eq!(second["revision"].as_u64(), Some(2));
+        assert_eq!(second["defaultPresetId"], "p1");
+
+        // 参数缺失 / 空 id / 未知字段均以 -32602 拒绝。
+        for (args, expected_fragment) in [
+            (json!({}), "id"),
+            (json!({"id": "   "}), "id"),
+            (json!({"id": 123}), "id"),
+            (json!({"id": "p1", "extra": true}), "未知参数"),
+        ] {
+            let (code, message) = call_tool_protocol_error(
+                &ctx,
+                &control,
+                "subtitle_delete_style_preset",
+                args,
+            )
+            .await;
+            assert_eq!(code, -32602, "{message}");
+            assert!(
+                message.contains(expected_fragment),
+                "期望错误信息包含 {expected_fragment}，实际：{message}"
+            );
+        }
+
+        // 内置预设（ID 与中文名）与不存在的 ID 均明确拒绝且无副作用。
+        for (args, expected_fragment) in [
+            (json!({"id": "default"}), "内置"),
+            (json!({"id": "CINEMATIC"}), "内置"),
+            (json!({"id": "默认"}), "内置"),
+            (json!({"id": "4K 影院双语（鸿蒙）"}), "内置"),
+            (json!({"id": "missing"}), "找不到"),
+        ] {
+            let (code, message) = call_tool_protocol_error(
+                &ctx,
+                &control,
+                "subtitle_delete_style_preset",
+                args,
+            )
+            .await;
+            assert_eq!(code, -32602, "{message}");
+            assert!(
+                message.contains(expected_fragment),
+                "期望错误信息包含 {expected_fragment}，实际：{message}"
+            );
+        }
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 2);
+        assert_eq!(snapshot.custom_style_presets.len(), 2);
+
+        // 删除当前默认自定义方案：deletedPreset 保留删除前 isDefault，默认回退内置 default。
+        let deleted_default = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_delete_style_preset",
+                json!({"id": "P1"}),
+            )
+            .await,
+        );
+        assert_eq!(deleted_default["revision"].as_u64(), Some(3));
+        assert_eq!(deleted_default["defaultPresetId"], "default");
+        assert_eq!(deleted_default["deletedPreset"]["id"], "p1");
+        assert_eq!(deleted_default["deletedPreset"]["name"], "方案一");
+        assert_eq!(deleted_default["deletedPreset"]["builtIn"], false);
+        assert_eq!(deleted_default["deletedPreset"]["isDefault"], true);
+        assert_eq!(deleted_default["deletedPreset"]["align"], 3);
+
+        let listed = success_payload(
+            &call_tool_result(&ctx, &control, "subtitle_list_style_presets", json!({})).await,
+        );
+        assert_eq!(listed["count"].as_u64(), Some(7));
+        assert_eq!(listed["defaultPresetId"], "default");
+        let items = listed["presets"].as_array().expect("presets array");
+        assert!(items.iter().all(|item| item["id"] != "p1"));
+        let default_item = items
+            .iter()
+            .find(|item| item["id"] == "default")
+            .expect("default item");
+        assert_eq!(default_item["isDefault"], true);
+
+        // 删除非默认方案：默认保持 default，id 忽略 ASCII 大小写。
+        let deleted_other = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_delete_style_preset",
+                json!({"id": "P2"}),
+            )
+            .await,
+        );
+        assert_eq!(deleted_other["revision"].as_u64(), Some(4));
+        assert_eq!(deleted_other["defaultPresetId"], "default");
+        assert_eq!(deleted_other["deletedPreset"]["id"], "p2");
+        assert_eq!(deleted_other["deletedPreset"]["name"], "方案二");
+        assert_eq!(deleted_other["deletedPreset"]["marginV"], 55);
+        assert_eq!(deleted_other["deletedPreset"]["isDefault"], false);
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert!(snapshot.custom_style_presets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn delete_style_preset_enforces_permission_and_retries_revision_conflict() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+        let saved = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_save_style_preset",
+                json!({"id": "p1", "name": "方案一"}),
+            )
+            .await,
+        );
+        assert_eq!(saved["revision"].as_u64(), Some(1));
+
+        // 仅 read_info：删除必须被权限矩阵拒绝且零副作用。
+        let read_only_policy = McpPolicySnapshot::new(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+            1,
+        );
+        let (_gate, restricted_control) =
+            gated_control_with_policy(CancelSource::new(), read_only_policy);
+        let restricted = call_tool_result(
+            &ctx,
+            &restricted_control,
+            "subtitle_delete_style_preset",
+            json!({"id": "p1"}),
+        )
+        .await;
+        assert_eq!(restricted["isError"], true, "{restricted}");
+        let text = restricted["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("subtitle_delete_style_preset"), "{text}");
+        assert!(text.contains("local_process"), "{text}");
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.custom_style_presets.len(), 1);
+
+        // 首次提交因并发更新触发 RevisionConflict，重试读取新快照并完成删除。
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (_gate, mut retry_control) =
+            gated_control_with_policy(CancelSource::new(), policy);
+        let admit_calls = Arc::new(AtomicUsize::new(0));
+        let commit_calls = Arc::new(AtomicUsize::new(0));
+        let mutate_calls = Arc::new(AtomicUsize::new(0));
+        let hook_store = Arc::clone(&ctx.presets);
+        let hook_admit_calls = Arc::clone(&admit_calls);
+        let hook_commit_calls = Arc::clone(&commit_calls);
+        let hook_mutate_calls = Arc::clone(&mutate_calls);
+        retry_control.before_admit_hook = Some(Arc::new(move || {
+            hook_admit_calls.fetch_add(1, Ordering::SeqCst);
+        }));
+        retry_control.before_commit_lock_hook = Some(Arc::new(move || {
+            hook_commit_calls.fetch_add(1, Ordering::SeqCst);
+        }));
+        ctx.presets
+            .set_before_mutate_lock_hook(Some(Arc::new(move || {
+                if hook_mutate_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                    let snapshot = hook_store
+                        .load_snapshot()
+                        .expect("snapshot for concurrent save");
+                    hook_store
+                        .set_default_style_preset("p1", snapshot.revision)
+                        .expect("concurrent default change");
+                }
+            })));
+        let deleted = success_payload(
+            &call_tool_result(
+                &ctx,
+                &retry_control,
+                "subtitle_delete_style_preset",
+                json!({"id": "p1"}),
+            )
+            .await,
+        );
+        assert_eq!(
+            admit_calls.load(Ordering::SeqCst),
+            2,
+            "RevisionConflict 重试必须重新进入准入"
+        );
+        assert_eq!(
+            commit_calls.load(Ordering::SeqCst),
+            1,
+            "仅通过修订号校验的重试尝试进入最终提交锁"
+        );
+        assert_eq!(deleted["revision"].as_u64(), Some(3));
+        assert_eq!(deleted["defaultPresetId"], "default");
+        assert_eq!(deleted["deletedPreset"]["id"], "p1");
+        assert_eq!(
+            deleted["deletedPreset"]["isDefault"], true,
+            "重试时新快照已把 p1 设为默认，删除后应回退内置 default"
+        );
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 3);
+        assert!(snapshot.custom_style_presets.is_empty());
+    }
+
+    #[tokio::test]
+    async fn srt_to_ass_merges_extended_options_and_custom_preset() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(McpPermissions::all(), Vec::new());
+        let long_english = "a".repeat(55);
+        let srt = format!("1\n00:00:01,000 --> 00:00:02,000\n中文\n{long_english}\n");
+
+        let merged = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({
+                    "srt": srt,
+                    "preset": "default",
+                    "options": {
+                        "primaryMarginV": 88,
+                        "secondaryMarginV": 24,
+                        "secondaryOutline": 5.5,
+                        "secondaryShadow": 3.0,
+                        "autoFitLongLine": true
+                    }
+                }),
+            )
+            .await,
+        );
+        let merged_ass = merged["ass"].as_str().expect("ass text");
+        let default_line = merged_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("default style");
+        assert_eq!(default_line.split(',').nth(21), Some("88"));
+        let secondary_line = merged_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Secondary,"))
+            .expect("secondary style");
+        assert_eq!(secondary_line.split(',').nth(16), Some("5.5"));
+        assert_eq!(secondary_line.split(',').nth(17), Some("3"));
+        assert_eq!(secondary_line.split(',').nth(21), Some("24"));
+        assert!(
+            merged_ass.contains(&format!(",,{{\\fscx80\\fs12}}{long_english}")),
+            "{merged_ass}"
+        );
+
+        let custom = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_srt_to_ass",
+                json!({
+                    "srt": "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+                    "preset": "custom",
+                    "options": {"playResX": 1280, "primaryMarginV": 55, "gap": 10}
+                }),
+            )
+            .await,
+        );
+        let custom_ass = custom["ass"].as_str().expect("custom ass text");
+        assert!(custom_ass.contains("PlayResX: 1280\n"), "{custom_ass}");
+        let custom_default = custom_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("custom default style");
+        assert_eq!(custom_default.split(',').nth(21), Some("55"));
+
+        let (status, body) = run_rpc(
+            &ctx,
+            &control,
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "subtitle_srt_to_ass",
+                    "arguments": {
+                        "srt": "1\n00:00:01,000 --> 00:00:02,000\nHello\n",
+                        "options": {"notARealField": true}
+                    }
+                }
+            }),
+        )
+        .await;
+        assert_eq!(status, 200);
+        let body = body.expect("response body");
+        assert_eq!(body["error"]["code"].as_i64(), Some(-32602), "{body}");
     }
 
     #[tokio::test]
@@ -10347,6 +13221,601 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn derive_bilingual_variant_merges_preset_and_ass_options() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(local_no_file_permissions(), Vec::new());
+
+        let result = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                    "baseFileName": "merged",
+                    "variants": [
+                        {
+                            "id": "ass-merged",
+                            "format": "ass",
+                            "mode": "bilingual",
+                            "stylePreset": "default",
+                            "assOptions": {
+                                "primaryMarginV": 88,
+                                "secondaryMarginV": 24,
+                                "secondaryOutline": 5.5,
+                                "secondaryShadow": 3.0,
+                                "autoFitLongLine": true
+                            }
+                        },
+                        {
+                            "id": "ass-custom",
+                            "format": "ass",
+                            "mode": "target_only",
+                            "stylePreset": "custom",
+                            "assOptions": {
+                                "playResX": 1280,
+                                "primaryMarginV": 66
+                            }
+                        }
+                    ]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(result["allWritten"], true, "{result}");
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+
+        let merged_ass =
+            std::fs::read_to_string(files[0]["path"].as_str().unwrap()).expect("merged ass");
+        let default_line = merged_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("default style");
+        assert_eq!(default_line.split(',').nth(21), Some("88"));
+        let secondary_line = merged_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Secondary,"))
+            .expect("secondary style");
+        assert_eq!(secondary_line.split(',').nth(16), Some("5.5"));
+        assert_eq!(secondary_line.split(',').nth(17), Some("3"));
+        assert_eq!(secondary_line.split(',').nth(21), Some("24"));
+
+        let custom_ass =
+            std::fs::read_to_string(files[1]["path"].as_str().unwrap()).expect("custom ass");
+        assert!(custom_ass.contains("PlayResX: 1280\n"), "{custom_ass}");
+        let custom_default = custom_ass
+            .lines()
+            .find(|line| line.starts_with("Style: Default,"))
+            .expect("custom default style");
+        assert_eq!(custom_default.split(',').nth(21), Some("66"));
+
+        let invalid = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "baseFileName": "invalid-options",
+                "variants": [
+                    {"id": "bad", "format": "ass", "assOptions": {"notARealField": 1}}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(invalid["isError"], true, "{invalid}");
+        let message = tool_error_text(&invalid);
+        assert!(message.contains("assOptions"), "{message}");
+
+        // MCP schema：variants.items.properties.assOptions 必须声明完整 properties 且禁止未知字段。
+        let infos = tool_infos();
+        let derive_schema = &infos
+            .iter()
+            .find(|info| info.name == "subtitle_derive_bilingual")
+            .expect("derive tool schema")
+            .input_schema;
+        let ass_options_schema =
+            &derive_schema["properties"]["variants"]["items"]["properties"]["assOptions"];
+        assert_eq!(ass_options_schema["type"], "object");
+        assert_eq!(ass_options_schema["additionalProperties"], false);
+        let props = ass_options_schema["properties"]
+            .as_object()
+            .expect("assOptions.properties");
+        for key in [
+            "primaryMarginV",
+            "secondaryMarginV",
+            "secondaryOutline",
+            "secondaryShadow",
+            "autoFitLongLine",
+            "gap",
+            "primaryScaleX",
+            "secondaryFont",
+            "secondaryFontSize",
+            "secondaryScaleX",
+            "secondaryColor",
+            "secondaryOutlineColor",
+            "secondaryBold",
+            "secondaryItalic",
+        ] {
+            assert!(props.contains_key(key), "assOptions schema missing {key}");
+        }
+        let mut expected_keys: Vec<String> = serde_json::to_value(SrtToAssOptions::default())
+            .expect("serialize options")
+            .as_object()
+            .expect("options object")
+            .keys()
+            .cloned()
+            .collect();
+        expected_keys.sort();
+        let mut actual_keys: Vec<String> = props.keys().cloned().collect();
+        actual_keys.sort();
+        assert_eq!(actual_keys, expected_keys, "assOptions schema fields must match SrtToAssOptions");
+
+        let srt_to_ass_schema = &infos
+            .iter()
+            .find(|info| info.name == "subtitle_srt_to_ass")
+            .expect("srt_to_ass tool schema")
+            .input_schema;
+        assert_eq!(
+            srt_to_ass_schema["properties"]["options"]["properties"],
+            ass_options_schema["properties"]
+        );
+        assert_eq!(
+            srt_to_ass_schema["properties"]["options"]["additionalProperties"],
+            false
+        );
+
+        fn type_matches(schema_type: &Value, value: &Value) -> bool {
+            fn one(t: &str, v: &Value) -> bool {
+                match t {
+                    "string" => v.is_string(),
+                    "integer" => v.is_i64() || v.is_u64(),
+                    "number" => v.is_number(),
+                    "boolean" => v.is_boolean(),
+                    "null" => v.is_null(),
+                    "object" => v.is_object(),
+                    "array" => v.is_array(),
+                    _ => true,
+                }
+            }
+            match schema_type {
+                Value::String(s) => one(s, value),
+                Value::Array(items) => items
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .any(|s| one(s, value)),
+                _ => true,
+            }
+        }
+        fn validates_object_schema(schema: &Value, value: &Value) -> bool {
+            let Some(obj) = value.as_object() else {
+                return false;
+            };
+            let props = schema.get("properties").and_then(Value::as_object);
+            let deny_unknown =
+                schema.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+            for (key, val) in obj {
+                let Some(prop_schema) = props.and_then(|p| p.get(key)) else {
+                    if deny_unknown {
+                        return false;
+                    }
+                    continue;
+                };
+                if !type_matches(&prop_schema["type"], val) {
+                    return false;
+                }
+            }
+            true
+        }
+        assert!(
+            validates_object_schema(ass_options_schema, &json!({"primaryMarginV": 77})),
+            "valid assOptions should pass schema"
+        );
+        assert!(
+            !validates_object_schema(ass_options_schema, &json!({"notARealField": 1})),
+            "unknown assOptions field should be rejected by schema"
+        );
+    }
+
+    #[tokio::test]
+    async fn derive_bilingual_unified_rules_and_file_names_end_to_end() {
+        let (dir, ctx) = protocol_test_context_with_renderer(None);
+        let output_dir = dir.path().join("allowed-output");
+        std::fs::create_dir_all(&output_dir).unwrap();
+        let canonical_output = std::fs::canonicalize(&output_dir).unwrap();
+        let control = policy_control(full_file_permissions(), vec![canonical_output.clone()]);
+
+        let bilingual_srt = "1\n00:00:01,000 --> 00:00:02,000\n{\\an8}<i>你好,世界，，再见。</i>\n<i>Hello, world! Wait--what?</i>\n\n2\n00:00:02,000 --> 00:00:03,000\n<i>圆周率 3.14，时间 12:30，</i>\n<i>don't stop! a,b...c</i>\n";
+        let result = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": bilingual_srt,
+                    "outputDir": output_dir.to_string_lossy(),
+                    "variants": [
+                        {
+                            "fileName": "生化危机：爆发夜 (2026).chs.srt",
+                            "format": "srt",
+                            "contentMode": "target_only",
+                            "cleanup": { "stripHtmlTags": true, "stripAssTags": true },
+                            "zhPunctuation": { "mode": "keep_only", "keepChars": "，？！" }
+                        },
+                        {
+                            "fileName": "生化危机：爆发夜 (2026).chs&eng.4k.ass",
+                            "format": "ass",
+                            "contentMode": "bilingual",
+                            "bilingualOrder": "target_first",
+                            "cleanup": { "stripHtmlTags": true, "stripAssTags": true, "collapseLines": true },
+                            "zhPunctuation": { "mode": "strip_all" },
+                            "enPunctuation": {
+                                "mode": "keep_only",
+                                "keepChars": "!?",
+                                "preserveContractionApostrophe": true,
+                                "replaceSeparatorsWithSpace": true
+                            },
+                            "stylePreset": "custom"
+                        }
+                    ]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(result["allWritten"], true, "{result}");
+        assert_eq!(result["writtenCount"].as_u64(), Some(2));
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        let first_id = files[0]["id"].as_str().expect("auto id");
+        let second_id = files[1]["id"].as_str().expect("auto id");
+        assert!(!first_id.is_empty(), "{result}");
+        assert!(!second_id.is_empty(), "{result}");
+        assert_ne!(first_id, second_id, "{result}");
+
+        let srt_path = canonical_output.join("生化危机：爆发夜 (2026).chs.srt");
+        let ass_path = canonical_output.join("生化危机：爆发夜 (2026).chs&eng.4k.ass");
+        assert_eq!(
+            files[0]["path"].as_str().map(std::path::PathBuf::from),
+            Some(srt_path.clone())
+        );
+        assert_eq!(
+            files[1]["path"].as_str().map(std::path::PathBuf::from),
+            Some(ass_path.clone())
+        );
+
+        let srt_content = std::fs::read_to_string(&srt_path).expect("derived srt");
+        assert!(srt_content.contains("你好，世界，再见"), "{srt_content}");
+        assert!(
+            srt_content.contains("圆周率 3.14，时间 12:30"),
+            "{srt_content}"
+        );
+        assert!(!srt_content.contains("<i>"), "{srt_content}");
+        assert!(!srt_content.contains("{\\an8}"), "{srt_content}");
+        assert!(!srt_content.contains("Hello"), "{srt_content}");
+
+        let ass_content = std::fs::read_to_string(&ass_path).expect("derived ass");
+        assert!(ass_content.contains("[Script Info]"), "{ass_content}");
+        assert!(ass_content.contains("你好 世界 再见"), "{ass_content}");
+        assert!(ass_content.contains("Hello world! Wait what?"), "{ass_content}");
+        assert!(
+            ass_content.contains("圆周率 3.14 时间 12:30"),
+            "{ass_content}"
+        );
+        assert!(
+            ass_content.contains("don't stop! a b c"),
+            "{ass_content}"
+        );
+        assert!(!ass_content.contains("<i>"), "{ass_content}");
+        assert!(!ass_content.contains("{\\an8}"), "{ass_content}");
+
+        // fileName 仍必须经过导出目标校验：扩展名与 format 不一致时拒绝写入。
+        let wrong_ext = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": bilingual_srt,
+                "outputDir": output_dir.to_string_lossy(),
+                "variants": [
+                    {
+                        "fileName": "wrong-ext.ass",
+                        "format": "srt",
+                        "contentMode": "target_only"
+                    }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(wrong_ext["isError"], true, "{wrong_ext}");
+        assert!(!canonical_output.join("wrong-ext.ass").exists());
+
+        // MCP schema：variants 项及清理/标点规则字段必须显式声明并禁止未知字段。
+        let infos = tool_infos();
+        let derive_schema = &infos
+            .iter()
+            .find(|info| info.name == "subtitle_derive_bilingual")
+            .expect("derive tool schema")
+            .input_schema;
+        let items = &derive_schema["properties"]["variants"]["items"];
+        assert_eq!(items["additionalProperties"], false);
+        let props = items["properties"].as_object().expect("variant properties");
+        for key in [
+            "fileName",
+            "contentMode",
+            "cleanup",
+            "zhPunctuation",
+            "enPunctuation",
+        ] {
+            assert!(props.contains_key(key), "variant schema missing {key}");
+        }
+        let cleanup_schema = &props["cleanup"];
+        assert_eq!(cleanup_schema["additionalProperties"], false);
+        let cleanup_props = cleanup_schema["properties"]
+            .as_object()
+            .expect("cleanup properties");
+        for key in ["stripHtmlTags", "stripAssTags", "collapseLines"] {
+            assert!(cleanup_props.contains_key(key), "cleanup schema missing {key}");
+        }
+        let zh_schema = &props["zhPunctuation"];
+        assert_eq!(zh_schema["additionalProperties"], false);
+        let zh_props = zh_schema["properties"].as_object().expect("zh properties");
+        for key in ["mode", "keepChars"] {
+            assert!(zh_props.contains_key(key), "zhPunctuation schema missing {key}");
+        }
+        let en_schema = &props["enPunctuation"];
+        assert_eq!(en_schema["additionalProperties"], false);
+        let en_props = en_schema["properties"].as_object().expect("en properties");
+        for key in [
+            "mode",
+            "keepChars",
+            "preserveContractionApostrophe",
+            "replaceSeparatorsWithSpace",
+        ] {
+            assert!(en_props.contains_key(key), "enPunctuation schema missing {key}");
+        }
+    }
+
+    #[tokio::test]
+    async fn derive_bilingual_mixed_auto_explicit_ids_and_duplicate_file_names() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let control = policy_control(local_no_file_permissions(), Vec::new());
+
+        // 自动 ID 必须预保留后续显式 ID，避免冲突。
+        let result = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                    "baseFileName": "mixed",
+                    "variants": [
+                        {"format": "srt", "mode": "bilingual"},
+                        {"id": "srt_bilingual_0", "format": "srt", "mode": "bilingual"}
+                    ]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(result["allWritten"], true, "{result}");
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["id"], "srt_bilingual_0_2");
+        assert_eq!(files[1]["id"], "srt_bilingual_0");
+        let path0 = files[0]["path"].as_str().expect("path0");
+        let path1 = files[1]["path"].as_str().expect("path1");
+        assert_ne!(path0, path1);
+        assert!(path0.ends_with("mixed.srt_bilingual_0_2.srt"), "{path0}");
+        assert!(path1.ends_with("mixed.srt_bilingual_0.srt"), "{path1}");
+        assert!(std::path::Path::new(path0).exists());
+        assert!(std::path::Path::new(path1).exists());
+
+        // fileName 推导的自动 ID 同时避开显式 movie / movie_2。
+        let result = success_payload(
+            &call_tool_result(
+                &ctx,
+                &control,
+                "subtitle_derive_bilingual",
+                json!({
+                    "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                    "baseFileName": "ids",
+                    "variants": [
+                        {"fileName": "movie.srt", "format": "srt"},
+                        {"id": "movie", "format": "srt"},
+                        {"id": "movie_2", "format": "srt"}
+                    ]
+                }),
+            )
+            .await,
+        );
+        assert_eq!(result["allWritten"], true, "{result}");
+        let files = result["files"].as_array().expect("files");
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0]["id"], "movie_3");
+        assert_eq!(files[1]["id"], "movie");
+        assert_eq!(files[2]["id"], "movie_2");
+        assert!(files[0]["path"]
+            .as_str()
+            .is_some_and(|path| path.ends_with("movie.srt")));
+
+        // 多个变体解析到同一目标文件名时逐文件报告，首次成功、第二次失败。
+        let duplicate_target = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "variants": [
+                    {"fileName": "same-target.srt", "format": "srt"},
+                    {"fileName": "same-target.srt", "format": "srt"}
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(duplicate_target["isError"], true, "{duplicate_target}");
+        let payload_text = duplicate_target["content"][0]["text"]
+            .as_str()
+            .expect("duplicate target payload");
+        let payload: Value =
+            serde_json::from_str(payload_text).expect("duplicate target payload json");
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let files = payload["files"].as_array().expect("files");
+        assert_eq!(files.len(), 2);
+        assert_eq!(files[0]["status"], "written");
+        assert_eq!(files[1]["status"], "failed");
+        assert_ne!(files[0]["id"], files[1]["id"]);
+        let exports_dir = ctx.paths.data_dir.join("exports");
+        assert!(exports_dir.join("same-target.srt").exists());
+
+        // overwrite: true 下同批次两个变体目标相同：必须拒绝覆盖前序变体产物。
+        let same_target_conflict = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "variants": [
+                    {"fileName": "same-target.srt", "format": "srt", "mode": "target_only"},
+                    {"fileName": "same-target.srt", "format": "srt", "mode": "original_only"}
+                ],
+                "overwrite": true
+            }),
+        )
+        .await;
+        assert_eq!(
+            same_target_conflict["isError"], true,
+            "{same_target_conflict}"
+        );
+        let payload_text = same_target_conflict["content"][0]["text"]
+            .as_str()
+            .expect("same target conflict payload");
+        let payload: Value =
+            serde_json::from_str(payload_text).expect("same target conflict payload json");
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let same_target_path = exports_dir.join("same-target.srt");
+        let content = std::fs::read_to_string(&same_target_path).expect("same-target content");
+        assert!(content.contains("你好，世界！"), "{content}");
+        assert!(!content.contains("Hello"), "{content}");
+
+        // 省略 fileName 的默认目标与显式 fileName 相同，同样必须拒绝覆盖。
+        let derived_name_conflict = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "baseFileName": "mixed",
+                "variants": [
+                    {"id": "one", "format": "srt", "mode": "target_only"},
+                    {"fileName": "mixed.one.srt", "format": "srt", "mode": "original_only"}
+                ],
+                "overwrite": true
+            }),
+        )
+        .await;
+        assert_eq!(
+            derived_name_conflict["isError"], true,
+            "{derived_name_conflict}"
+        );
+        let payload_text = derived_name_conflict["content"][0]["text"]
+            .as_str()
+            .expect("derived name conflict payload");
+        let payload: Value =
+            serde_json::from_str(payload_text).expect("derived name conflict payload json");
+        assert_eq!(payload["allWritten"], false);
+        assert_eq!(payload["writtenCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        let mixed_path = exports_dir.join("mixed.one.srt");
+        let content = std::fs::read_to_string(&mixed_path).expect("mixed.one.srt content");
+        assert!(content.contains("你好，世界！"), "{content}");
+        assert!(!content.contains("Hello"), "{content}");
+
+        // 重复显式 ID 必须明确报错。
+        let duplicate_ids = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_derive_bilingual",
+            json!({
+                "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                "variants": [
+                    {"id": "dup", "format": "srt"},
+                    {"id": "dup", "format": "srt"}
+                ]
+            }),
+        )
+        .await;
+        let message = tool_error_text(&duplicate_ids);
+        assert!(message.contains("dup"), "{message}");
+
+        // Windows 下非 ASCII 大小写别名（如 Ä.srt 与 ä.srt）在同批次 overwrite: true 下也必须判定冲突。
+        #[cfg(windows)]
+        {
+            let upper_alias_path = exports_dir.join("Ä.srt");
+            assert!(!upper_alias_path.exists());
+
+            for stage in ["fresh_dir", "preexisting_target"] {
+                if stage == "preexisting_target" {
+                    std::fs::write(&upper_alias_path, "stale").expect("seed preexisting Ä.srt");
+                }
+                let unicode_alias_conflict = call_tool_result(
+                    &ctx,
+                    &control,
+                    "subtitle_derive_bilingual",
+                    json!({
+                        "bilingualSrt": SAMPLE_BILINGUAL_SRT,
+                        "variants": [
+                            {"fileName": "Ä.srt", "format": "srt", "mode": "target_only"},
+                            {"fileName": "ä.srt", "format": "srt", "mode": "original_only"}
+                        ],
+                        "overwrite": true
+                    }),
+                )
+                .await;
+                assert_eq!(
+                    unicode_alias_conflict["isError"], true,
+                    "{stage}: {unicode_alias_conflict}"
+                );
+                let payload_text = unicode_alias_conflict["content"][0]["text"]
+                    .as_str()
+                    .expect("unicode alias conflict payload");
+                let payload: Value =
+                    serde_json::from_str(payload_text).expect("unicode alias conflict json");
+                assert_eq!(payload["allWritten"], false, "{stage}: {payload}");
+                assert_eq!(payload["writtenCount"].as_u64(), Some(1), "{stage}: {payload}");
+                assert_eq!(payload["failedCount"].as_u64(), Some(1), "{stage}: {payload}");
+                let files = payload["files"].as_array().expect("files");
+                assert_eq!(files.len(), 2, "{stage}: {payload}");
+                assert_eq!(files[0]["status"], "written", "{stage}: {payload}");
+                assert_eq!(files[1]["status"], "failed", "{stage}: {payload}");
+                let content =
+                    std::fs::read_to_string(&upper_alias_path).expect("Ä.srt content");
+                assert!(content.contains("你好，世界！"), "{stage}: {content}");
+                assert!(!content.contains("Hello"), "{stage}: {content}");
+            }
+        }
+    }
+
+    #[test]
+    fn windows_batch_target_key_folds_unicode_case_aliases() {
+        assert_eq!(
+            windows_batch_target_key(r"F:\out\Ä.srt"),
+            windows_batch_target_key(r"F:\out\ä.srt")
+        );
+        assert_ne!(
+            windows_batch_target_key(r"F:\out\ß.srt"),
+            windows_batch_target_key(r"F:\out\ss.srt")
+        );
+        assert_ne!(
+            windows_batch_target_key(r"F:\out\Ä.srt"),
+            windows_batch_target_key(r"F:\out\Ö.srt")
+        );
+    }
+
+    #[tokio::test]
     async fn derive_bilingual_revocation_after_first_file_reports_partial_failure() {
         let (_dir, ctx) = protocol_test_context_with_renderer(None);
         let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
@@ -10367,10 +13836,11 @@ mod tests {
             "subtitle_derive_bilingual",
             json!({
                 "bilingualSrt": SAMPLE_BILINGUAL_SRT,
-                "baseFileName": "revoked",
+                "baseFileName": "mixed",
                 "variants": [
-                    {"id": "a", "format": "srt"},
-                    {"id": "b", "format": "srt"}
+                    {"id": "a", "format": "srt", "mode": "bilingual"},
+                    {"format": "srt", "mode": "bilingual"},
+                    {"id": "srt_bilingual_1", "format": "srt", "mode": "bilingual"}
                 ]
             }),
         )
@@ -10387,20 +13857,30 @@ mod tests {
         assert_eq!(payload["allWritten"], false);
         assert_eq!(payload["partialFailure"], true);
         assert_eq!(payload["writtenCount"].as_u64(), Some(1));
-        assert_eq!(payload["failedCount"].as_u64(), Some(1));
+        assert_eq!(payload["failedCount"].as_u64(), Some(2));
         let files = payload["files"].as_array().expect("files");
-        assert_eq!(files.len(), 2);
+        assert_eq!(files.len(), 3);
         assert_eq!(files[0]["id"], "a");
         assert_eq!(files[0]["status"], "written");
-        assert_eq!(files[1]["id"], "b");
+        assert_eq!(files[1]["id"], "srt_bilingual_1_2");
+        assert_eq!(files[1]["fileName"], "mixed.srt_bilingual_1_2.srt");
         assert_eq!(files[1]["status"], "failed");
-        let error = files[1]["error"].as_str().expect("failed error message");
-        assert!(error.contains("权限已撤销"), "{error}");
+        assert_eq!(files[2]["id"], "srt_bilingual_1");
+        assert_eq!(files[2]["fileName"], "mixed.srt_bilingual_1.srt");
+        assert_eq!(files[2]["status"], "failed");
+        let error1 = files[1]["error"].as_str().expect("failed error message 1");
+        assert!(error1.contains("权限已撤销"), "{error1}");
+        let error2 = files[2]["error"].as_str().expect("failed error message 2");
+        assert!(error2.contains("权限已撤销"), "{error2}");
 
         let exports_dir = ctx.paths.data_dir.join("exports");
-        assert!(exports_dir.join("revoked.a.srt").exists());
+        assert!(exports_dir.join("mixed.a.srt").exists());
         assert!(
-            !exports_dir.join("revoked.b.srt").exists(),
+            !exports_dir.join("mixed.srt_bilingual_1_2.srt").exists(),
+            "撤销后不得继续发布后续文件"
+        );
+        assert!(
+            !exports_dir.join("mixed.srt_bilingual_1.srt").exists(),
             "撤销后不得继续发布后续文件"
         );
         assert_eq!(calls.load(Ordering::SeqCst), 2);
@@ -10955,6 +14435,115 @@ mod tests {
         assert_eq!(glossaries[0]["id"], "g1");
         assert_eq!(glossaries[0]["name"], "人名表");
         assert!(glossaries[0].get("content").is_none());
+    }
+
+    #[tokio::test]
+    async fn ai_create_review_job_profile_selection_and_missing_profile_error() {
+        let (_dir, mut ctx) = protocol_test_context_with_renderer(None);
+        seed_ai_vault(&ctx);
+        install_mock_ai_jobs(&mut ctx);
+        let control = policy_control(ai_tools_only_permissions(), Vec::new());
+
+        for profile in ["local1", "本地 Ollama"] {
+            let created = success_payload(
+                &call_tool_result(
+                    &ctx,
+                    &control,
+                    "subtitle_ai_create_review_job",
+                    json!({
+                        "srt": SAMPLE_AI_MULTI_SRT,
+                        "profile": profile,
+                        "batchSize": 3,
+                        "concurrency": 1,
+                    }),
+                )
+                .await,
+            );
+            assert_eq!(created["kind"], "ai_review", "{profile}");
+            assert_eq!(created["profileId"], "local1", "{profile}");
+            assert_eq!(created["profileName"], "本地 Ollama", "{profile}");
+            assert_eq!(created["model"], "qwen2.5:14b", "{profile}");
+            let job_id = created["jobId"].as_str().expect("review job id").to_string();
+            let done = wait_ai_terminal(&ctx, &job_id).await;
+            assert_eq!(done.status, AiJobStatus::Done, "{profile}: {done:?}");
+        }
+
+        let missing = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_ai_create_review_job",
+            json!({
+                "srt": SAMPLE_AI_MULTI_SRT,
+                "profile": "nonexistent-profile",
+            }),
+        )
+        .await;
+        assert_eq!(missing["isError"], true);
+        let missing_message = tool_error_text(&missing);
+        assert!(
+            missing_message.contains("找不到指定的模型方案")
+                && missing_message.contains("nonexistent-profile"),
+            "{missing_message}"
+        );
+
+        for args in [
+            json!({"srt": SAMPLE_AI_MULTI_SRT}),
+            json!({"srt": SAMPLE_AI_MULTI_SRT, "profile": "cleaner"}),
+            json!({"srt": SAMPLE_AI_MULTI_SRT, "profile": "清理页 AI 审阅"}),
+        ] {
+            let created = success_payload(
+                &call_tool_result(
+                    &ctx,
+                    &control,
+                    "subtitle_ai_create_review_job",
+                    args.clone(),
+                )
+                .await,
+            );
+            assert_eq!(created["kind"], "ai_review", "{args}");
+            assert!(created["profileId"].is_null(), "{args}");
+            assert_eq!(created["profileName"], "清理页 AI 审阅", "{args}");
+            assert_eq!(created["model"], "deepseek-chat", "{args}");
+            let job_id = created["jobId"].as_str().expect("review job id").to_string();
+            let done = wait_ai_terminal(&ctx, &job_id).await;
+            assert_eq!(done.status, AiJobStatus::Done, "{args}: {done:?}");
+        }
+
+        ctx.vault
+            .save_translation_store(
+                "dup1",
+                vec![
+                    VaultLlmProfile {
+                        id: "dup1".to_string(),
+                        name: "重名方案".to_string(),
+                        config: sample_ai_config("sk-dup1"),
+                    },
+                    VaultLlmProfile {
+                        id: "dup2".to_string(),
+                        name: "重名方案".to_string(),
+                        config: sample_ai_config("sk-dup2"),
+                    },
+                ],
+                1,
+            )
+            .unwrap();
+        let ambiguous = call_tool_result(
+            &ctx,
+            &control,
+            "subtitle_ai_create_review_job",
+            json!({
+                "srt": SAMPLE_AI_MULTI_SRT,
+                "profile": " 重名方案 ",
+            }),
+        )
+        .await;
+        assert_eq!(ambiguous["isError"], true);
+        assert!(ambiguous.get("jobId").is_none());
+        let ambiguous_message = tool_error_text(&ambiguous);
+        assert!(
+            ambiguous_message.contains("不唯一") && ambiguous_message.contains("重名方案"),
+            "{ambiguous_message}"
+        );
     }
 
     #[tokio::test]
@@ -11784,5 +15373,470 @@ mod tests {
         assert_eq!(cancel_first["snapshot"]["status"], "cancelling");
 
         manager.cancel_all_active_jobs(crate::ai_jobs::AiCancelReason::UserRequested);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn delete_style_preset_barrier_allows_single_thread_tokio_progress_and_revocation() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let admin_control = policy_control(McpPermissions::all(), Vec::new());
+        let saved = success_payload(
+            &call_tool_result(
+                &ctx,
+                &admin_control,
+                "subtitle_save_style_preset",
+                json!({"id": "p1", "name": "方案一", "align": 3}),
+            )
+            .await,
+        );
+        assert_eq!(saved["revision"].as_u64(), Some(1));
+
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        ctx.presets
+            .set_before_authorize_publish_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            })));
+
+        let ctx_delete = ctx.clone();
+        let control_delete = control.clone();
+        let delete_task = tokio::spawn(async move {
+            tool_delete_style_preset(&ctx_delete, &json!({"id": "p1"}), &control_delete).await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("delete 任务未在发布前屏障暂停")
+            .expect("entered channel");
+
+        // 1) 在单线程 Tokio runtime 上，独立任务必须仍能推进。
+        let independent = tokio::spawn(async { 40usize + 2 });
+        let independent_result = tokio::time::timeout(Duration::from_secs(2), independent)
+            .await
+            .expect("单线程 Tokio runtime 应持续推进")
+            .expect("independent join");
+        assert_eq!(independent_result, 42);
+
+        // 2) 撤销授权不得与存储锁发生死锁，并能立即完成。
+        gate.advance_policy(McpPolicySnapshot::new(
+            McpPermissions {
+                read_info: true,
+                local_process: false,
+                ai_tools: false,
+                file_access: false,
+            },
+            Vec::new(),
+            1,
+        ));
+
+        release_tx.send(()).expect("放行发布前屏障");
+        let delete_result = tokio::time::timeout(Duration::from_secs(3), delete_task)
+            .await
+            .expect("释放屏障后 delete 任务应退出")
+            .expect("delete task join");
+        assert!(matches!(delete_result, Err(AbortReason::Unauthorized)));
+
+        // load_snapshot 会等待阻塞线程完成临时文件清理并释放存储锁。
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 1);
+        assert_eq!(snapshot.custom_style_presets.len(), 1);
+        assert_eq!(snapshot.custom_style_presets[0].id, "p1");
+        assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+            entry
+                .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn save_style_preset_barrier_deadline_expiry_aborts_without_side_effects() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (_gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+        control.deadline = TokioInstant::now() + Duration::from_millis(80);
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        ctx.presets
+            .set_before_authorize_publish_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            })));
+
+        let ctx_save = ctx.clone();
+        let control_save = control.clone();
+        let save_task = tokio::spawn(async move {
+            tool_save_style_preset(
+                &ctx_save,
+                &json!({"id": "deadline_p", "name": "超时方案", "align": 7}),
+                &control_save,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("save 任务未在发布前屏障暂停")
+            .expect("entered channel");
+
+        // 等待请求截止时间到期，并在放行屏障前确认单线程 Tokio 已感知超时中止。
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let save_result = tokio::time::timeout(Duration::from_secs(2), save_task)
+            .await
+            .expect("超过截止时间后 save 任务应立即返回超时")
+            .expect("save task join");
+        assert!(matches!(save_result, Err(AbortReason::Timeout)));
+
+        release_tx.send(()).expect("放行发布前屏障");
+        // load_snapshot 会等待阻塞线程完成临时文件清理并释放存储锁。
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 0);
+        assert!(snapshot.custom_style_presets.is_empty());
+        assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+            entry
+                .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn save_style_preset_barrier_post_publish_deadline_expiry_returns_committed_result() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let admin_control = policy_control(McpPermissions::all(), Vec::new());
+        let seeded = success_payload(
+            &call_tool_result(
+                &ctx,
+                &admin_control,
+                "subtitle_save_style_preset",
+                json!({"id": "p1", "name": "方案一", "align": 2}),
+            )
+            .await,
+        );
+        assert_eq!(seeded["revision"].as_u64(), Some(1));
+
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (_gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+        control.deadline = TokioInstant::now() + Duration::from_millis(80);
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        ctx.presets
+            .set_before_sync_dir_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+            })));
+
+        let ctx_save = ctx.clone();
+        let control_save = control.clone();
+        let save_task = tokio::spawn(async move {
+            tool_save_style_preset(
+                &ctx_save,
+                &json!({"id": "p2", "name": "方案二", "align": 8}),
+                &control_save,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("save 任务未在 publish 后、sync_dir 前屏障暂停")
+            .expect("entered channel");
+
+        // 超过请求截止时间后放行 sync_dir：已进入不可逆提交，绝不可误报为 Timeout。
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        release_tx.send(()).expect("放行 sync_dir 屏障");
+
+        let save_result = tokio::time::timeout(Duration::from_secs(3), save_task)
+            .await
+            .expect("放行 sync_dir 后 save 任务应返回已提交结果")
+            .expect("save task join");
+        let payload = match save_result {
+            Ok(Ok(ToolOutcome::SuccessJson(value))) => value,
+            other => panic!("expected committed success, got {other:?}"),
+        };
+        assert_eq!(payload["revision"].as_u64(), Some(2));
+        assert_eq!(payload["preset"]["id"], "p2");
+        assert_eq!(payload["preset"]["align"], 8);
+
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 2);
+        assert!(snapshot.custom_style_presets.iter().any(|p| p.id == "p2"));
+        let reloaded = AppPresetsStore::new(&ctx.paths.data_dir)
+            .load_snapshot()
+            .expect("reloaded snapshot");
+        assert_eq!(reloaded.revision, 2);
+        assert!(reloaded.custom_style_presets.iter().any(|p| p.id == "p2"));
+        assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+            entry
+                .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        }));
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn save_style_preset_barrier_post_publish_cancel_with_sync_dir_failure_preserves_durability_unconfirmed() {
+        let (_dir, ctx) = protocol_test_context_with_renderer(None);
+        let admin_control = policy_control(McpPermissions::all(), Vec::new());
+        let seeded = success_payload(
+            &call_tool_result(
+                &ctx,
+                &admin_control,
+                "subtitle_save_style_preset",
+                json!({"id": "p1", "name": "方案一", "align": 2}),
+            )
+            .await,
+        );
+        assert_eq!(seeded["revision"].as_u64(), Some(1));
+
+        let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+        let (_gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+
+        let (entered_tx, entered_rx) = oneshot::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+        let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+        ctx.presets
+            .set_before_sync_dir_hook(Some(Arc::new(move || {
+                if let Some(tx) = entered_tx.lock().unwrap().take() {
+                    let _ = tx.send(());
+                }
+                if let Some(rx) = release_rx.lock().unwrap().take() {
+                    let _ = rx.recv();
+                }
+                // 在即将执行 staged.sync_dir() 的阻塞工作线程内注入目录同步失败。
+                crate::vault::arm_dir_sync_failure_for_test();
+            })));
+
+        let ctx_save = ctx.clone();
+        let control_save = control.clone();
+        let save_task = tokio::spawn(async move {
+            tool_save_style_preset(
+                &ctx_save,
+                &json!({"id": "p2", "name": "方案二", "align": 8}),
+                &control_save,
+            )
+            .await
+        });
+
+        tokio::time::timeout(Duration::from_secs(3), entered_rx)
+            .await
+            .expect("save 任务未在 publish 后、sync_dir 前屏障暂停")
+            .expect("entered channel");
+
+        // 触发请求取消并让出调度确保已进入取消分支后，再放行 sync_dir：
+        // 已进入不可逆提交且 sync_dir 失败，必须返回保留 DurabilityUnconfirmed 语义的工具错误，
+        // 而非 AbortReason::Cancelled。
+        control.cancel.cancel();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        release_tx.send(()).expect("放行 sync_dir 屏障");
+
+        let save_result = tokio::time::timeout(Duration::from_secs(3), save_task)
+            .await
+            .expect("放行 sync_dir 后 save 任务应返回工具错误")
+            .expect("save task join");
+        match save_result {
+            Ok(Ok(ToolOutcome::Error(message))) => {
+                assert!(
+                    message.contains("目录持久性未确认"),
+                    "期望返回 DurabilityUnconfirmed 语义错误，实际：{message}"
+                );
+            }
+            other => panic!("expected DurabilityUnconfirmed ToolOutcome::Error, got {other:?}"),
+        }
+
+        let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+        assert_eq!(snapshot.revision, 2);
+        assert!(snapshot.custom_style_presets.iter().any(|p| p.id == "p2"));
+        let reloaded = AppPresetsStore::new(&ctx.paths.data_dir)
+            .load_snapshot()
+            .expect("reloaded snapshot");
+        assert_eq!(reloaded.revision, 2);
+        assert!(reloaded.custom_style_presets.iter().any(|p| p.id == "p2"));
+        assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+            entry
+                .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn style_preset_barrier_max_blocking_threads_1_aborts_before_release_without_stall() {
+        struct BarrierReleaseGuard {
+            tx: Option<std::sync::mpsc::Sender<()>>,
+        }
+        impl BarrierReleaseGuard {
+            fn release(&mut self) {
+                if let Some(tx) = self.tx.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+        impl Drop for BarrierReleaseGuard {
+            fn drop(&mut self) {
+                self.release();
+            }
+        }
+
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("build max_blocking_threads(1) runtime");
+
+        runtime.block_on(async {
+            // (a) max_blocking_threads(1) 下超时：必须在放行屏障前立即返回 Timeout，不得在阻塞池排队卡死。
+            {
+                let (_dir, ctx) = protocol_test_context_with_renderer(None);
+                let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+                let (_gate, mut control) = gated_control_with_policy(CancelSource::new(), policy);
+                control.deadline = TokioInstant::now() + Duration::from_millis(60);
+
+                let (entered_tx, entered_rx) = oneshot::channel::<()>();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let mut release_guard = BarrierReleaseGuard {
+                    tx: Some(release_tx),
+                };
+                let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+                let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+                ctx.presets
+                    .set_before_authorize_publish_hook(Some(Arc::new(move || {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                    })));
+
+                let ctx_save = ctx.clone();
+                let control_save = control.clone();
+                let save_task = tokio::spawn(async move {
+                    tool_save_style_preset(
+                        &ctx_save,
+                        &json!({"id": "p_deadline", "name": "超时方案", "align": 7}),
+                        &control_save,
+                    )
+                    .await
+                });
+
+                tokio::time::timeout(Duration::from_secs(3), entered_rx)
+                    .await
+                    .expect("save 任务未在发布前屏障暂停")
+                    .expect("entered channel");
+
+                let result = tokio::time::timeout(Duration::from_secs(2), save_task)
+                    .await
+                    .expect("max_blocking_threads(1) 下超过截止时间应在放行屏障前立即返回 Timeout")
+                    .expect("save task join");
+                assert!(matches!(result, Err(AbortReason::Timeout)));
+
+                release_guard.release();
+                let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+                assert_eq!(snapshot.revision, 0);
+                assert!(snapshot.custom_style_presets.is_empty());
+                let reloaded = AppPresetsStore::new(&ctx.paths.data_dir)
+                    .load_snapshot()
+                    .expect("reloaded snapshot");
+                assert_eq!(reloaded.revision, 0);
+                assert!(reloaded.custom_style_presets.is_empty());
+                assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+                    entry
+                        .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                        .unwrap_or(false)
+                }));
+            }
+
+            // (b) max_blocking_threads(1) 下显式取消：必须在放行屏障前立即返回 Cancelled。
+            {
+                let (_dir, ctx) = protocol_test_context_with_renderer(None);
+                let admin_control = policy_control(McpPermissions::all(), Vec::new());
+                let seeded = success_payload(
+                    &call_tool_result(
+                        &ctx,
+                        &admin_control,
+                        "subtitle_save_style_preset",
+                        json!({"id": "p1", "name": "方案一", "align": 3}),
+                    )
+                    .await,
+                );
+                assert_eq!(seeded["revision"].as_u64(), Some(1));
+
+                let policy = McpPolicySnapshot::new(local_no_file_permissions(), Vec::new(), 1);
+                let (_gate, control) = gated_control_with_policy(CancelSource::new(), policy);
+
+                let (entered_tx, entered_rx) = oneshot::channel::<()>();
+                let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+                let mut release_guard = BarrierReleaseGuard {
+                    tx: Some(release_tx),
+                };
+                let entered_tx = Arc::new(Mutex::new(Some(entered_tx)));
+                let release_rx = Arc::new(Mutex::new(Some(release_rx)));
+                ctx.presets
+                    .set_before_authorize_publish_hook(Some(Arc::new(move || {
+                        if let Some(tx) = entered_tx.lock().unwrap().take() {
+                            let _ = tx.send(());
+                        }
+                        if let Some(rx) = release_rx.lock().unwrap().take() {
+                            let _ = rx.recv();
+                        }
+                    })));
+
+                let ctx_delete = ctx.clone();
+                let control_delete = control.clone();
+                let delete_task = tokio::spawn(async move {
+                    tool_delete_style_preset(&ctx_delete, &json!({"id": "p1"}), &control_delete)
+                        .await
+                });
+
+                tokio::time::timeout(Duration::from_secs(3), entered_rx)
+                    .await
+                    .expect("delete 任务未在发布前屏障暂停")
+                    .expect("entered channel");
+
+                control.cancel.cancel();
+                let result = tokio::time::timeout(Duration::from_secs(2), delete_task)
+                    .await
+                    .expect("max_blocking_threads(1) 下显式取消应在放行屏障前立即返回 Cancelled")
+                    .expect("delete task join");
+                assert!(matches!(result, Err(AbortReason::Cancelled)));
+
+                release_guard.release();
+                let snapshot = ctx.presets.load_snapshot().expect("presets snapshot");
+                assert_eq!(snapshot.revision, 1);
+                assert_eq!(snapshot.custom_style_presets.len(), 1);
+                assert_eq!(snapshot.custom_style_presets[0].id, "p1");
+                let reloaded = AppPresetsStore::new(&ctx.paths.data_dir)
+                    .load_snapshot()
+                    .expect("reloaded snapshot");
+                assert_eq!(reloaded.revision, 1);
+                assert_eq!(reloaded.custom_style_presets.len(), 1);
+                assert_eq!(reloaded.custom_style_presets[0].id, "p1");
+                assert!(!std::fs::read_dir(&ctx.paths.data_dir).unwrap().any(|entry| {
+                    entry
+                        .map(|e| e.file_name().to_string_lossy().contains(".tmp"))
+                        .unwrap_or(false)
+                }));
+            }
+        });
     }
 }

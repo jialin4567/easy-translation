@@ -1,5 +1,13 @@
 import { stripUtf8Bom } from '@/lib/encoding';
 import { createId } from '@/lib/id';
+import {
+  applyEnPunctuationRule,
+  applySubtitleCleanup,
+  applyZhPunctuationRule,
+  EnPunctuationRule,
+  SubtitleCleanupRule,
+  ZhPunctuationRule,
+} from '@/lib/subtitlePunctuationRules';
 
 export type TranslateCueStatus = 'pending' | 'translating' | 'done' | 'failed';
 export type TranslateOutputMode = 'bilingual' | 'targetOnly';
@@ -319,6 +327,8 @@ export function normalizeTranslatedEllipsis(
 export interface FinalizeTranslatedTextOptions {
   outputMode?: TranslateOutputMode;
   stripFillerWords?: boolean;
+  /** 启用统一标点规则时跳过旧版省略号/中文标点规范化，避免双重改写。 */
+  disablePunctuationNormalization?: boolean;
 }
 
 const VISIBLE_CHAR_RE = /[\p{L}\p{N}]/u;
@@ -726,8 +736,11 @@ export function finalizeTranslatedText(
   ) {
     return '';
   }
-  let result = normalizeTranslatedEllipsis(postProcessed, originalText, targetLanguage);
-  result = normalizeChinesePunctuation(result, originalText, targetLanguage);
+  let result = postProcessed;
+  if (!options?.disablePunctuationNormalization) {
+    result = normalizeTranslatedEllipsis(result, originalText, targetLanguage);
+    result = normalizeChinesePunctuation(result, originalText, targetLanguage);
+  }
 
   if (options?.stripFillerWords) {
     const cleaned = applyConservativeFillerCleanup(result, targetLanguage);
@@ -748,6 +761,23 @@ export function finalizeTranslatedText(
   return collapsed;
 }
 
+/**
+ * 预览用源语言行格式化：与导出共用 cleanup + enPunctuation 语义。
+ * 未传入任何规则时原样返回，保持旧版预览与原文数据不被改动。
+ */
+export function formatPreviewSourceText(
+  originalText: string,
+  options: FormatTranslatedSrtOptions = {},
+): string {
+  const { cleanup, enPunctuation } = options;
+  if (!cleanup && !enPunctuation) return originalText;
+  let text = cleanup ? applySubtitleCleanup(originalText, cleanup) : originalText;
+  if (enPunctuation) {
+    text = applyEnPunctuationRule(text, enPunctuation);
+  }
+  return collapseToSingleLine(text);
+}
+
 export interface FormatTranslatedSrtOptions {
   /** 双语排列顺序：译文在上（默认） / 原文在上 */
   bilingualOrder?: 'targetFirst' | 'originalFirst';
@@ -765,6 +795,12 @@ export interface FormatTranslatedSrtOptions {
   targetLanguage?: string;
   /** 开启后，在中文译文中保守清理孤立口语助词。 */
   stripFillerWords?: boolean;
+  /** 字幕清理规则（HTML/ASS 标签、折行折叠），同时作用于译文与原文 */
+  cleanup?: SubtitleCleanupRule;
+  /** 中文译文标点规则；传入时替代旧版双语标点清理 */
+  zhPunctuation?: ZhPunctuationRule;
+  /** 英文/外语原文标点规则 */
+  enPunctuation?: EnPunctuationRule;
 }
 
 /**
@@ -783,24 +819,40 @@ export function formatTranslatedSrt(
   const positionedTagScope = options.positionedTagScope ?? 'all';
   const positionedLineKeep = options.positionedLineKeep ?? 'target';
   const postRemoveChars = options.postRemoveChars;
+  const cleanup = options.cleanup;
+  const zhPunctuation = options.zhPunctuation;
+  const enPunctuation = options.enPunctuation;
 
   const blocks: string[] = [];
 
   cues.forEach((cue, idx) => {
-    const singleOrig = collapseToSingleLine(cue.originalText);
+    const singleOrig =
+      cleanup || enPunctuation
+        ? formatPreviewSourceText(cue.originalText, { cleanup, enPunctuation })
+        : collapseToSingleLine(cue.originalText);
 
     // 实时动态应用「翻译后移除字符」并规范化省略号：有 rawTranslatedText 时以其为准，确保改字符免重翻。
     const rawSource = cue.rawTranslatedText ?? cue.translatedText;
-    const rawForDisplay =
+    let rawForDisplay =
       cue.rawTranslatedText !== undefined
         ? finalizeTranslatedText(
             cue.rawTranslatedText,
             cue.originalText,
             postRemoveChars,
             options.targetLanguage,
-            { outputMode, stripFillerWords: options.stripFillerWords },
+            {
+              outputMode: zhPunctuation ? 'targetOnly' : outputMode,
+              stripFillerWords: options.stripFillerWords,
+              disablePunctuationNormalization: zhPunctuation !== undefined,
+            },
           )
         : cue.translatedText;
+    if (cleanup) {
+      rawForDisplay = applySubtitleCleanup(rawForDisplay, cleanup);
+    }
+    if (zhPunctuation) {
+      rawForDisplay = applyZhPunctuationRule(rawForDisplay, zhPunctuation);
+    }
     const singleTrans = collapseToSingleLine(rawForDisplay);
     const hasTranslation = cue.status === 'done' && singleTrans.length > 0;
 
@@ -812,18 +864,25 @@ export function formatTranslatedSrt(
 
     let body: string;
     if (outputMode === 'bilingual' && stripPositioned && positioned) {
-      if (positionedLineKeep === 'original' || !hasTranslation) {
-        body = singleOrig;
+      if (positionedLineKeep === 'original') {
+        body = singleOrig || singleTrans;
+      } else if (!hasTranslation) {
+        body = singleOrig || singleTrans;
       } else {
         // 确保位置标签不丢失、不重复：译文已有则直接用；缺失则补回原文的位置标签块。
-        const missingTags = translatedHasPositionTag
-          ? ''
-          : extractPositionTagBlocks(cue.originalText, positionedTagScope);
+        // 显式开启 ASS 标签清理时绝不把已清理的标签重新回填。
+        const missingTags =
+          translatedHasPositionTag || cleanup?.stripAssTags === true
+            ? ''
+            : extractPositionTagBlocks(cue.originalText, positionedTagScope);
         body = missingTags ? `${missingTags}${singleTrans}` : singleTrans;
       }
     } else if (outputMode === 'bilingual') {
       if (!hasTranslation) {
         body = singleOrig;
+      } else if (!singleOrig) {
+        // 原文经清理/标点清空后降级为单行译文，绝不在时间码后输出空行。
+        body = singleTrans;
       } else {
         body =
           bilingualOrder === 'originalFirst'

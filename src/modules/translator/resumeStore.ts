@@ -1,3 +1,9 @@
+import {
+  EnPunctuationRule,
+  PunctuationMode,
+  SubtitleCleanupRule,
+  ZhPunctuationRule,
+} from '@/lib/subtitlePunctuationRules';
 import { TranslateCue, TranslateOutputMode } from './srtCodec';
 
 export type TranslatorExportMode = TranslateOutputMode | 'both';
@@ -29,6 +35,14 @@ export interface TranslatorPreferences {
   useCache: boolean;
   exportNameTemplate: string;
   postRemoveChars: string;
+  /** 是否启用自定义标点与清理规则；默认关闭以保持旧版导出行为 */
+  punctuationRulesEnabled: boolean;
+  /** 中文译文标点规则（导出后处理），默认全部保留 */
+  zhPunctuationRule: ZhPunctuationRule;
+  /** 英文/外语原文标点规则（导出后处理），默认全部保留 */
+  enPunctuationRule: EnPunctuationRule;
+  /** 字幕清理规则（HTML/ASS 标签与折行折叠），默认全部关闭 */
+  cleanupRule: SubtitleCleanupRule;
   /** 双语输出时，带位置标签的行取消双语（仅输出单行） */
   stripBilingualForPositioned: boolean;
   /** 位置标签匹配范围：所有 \an/\pos/\move 或仅 {\an8} */
@@ -57,6 +71,18 @@ export const DEFAULT_TRANSLATOR_PREFERENCES: TranslatorPreferences = {
   useCache: true,
   exportNameTemplate: '{name}_{mode}.srt',
   postRemoveChars: '',
+  punctuationRulesEnabled: false,
+  zhPunctuationRule: { mode: 'keep_all' },
+  enPunctuationRule: {
+    mode: 'keep_all',
+    preserveContractionApostrophe: true,
+    replaceSeparatorsWithSpace: true,
+  },
+  cleanupRule: {
+    stripHtmlTags: false,
+    stripAssTags: false,
+    collapseLines: false,
+  },
   stripBilingualForPositioned: false,
   positionedTagScope: 'all',
   positionedLineKeep: 'target',
@@ -634,6 +660,87 @@ export async function clearTranslationCache(): Promise<void> {
   }
 }
 
+function normalizePunctuationMode(value: unknown, fallback: PunctuationMode): PunctuationMode {
+  return value === 'keep_all' || value === 'strip_all' || value === 'keep_only'
+    ? value
+    : fallback;
+}
+
+export function sanitizeZhPunctuationRule(
+  raw: unknown,
+  fallback: ZhPunctuationRule = { mode: 'keep_all' },
+): ZhPunctuationRule {
+  if (!raw || typeof raw !== 'object') {
+    return { mode: fallback.mode, ...(fallback.keepChars !== undefined ? { keepChars: fallback.keepChars } : {}) };
+  }
+  const record = raw as Record<string, unknown>;
+  const mode = normalizePunctuationMode(record.mode, fallback.mode);
+  const keepChars =
+    typeof record.keepChars === 'string'
+      ? record.keepChars.slice(0, 200)
+      : fallback.keepChars;
+  return { mode, ...(keepChars !== undefined ? { keepChars } : {}) };
+}
+
+export function sanitizeEnPunctuationRule(
+  raw: unknown,
+  fallback: EnPunctuationRule = {
+    mode: 'keep_all',
+    preserveContractionApostrophe: true,
+    replaceSeparatorsWithSpace: true,
+  },
+): EnPunctuationRule {
+  const defaults: EnPunctuationRule = {
+    mode: fallback.mode,
+    preserveContractionApostrophe: fallback.preserveContractionApostrophe ?? true,
+    replaceSeparatorsWithSpace: fallback.replaceSeparatorsWithSpace ?? true,
+    ...(fallback.keepChars !== undefined ? { keepChars: fallback.keepChars } : {}),
+  };
+  if (!raw || typeof raw !== 'object') return defaults;
+  const record = raw as Record<string, unknown>;
+  const keepChars =
+    typeof record.keepChars === 'string' ? record.keepChars.slice(0, 200) : defaults.keepChars;
+  return {
+    mode: normalizePunctuationMode(record.mode, defaults.mode),
+    preserveContractionApostrophe:
+      typeof record.preserveContractionApostrophe === 'boolean'
+        ? record.preserveContractionApostrophe
+        : defaults.preserveContractionApostrophe,
+    replaceSeparatorsWithSpace:
+      typeof record.replaceSeparatorsWithSpace === 'boolean'
+        ? record.replaceSeparatorsWithSpace
+        : defaults.replaceSeparatorsWithSpace,
+    ...(keepChars !== undefined ? { keepChars } : {}),
+  };
+}
+
+export function sanitizeSubtitleCleanupRule(
+  raw: unknown,
+  fallback: SubtitleCleanupRule = {
+    stripHtmlTags: false,
+    stripAssTags: false,
+    collapseLines: false,
+  },
+): SubtitleCleanupRule {
+  const defaults = {
+    stripHtmlTags: fallback.stripHtmlTags ?? false,
+    stripAssTags: fallback.stripAssTags ?? false,
+    collapseLines: fallback.collapseLines ?? false,
+  };
+  if (!raw || typeof raw !== 'object') return defaults;
+  const record = raw as Record<string, unknown>;
+  return {
+    stripHtmlTags:
+      typeof record.stripHtmlTags === 'boolean'
+        ? record.stripHtmlTags
+        : defaults.stripHtmlTags,
+    stripAssTags:
+      typeof record.stripAssTags === 'boolean' ? record.stripAssTags : defaults.stripAssTags,
+    collapseLines:
+      typeof record.collapseLines === 'boolean' ? record.collapseLines : defaults.collapseLines,
+  };
+}
+
 export function sanitizeTranslatorPreferences(
   parsed: (Partial<TranslatorPreferences> & { outputMode?: TranslateOutputMode }) | null | undefined,
   defaults: TranslatorPreferences,
@@ -688,6 +795,19 @@ export function sanitizeTranslatorPreferences(
       typeof parsed.postRemoveChars === 'string'
         ? parsed.postRemoveChars
         : defaults.postRemoveChars,
+    punctuationRulesEnabled:
+      typeof parsed.punctuationRulesEnabled === 'boolean'
+        ? parsed.punctuationRulesEnabled
+        : false,
+    zhPunctuationRule: sanitizeZhPunctuationRule(
+      parsed.zhPunctuationRule,
+      defaults.zhPunctuationRule,
+    ),
+    enPunctuationRule: sanitizeEnPunctuationRule(
+      parsed.enPunctuationRule,
+      defaults.enPunctuationRule,
+    ),
+    cleanupRule: sanitizeSubtitleCleanupRule(parsed.cleanupRule, defaults.cleanupRule),
     stripBilingualForPositioned:
       typeof parsed.stripBilingualForPositioned === 'boolean'
         ? parsed.stripBilingualForPositioned

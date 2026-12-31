@@ -8,6 +8,9 @@ import { ToastContainer, useToast } from '@/components/Toast';
 import { CONFIG_IMPORTED_EVENT } from '@/lib/configExportImport';
 import { decodeSubtitleBytes, DetectedSubtitleEncoding } from '@/lib/encoding';
 import { createId } from '@/lib/id';
+import { refreshAppPresetsFromBackend } from '@/lib/llm/desktopVaultBridge';
+import { openCustomFontsDir, trimRustWhitespace } from '@/lib/tauri';
+import { useAppInfo } from '@/lib/useAppInfo';
 import {
   acknowledgeRelayFiles,
   ensurePipelineStoreHydrated,
@@ -31,14 +34,25 @@ import {
 } from './assEngine';
 import {
   ASS_PRESETS,
+  ASS_PRESETS_SYNCED_EVENT,
   AssConversionConfig,
   AssLineStyle,
+  AssLyricConfig,
   AssPresetId,
+  AssSettingsSnapshot,
+  AssStyleConfig,
+  BUILTIN_ASS_PRESET_IDS,
+  BUILTIN_ASS_PRESET_LABELS,
+  CustomAssPreset,
   applyLyricHint,
   createDefaultAssConfig,
+  generateCustomPresetId,
   getRecommendedFontHint,
+  isBuiltinAssPresetId,
   loadAssSettingsSnapshot,
+  sanitizeScaleX,
   saveAssSettingsSnapshot,
+  validateCustomPresetName,
 } from './presets';
 import {
   ensureServerFontLoadedWithResult,
@@ -125,13 +139,18 @@ const CANVAS_MODE_OPTIONS: ReadonlyArray<{ id: SubtitleCanvasMode; label: string
   },
 ];
 
-/** MarginV 的推荐上限：随 PlayRes 高度动态放开，不再写死 100。 */
+/** MarginV 的推荐上限：随 PlayRes 高度动态放开，且至少支持到 300。 */
 function resolveMarginVSliderMax(resY: number): number {
-  return Math.max(100, Math.round((Number.isFinite(resY) ? resY : 0) * 0.45));
+  return Math.max(300, Math.round((Number.isFinite(resY) ? resY : 0) * 0.45));
 }
 
 function resolveMarginVInputMax(resY: number): number {
-  return Math.max(100, Math.round((Number.isFinite(resY) ? resY : 0) * 0.8));
+  return Math.max(300, Math.round((Number.isFinite(resY) ? resY : 0) * 0.8));
+}
+
+/** 左右边距上限：至少支持到 300，同时不限制大画幅的更高取值。 */
+function resolveHorizontalMarginMax(resX: number): number {
+  return Math.max(300, Math.round(Number.isFinite(resX) ? resX : 0));
 }
 
 function triggerBlobDownload(filename: string, blob: Blob) {
@@ -150,11 +169,12 @@ function triggerBlobDownload(filename: string, blob: Blob) {
  * `outlineScale` 用于按真实视频像素修正描边/阴影（导出为 ScaledBorderAndShadow: no），
  * 默认 1 时保持旧行为。
  */
-function buildPreviewLineStyle(
+export function buildPreviewLineStyle(
   sub: AssLineStyle,
   resY: number,
   mockH: number,
   outlineScale = 1,
+  align = 2,
 ): CSSProperties {
   const effectiveH = mockH > 0 ? mockH : resY;
   const scalePx = Math.max(10, (sub.fontSize / resY) * effectiveH);
@@ -163,6 +183,12 @@ function buildPreviewLineStyle(
     sub.shadow,
     outlineScale,
   );
+  const scaleX = sanitizeScaleX(sub.scaleX) / 100;
+  const transformOrigin = [1, 4, 7].includes(align)
+    ? 'left center'
+    : [3, 6, 9].includes(align)
+      ? 'right center'
+      : 'center center';
   const oc = sub.outlineColor;
   return {
     fontFamily: `"${sub.font}", sans-serif`,
@@ -171,6 +197,8 @@ function buildPreviewLineStyle(
     fontStyle: sub.italic ? 'italic' : 'normal',
     // 内置字体均为单字重：允许浏览器合成粗体/斜体，保证预览与导出样式一致。
     fontSynthesis: 'weight style',
+    transform: `scaleX(${scaleX})`,
+    transformOrigin,
     // 字幕颜色来自 ASS 配置，禁止被 UI 主题覆盖。
     color: sub.color,
     textShadow: [
@@ -238,7 +266,7 @@ function ColorPickerField({
   );
 }
 
-function ServerFontOptions({ fonts }: { fonts: ServerFontItem[] }) {
+export function ServerFontOptions({ fonts }: { fonts: ServerFontItem[] }) {
   return (
     <>
       {fonts.map((font) => (
@@ -252,29 +280,125 @@ function ServerFontOptions({ fonts }: { fonts: ServerFontItem[] }) {
   );
 }
 
-function LineStyleEditor({
+export type ServerFontEditorLang = 'zh' | 'other';
+
+export interface ServerFontEditorGroup {
+  key: string;
+  label: string;
+  fonts: ServerFontItem[];
+}
+
+/** 按当前编辑行语言优先排序字体分组：首选语言在前，且仅返回非空分组。 */
+export function groupServerFontsForEditor(
+  serverFonts: readonly ServerFontItem[],
+  preferredLang: ServerFontEditorLang,
+): ServerFontEditorGroup[] {
+  const specs: Array<{
+    source: ServerFontItem['source'];
+    langGroup: ServerFontItem['langGroup'];
+    label: string;
+  }> =
+    preferredLang === 'zh'
+      ? [
+          { source: 'custom', langGroup: 'zh', label: '自定义 · 中文字体' },
+          { source: 'builtin', langGroup: 'zh', label: '内置 · 中文字体' },
+          { source: 'custom', langGroup: 'other', label: '自定义 · 外语字体' },
+          { source: 'builtin', langGroup: 'other', label: '内置 · 外语字体' },
+        ]
+      : [
+          { source: 'custom', langGroup: 'other', label: '自定义 · 外语字体' },
+          { source: 'builtin', langGroup: 'other', label: '内置 · 外语字体' },
+          { source: 'custom', langGroup: 'zh', label: '自定义 · 中文字体' },
+          { source: 'builtin', langGroup: 'zh', label: '内置 · 中文字体' },
+        ];
+  const buckets = new Map<string, ServerFontItem[]>();
+  for (const font of serverFonts) {
+    const langGroup = font.langGroup === 'zh' ? 'zh' : 'other';
+    const key = `${font.source}:${langGroup}`;
+    const bucket = buckets.get(key);
+    if (bucket) {
+      bucket.push(font);
+    } else {
+      buckets.set(key, [font]);
+    }
+  }
+  return specs
+    .map((spec) => ({
+      key: `${spec.source}:${spec.langGroup}`,
+      label: spec.label,
+      fonts: buckets.get(`${spec.source}:${spec.langGroup}`) ?? [],
+    }))
+    .filter((group) => group.fonts.length > 0);
+}
+
+/**
+ * 解析 ScaleX 数值输入框失焦提交值。
+ * 文本未变化（含未编辑直接失焦）或解析后与当前值一致时返回 null，避免覆盖已导入的 20..300 合法值。
+ */
+export function resolveScaleXNumberInputCommit(
+  raw: string,
+  currentScaleX: number,
+): number | null {
+  const text = raw.trim();
+  if (text === '') return null;
+  const current = sanitizeScaleX(currentScaleX);
+  if (text === String(current)) return null;
+  const parsed = Number(text);
+  if (!Number.isFinite(parsed)) return null;
+  const next = sanitizeScaleX(parsed);
+  return next === current ? null : next;
+}
+
+export function LineStyleEditor({
   sub,
   serverFonts,
+  customFontDirs,
+  preferredLang,
   onUpdate,
   onInvalidColor,
 }: {
   sub: AssLineStyle;
   serverFonts: ServerFontItem[];
+  customFontDirs: string[];
+  preferredLang: ServerFontEditorLang;
   onUpdate: (patch: Partial<AssLineStyle>) => void;
   onInvalidColor: () => void;
 }) {
-  const customServerFonts = useMemo(
-    () => serverFonts.filter((font) => font.source === 'custom'),
+  const fontGroups = useMemo(
+    () => groupServerFontsForEditor(serverFonts, preferredLang),
+    [serverFonts, preferredLang],
+  );
+  const hasCustomFonts = useMemo(
+    () => serverFonts.some((font) => font.source === 'custom'),
     [serverFonts],
   );
-  const builtinServerFonts = useMemo(
-    () => serverFonts.filter((font) => font.source === 'builtin'),
+  const hasBuiltinFonts = useMemo(
+    () => serverFonts.some((font) => font.source === 'builtin'),
     [serverFonts],
   );
   const serverFamilies = useMemo(
     () => new Set(serverFonts.map((font) => font.family)),
     [serverFonts],
   );
+
+  const [fontSizeDraft, setFontSizeDraft] = useState<string | null>(null);
+  const [scaleXDraft, setScaleXDraft] = useState<string | null>(null);
+  const storedScaleX = sanitizeScaleX(sub.scaleX);
+  const sliderScaleX = Math.min(150, Math.max(50, storedScaleX));
+  const scaleXOutOfSliderRange = storedScaleX < 50 || storedScaleX > 150;
+  const commitFontSize = (raw: string) => {
+    const value = Number(raw);
+    if (raw.trim() !== '' && Number.isFinite(value)) {
+      const next = Math.min(220, Math.max(10, Math.round(value)));
+      onUpdate({ fontSize: next });
+    }
+    setFontSizeDraft(null);
+  };
+  const commitScaleX = (raw: string) => {
+    const next = resolveScaleXNumberInputCommit(raw, storedScaleX);
+    if (next !== null) onUpdate({ scaleX: next });
+    setScaleXDraft(null);
+  };
 
   const inServerPool = serverFamilies.has(sub.font);
   const selectValue = inServerPool ? sub.font : sub.font.trim() ? '__orphan__' : '__custom__';
@@ -301,24 +425,31 @@ function LineStyleEditor({
             }}
             className="w-full rounded-md border border-line bg-panel px-2 py-1.5 text-[0.8125rem] text-fg focus:border-accent"
           >
-            <optgroup label="内置字体（Docker 镜像）">
-              {builtinServerFonts.length > 0 ? (
-                <ServerFontOptions fonts={builtinServerFonts} />
-              ) : (
+            {fontGroups.map((group) => (
+              <optgroup key={group.key} label={group.label}>
+                <ServerFontOptions fonts={group.fonts} />
+              </optgroup>
+            ))}
+            {!hasBuiltinFonts && (
+              <optgroup
+                label={preferredLang === 'zh' ? '内置 · 中文字体' : '内置 · 外语字体'}
+              >
                 <option disabled value="__empty_builtin__">
-                  内置字体为空，请检查服务端字体目录
+                  内置字体为空，请检查内置字体目录
                 </option>
-              )}
-            </optgroup>
-            <optgroup label="自定义字体文件夹（./fonts/）">
-              {customServerFonts.length > 0 ? (
-                <ServerFontOptions fonts={customServerFonts} />
-              ) : (
+              </optgroup>
+            )}
+            {!hasCustomFonts && (
+              <optgroup
+                label={preferredLang === 'zh' ? '自定义 · 中文字体' : '自定义 · 外语字体'}
+              >
                 <option disabled value="__empty_custom__">
-                  字体文件夹为空（将 .ttf/.otf 放入 ./fonts/ 后点击刷新）
+                  {customFontDirs.length > 0
+                    ? `字体文件夹为空（将 .ttf/.otf/.ttc 放入 ${customFontDirs[0]} 后点击刷新）`
+                    : '字体文件夹为空（将 .ttf/.otf/.ttc 放入自定义字体目录后点击刷新）'}
                 </option>
-              )}
-            </optgroup>
+              </optgroup>
+            )}
             {!inServerPool && sub.font.trim() !== '' && (
               <option value="__orphan__">
                 {sub.font}（未在服务端字体池，转 PGS 需回退）
@@ -385,15 +516,75 @@ function LineStyleEditor({
             type="range"
             aria-label="字号"
             min={10}
-            max={140}
-            value={sub.fontSize}
-            onChange={(e) => onUpdate({ fontSize: Number(e.target.value) })}
-            className="flex-1"
+            max={220}
+            value={Math.min(220, Math.max(10, sub.fontSize))}
+            onChange={(e) => {
+              setFontSizeDraft(null);
+              onUpdate({ fontSize: Number(e.target.value) });
+            }}
+            className="min-w-0 flex-1"
           />
-          <span className="w-9 text-right font-mono text-[0.8125rem] text-fg">
-            {sub.fontSize}
-          </span>
+          <input
+            type="number"
+            aria-label="字号（精确值）"
+            min={10}
+            max={220}
+            value={fontSizeDraft ?? String(sub.fontSize)}
+            onChange={(e) => setFontSizeDraft(e.target.value)}
+            onBlur={(e) => commitFontSize(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                commitFontSize(e.currentTarget.value);
+              }
+            }}
+            className="w-[3.75rem] shrink-0 rounded border border-line bg-panel px-1.5 py-1 text-right font-mono text-[0.8125rem] text-fg"
+          />
         </div>
+      </div>
+
+      <div>
+        <label className="mb-0.5 block text-[0.75rem] text-fg-dim">横向比例（ScaleX）</label>
+        <div className="flex items-center gap-2">
+          <input
+            type="range"
+            aria-label="横向比例"
+            min={50}
+            max={150}
+            step={1}
+            value={sliderScaleX}
+            onChange={(e) => {
+              setScaleXDraft(null);
+              onUpdate({ scaleX: Number(e.target.value) });
+            }}
+            className="min-w-0 flex-1"
+          />
+          <div className="flex shrink-0 items-center gap-0.5">
+            <input
+              type="number"
+              aria-label="横向比例（精确值）"
+              min={20}
+              max={300}
+              step={1}
+              value={scaleXDraft ?? String(storedScaleX)}
+              onChange={(e) => setScaleXDraft(e.target.value)}
+              onBlur={(e) => commitScaleX(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  commitScaleX(e.currentTarget.value);
+                }
+              }}
+              className="w-[3.25rem] rounded border border-line bg-panel px-1.5 py-1 text-right font-mono text-[0.8125rem] text-fg"
+            />
+            <span className="font-mono text-[0.75rem] text-fg-dim">%</span>
+          </div>
+        </div>
+        {scaleXOutOfSliderRange && (
+          <p className="mt-0.5 text-[0.68rem] text-fg-faint">
+            当前 {storedScaleX}% 超出滑块 50–150% 范围，可直接在数值框保留或调整
+          </p>
+        )}
       </div>
 
       <div className="flex gap-2">
@@ -411,10 +602,10 @@ function LineStyleEditor({
         />
       </div>
 
-      <div className="grid grid-cols-2 gap-2">
-        <div>
+      <div className="grid min-w-0 grid-cols-2 gap-x-3 gap-y-2">
+        <div className="min-w-0">
           <label className="mb-0.5 block text-[0.75rem] text-fg-dim">描边粗细</label>
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <input
               type="range"
               aria-label="描边粗细"
@@ -423,16 +614,16 @@ function LineStyleEditor({
               step={0.5}
               value={sub.outlineWidth}
               onChange={(e) => onUpdate({ outlineWidth: Number(e.target.value) })}
-              className="flex-1"
+              className="min-w-0 flex-1"
             />
-            <span className="w-7 text-right font-mono text-[0.8125rem] text-fg">
+            <span className="w-8 shrink-0 text-right font-mono text-[0.8125rem] text-fg">
               {sub.outlineWidth}
             </span>
           </div>
         </div>
-        <div>
+        <div className="min-w-0">
           <label className="mb-0.5 block text-[0.75rem] text-fg-dim">阴影深度</label>
-          <div className="flex items-center gap-1.5">
+          <div className="flex min-w-0 items-center gap-1.5">
             <input
               type="range"
               aria-label="阴影深度"
@@ -441,9 +632,9 @@ function LineStyleEditor({
               step={0.5}
               value={sub.shadow}
               onChange={(e) => onUpdate({ shadow: Number(e.target.value) })}
-              className="flex-1"
+              className="min-w-0 flex-1"
             />
-            <span className="w-7 text-right font-mono text-[0.8125rem] text-fg">
+            <span className="w-8 shrink-0 text-right font-mono text-[0.8125rem] text-fg">
               {sub.shadow}
             </span>
           </div>
@@ -570,16 +761,500 @@ function AccordionSection({
   );
 }
 
+export function resolveAssPresetStyle(
+  presetId: string,
+  customPresets: readonly CustomAssPreset[],
+): AssStyleConfig | null {
+  if (isBuiltinAssPresetId(presetId)) {
+    return structuredClone(ASS_PRESETS[presetId]);
+  }
+  const custom = customPresets.find((preset) => preset.id === presetId);
+  return custom ? structuredClone(custom.style) : null;
+}
+
+export function buildPresetSaveAs(
+  rawName: string,
+  style: AssStyleConfig,
+  customPresets: readonly CustomAssPreset[],
+): { error: string } | { preset: CustomAssPreset; customPresets: CustomAssPreset[] } {
+  const error = validateCustomPresetName(rawName, customPresets);
+  if (error) return { error };
+  const name = trimRustWhitespace(rawName);
+  const preset: CustomAssPreset = {
+    id: generateCustomPresetId(name, customPresets),
+    name,
+    style: structuredClone(style),
+  };
+  return { preset, customPresets: [...customPresets, preset] };
+}
+
+export const MISSING_PRESET_MESSAGE = '该预设已不存在或已被删除';
+
+export function buildPresetRename(
+  customPresets: readonly CustomAssPreset[],
+  presetId: string,
+  rawName: string,
+): { error: string } | { preset: CustomAssPreset; customPresets: CustomAssPreset[] } {
+  const target = customPresets.find((preset) => preset.id === presetId);
+  if (!target) return { error: MISSING_PRESET_MESSAGE };
+  const error = validateCustomPresetName(rawName, customPresets, presetId);
+  if (error) return { error };
+  const preset: CustomAssPreset = { ...target, name: trimRustWhitespace(rawName) };
+  return {
+    preset,
+    customPresets: customPresets.map((entry) => (entry.id === presetId ? preset : entry)),
+  };
+}
+
+export function buildPresetStyleUpdate(
+  customPresets: readonly CustomAssPreset[],
+  presetId: string,
+  style: AssStyleConfig,
+): CustomAssPreset[] | null {
+  if (!customPresets.some((preset) => preset.id === presetId)) return null;
+  const cloned = structuredClone(style);
+  return customPresets.map((preset) =>
+    preset.id === presetId ? { ...preset, style: cloned } : preset,
+  );
+}
+
+export function buildPresetDelete(
+  customPresets: readonly CustomAssPreset[],
+  defaultPresetId: string,
+  presetId: string,
+  currentLyric: AssLyricConfig,
+): {
+  customPresets: CustomAssPreset[];
+  defaultPresetId: string;
+  activePreset: AssPresetId;
+  config: AssConversionConfig;
+} | null {
+  if (!customPresets.some((preset) => preset.id === presetId)) return null;
+  const nextCustomPresets = customPresets.filter((preset) => preset.id !== presetId);
+  const nextDefaultPresetId = defaultPresetId === presetId ? 'default' : defaultPresetId;
+  const resolvedStyle = resolveAssPresetStyle(nextDefaultPresetId, nextCustomPresets);
+  const style = resolvedStyle ?? structuredClone(ASS_PRESETS.default);
+  const activePreset: AssPresetId = resolvedStyle ? nextDefaultPresetId : 'default';
+  return {
+    customPresets: nextCustomPresets,
+    defaultPresetId: activePreset,
+    activePreset,
+    config: {
+      style,
+      lyric: applyLyricHint(structuredClone(currentLyric), style),
+    },
+  };
+}
+
+export interface PresetSubmitFailure {
+  ok: false;
+  error: string;
+  missingTarget: boolean;
+  latest: AssSettingsSnapshot;
+}
+
+export interface PresetSubmitSuccess {
+  ok: true;
+  snapshot: AssSettingsSnapshot;
+  changed: boolean;
+  preset?: CustomAssPreset;
+}
+
+function cloneLatestSnapshotBase(latest: AssSettingsSnapshot): AssSettingsSnapshot {
+  return {
+    activePreset: latest.activePreset,
+    style: structuredClone(latest.style),
+    lyric: structuredClone(latest.lyric),
+    customPresets: structuredClone(latest.customPresets ?? []),
+    defaultPresetId: latest.defaultPresetId ?? 'default',
+    isDraft: latest.isDraft === true,
+  };
+}
+
+function failPresetSubmit(
+  error: string,
+  latest: AssSettingsSnapshot,
+  missingTarget = false,
+): PresetSubmitFailure {
+  return { ok: false, error, missingTarget, latest };
+}
+
+/** 另存为：始终基于 latest 权威方案目录校验重名，并只追加当前新方案。 */
+export function resolveSaveAsPresetSubmit(
+  latest: AssSettingsSnapshot,
+  rawName: string,
+  style: AssStyleConfig,
+): PresetSubmitSuccess | PresetSubmitFailure {
+  const catalog = latest.customPresets ?? [];
+  const result = buildPresetSaveAs(rawName, style, catalog);
+  if ('error' in result) return failPresetSubmit(result.error, latest);
+  const base = cloneLatestSnapshotBase(latest);
+  const snapshot: AssSettingsSnapshot = {
+    ...base,
+    activePreset: result.preset.id,
+    style: structuredClone(style),
+    customPresets: result.customPresets,
+    isDraft: false,
+  };
+  return { ok: true, snapshot, changed: true, preset: result.preset };
+}
+
+/** 保存当前修改：目标方案若已在 latest 中被删除则中止并回退到最新状态。 */
+export function resolveSaveCurrentPresetSubmit(
+  latest: AssSettingsSnapshot,
+  presetId: string,
+  style: AssStyleConfig,
+): PresetSubmitSuccess | PresetSubmitFailure {
+  const catalog = latest.customPresets ?? [];
+  if (!catalog.some((preset) => preset.id === presetId)) {
+    return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  }
+  const nextCatalog = buildPresetStyleUpdate(catalog, presetId, style);
+  if (!nextCatalog) return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  const base = cloneLatestSnapshotBase(latest);
+  const isActive = base.activePreset === presetId;
+  const snapshot: AssSettingsSnapshot = {
+    ...base,
+    style: isActive ? structuredClone(style) : base.style,
+    customPresets: nextCatalog,
+    isDraft: isActive ? false : base.isDraft,
+  };
+  return { ok: true, snapshot, changed: true };
+}
+
+/** 重命名：基于 latest 目录校验存在性与重名冲突，不复活已删除方案。 */
+export function resolveRenamePresetSubmit(
+  latest: AssSettingsSnapshot,
+  presetId: string,
+  rawName: string,
+): PresetSubmitSuccess | PresetSubmitFailure {
+  const catalog = latest.customPresets ?? [];
+  if (!catalog.some((preset) => preset.id === presetId)) {
+    return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  }
+  const result = buildPresetRename(catalog, presetId, rawName);
+  if ('error' in result) return failPresetSubmit(result.error, latest);
+  const snapshot: AssSettingsSnapshot = {
+    ...cloneLatestSnapshotBase(latest),
+    customPresets: result.customPresets,
+  };
+  return { ok: true, snapshot, changed: true, preset: result.preset };
+}
+
+/** 删除：基于 latest 目录与默认预设执行单次删除及默认回退。 */
+export function resolveDeletePresetSubmit(
+  latest: AssSettingsSnapshot,
+  presetId: string,
+): PresetSubmitSuccess | PresetSubmitFailure {
+  const catalog = latest.customPresets ?? [];
+  if (!catalog.some((preset) => preset.id === presetId)) {
+    return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  }
+  const result = buildPresetDelete(
+    catalog,
+    latest.defaultPresetId ?? 'default',
+    presetId,
+    latest.lyric,
+  );
+  if (!result) return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  const snapshot: AssSettingsSnapshot = {
+    activePreset: result.activePreset,
+    style: result.config.style,
+    lyric: result.config.lyric,
+    customPresets: result.customPresets,
+    defaultPresetId: result.defaultPresetId,
+    isDraft: false,
+  };
+  return { ok: true, snapshot, changed: true };
+}
+
+/** 设为默认：只改默认预设标记，目标必须仍存在于 latest 目录或为内置预设。 */
+export function resolveSetDefaultPresetSubmit(
+  latest: AssSettingsSnapshot,
+  presetId: AssPresetId,
+): PresetSubmitSuccess | PresetSubmitFailure {
+  const exists =
+    isBuiltinAssPresetId(presetId) ||
+    (latest.customPresets ?? []).some((preset) => preset.id === presetId);
+  if (!exists) return failPresetSubmit(MISSING_PRESET_MESSAGE, latest, true);
+  const base = cloneLatestSnapshotBase(latest);
+  const changed = base.defaultPresetId !== presetId;
+  return {
+    ok: true,
+    snapshot: { ...base, defaultPresetId: presetId },
+    changed,
+  };
+}
+
+export const BILINGUAL_MARGIN_OVERRIDE_MAX = 2000;
+
+export type MarginOverrideCommit =
+  | { action: 'unchanged'; value: number | undefined; draft: string }
+  | { action: 'ignored'; value: number | undefined; draft: string }
+  | { action: 'clear'; value: undefined; draft: string }
+  | { action: 'set'; value: number; draft: string };
+
+/**
+ * 解析双语独立垂直边距输入：
+ * - 空串：清除覆盖（undefined，回退自动公式）
+ * - 非数字 / 负数：忽略并恢复当前显示值，绝不破坏配置
+ * - 0..=2000：按四舍五入并 clamp；与当前值一致时不写入草稿
+ */
+export function resolveMarginOverrideCommit(
+  raw: string,
+  current: number | undefined,
+): MarginOverrideCommit {
+  const trimmed = raw.trim();
+  const currentDraft = current === undefined ? '' : String(current);
+  if (trimmed === '') {
+    if (current === undefined) {
+      return { action: 'unchanged', value: undefined, draft: '' };
+    }
+    return { action: 'clear', value: undefined, draft: '' };
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isFinite(parsed) || parsed < 0) {
+    return { action: 'ignored', value: current, draft: currentDraft };
+  }
+  const clamped = Math.min(
+    BILINGUAL_MARGIN_OVERRIDE_MAX,
+    Math.max(0, Math.round(parsed)),
+  );
+  if (current !== undefined && clamped === current) {
+    return { action: 'unchanged', value: current, draft: currentDraft };
+  }
+  return { action: 'set', value: clamped, draft: String(clamped) };
+}
+
+export const MODAL_FOCUSABLE_SELECTOR = [
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  'a[href]',
+  'area[href]',
+  '[tabindex]:not([tabindex="-1"])',
+].join(', ');
+
+export interface ModalFocusableElement {
+  disabled?: boolean;
+  hidden?: boolean | string;
+  tabIndex?: number;
+  isConnected?: boolean;
+  focus: () => void;
+  getAttribute?: (name: string) => string | null;
+  hasAttribute?: (name: string) => boolean;
+}
+
+export interface ModalFocusableContainer {
+  querySelectorAll(selector: string): ArrayLike<unknown>;
+}
+
+export function isModalFocusableElement(value: unknown): value is ModalFocusableElement {
+  if (!value || typeof value !== 'object') return false;
+  const candidate = value as Partial<ModalFocusableElement>;
+  if (typeof candidate.focus !== 'function') return false;
+  if (candidate.disabled === true || candidate.hidden === true) return false;
+  if (typeof candidate.tabIndex === 'number' && candidate.tabIndex < 0) return false;
+  if (typeof candidate.getAttribute === 'function') {
+    if (candidate.getAttribute('aria-hidden') === 'true') return false;
+    if (candidate.getAttribute('hidden') !== null) return false;
+    const tabIndexAttr = candidate.getAttribute('tabindex');
+    if (tabIndexAttr !== null) {
+      const parsedTabIndex = Number(tabIndexAttr);
+      if (Number.isFinite(parsedTabIndex) && parsedTabIndex < 0) return false;
+    }
+  }
+  if (typeof candidate.hasAttribute === 'function' && candidate.hasAttribute('disabled')) {
+    return false;
+  }
+  return true;
+}
+
+export function collectModalFocusableElements(
+  container: ModalFocusableContainer | null | undefined,
+): ModalFocusableElement[] {
+  if (!container) return [];
+  const raw = container.querySelectorAll(MODAL_FOCUSABLE_SELECTOR);
+  const elements: ModalFocusableElement[] = [];
+  for (let index = 0; index < raw.length; index += 1) {
+    const candidate = raw[index];
+    if (isModalFocusableElement(candidate)) elements.push(candidate);
+  }
+  return elements;
+}
+
+export function resolveModalTabTarget(
+  elements: readonly ModalFocusableElement[],
+  activeElement: unknown,
+  shiftKey: boolean,
+): ModalFocusableElement | null {
+  if (elements.length === 0) return null;
+  const currentIndex = elements.findIndex((element) => element === activeElement);
+  if (currentIndex === -1) {
+    return shiftKey ? elements[elements.length - 1] : elements[0];
+  }
+  const delta = shiftKey ? -1 : 1;
+  return elements[(currentIndex + delta + elements.length) % elements.length];
+}
+
+export interface ModalKeyDownEventLike {
+  key: string;
+  shiftKey?: boolean;
+  preventDefault?: () => void;
+}
+
+export function handlePresetModalKeyDown(
+  event: ModalKeyDownEventLike,
+  container: ModalFocusableContainer | null | undefined,
+  activeElement: unknown,
+  onClose: () => void,
+): void {
+  if (event.key === 'Escape') {
+    event.preventDefault?.();
+    onClose();
+    return;
+  }
+  if (event.key !== 'Tab') return;
+  if (!container) {
+    event.preventDefault?.();
+    return;
+  }
+  const focusables = collectModalFocusableElements(container);
+  event.preventDefault?.();
+  resolveModalTabTarget(focusables, activeElement, event.shiftKey === true)?.focus();
+}
+
+export function restorePresetModalFocus(
+  trigger: unknown,
+  fallback: unknown,
+): ModalFocusableElement | null {
+  if (isModalFocusableElement(trigger) && trigger.isConnected !== false) {
+    trigger.focus();
+    return trigger;
+  }
+  if (isModalFocusableElement(fallback) && fallback.isConnected !== false) {
+    fallback.focus();
+    return fallback;
+  }
+  return null;
+}
+
+export function resolvePresetDialogTriggerTarget(
+  event?: React.MouseEvent<HTMLButtonElement> | null,
+): ModalFocusableElement | null {
+  const currentTarget = event?.currentTarget;
+  if (currentTarget) return currentTarget;
+  if (typeof document === 'undefined') return null;
+  const active = document.activeElement;
+  if (typeof HTMLElement !== 'undefined' && active instanceof HTMLElement) {
+    return isModalFocusableElement(active) ? active : null;
+  }
+  return null;
+}
+
+type PresetDialogState =
+  | { kind: 'saveAs'; name: string; error: string | null }
+  | { kind: 'rename'; presetId: string; name: string; error: string | null }
+  | { kind: 'delete'; presetId: string; name: string };
+
+export function PresetModal({
+  title,
+  onClose,
+  fallbackFocusRef,
+  returnFocusTo,
+  children,
+}: {
+  title: string;
+  onClose: () => void;
+  fallbackFocusRef?: React.RefObject<HTMLElement | null>;
+  returnFocusTo?: ModalFocusableElement | null;
+  children: React.ReactNode;
+}) {
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const onCloseRef = useRef(onClose);
+
+  useEffect(() => {
+    onCloseRef.current = onClose;
+  }, [onClose]);
+
+  useEffect(() => {
+    const fallbackFocusElement = fallbackFocusRef?.current ?? null;
+    const returnFocusElement = returnFocusTo ?? null;
+    const dialog = dialogRef.current;
+    if (dialog && typeof document !== 'undefined') {
+      const focusables = collectModalFocusableElements(dialog);
+      const activeNow = document.activeElement;
+      if (!focusables.some((element) => (element as unknown) === activeNow)) {
+        const autoFocusTarget = focusables.find((element) => {
+          if (typeof element.hasAttribute === 'function') {
+            return element.hasAttribute('autofocus');
+          }
+          return element.getAttribute?.('autofocus') !== null;
+        });
+        (autoFocusTarget ?? focusables[0])?.focus();
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent) => {
+      handlePresetModalKeyDown(
+        event,
+        dialogRef.current,
+        document.activeElement,
+        () => onCloseRef.current(),
+      );
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      window.removeEventListener('keydown', onKeyDown);
+      restorePresetModalFocus(returnFocusElement, fallbackFocusElement);
+    };
+  }, [fallbackFocusRef, returnFocusTo]);
+
+  return (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-label={title}
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4"
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) onClose();
+      }}
+    >
+      <div
+        ref={dialogRef}
+        className="w-full max-w-sm rounded-lg border border-line bg-panel p-4 shadow-xl"
+      >
+        <h3 className="text-[0.9375rem] font-semibold text-fg">{title}</h3>
+        <div className="mt-3">{children}</div>
+      </div>
+    </div>
+  );
+}
+
 export function AssWorkspace() {
   const { toasts, pushToast, dismissToast } = useToast();
   const { markStepStatus, setHeaderActions, clearHeaderActions } = usePipelineUi();
   const navigate = useNavigate();
+  const {
+    fontDirs: customFontDirs,
+    isTauri,
+    loading: appInfoLoading,
+  } = useAppInfo();
+  const [openingFontsDir, setOpeningFontsDir] = useState(false);
+  const [openFontsDirError, setOpenFontsDirError] = useState<string | null>(null);
 
   const [files, setFiles] = useState<ImportedAssFile[]>([]);
   const [selectedFileId, setSelectedFileId] = useState<string | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   const [activePreset, setActivePreset] = useState<AssPresetId>('default');
+  const [customPresets, setCustomPresets] = useState<CustomAssPreset[]>([]);
+  const [defaultPresetId, setDefaultPresetId] = useState<string>('default');
+  const [isDraft, setIsDraft] = useState(false);
+  const [presetFeedback, setPresetFeedback] = useState<string | null>(null);
+  const [presetDialog, setPresetDialog] = useState<PresetDialogState | null>(null);
+  const [presetDialogReturnFocus, setPresetDialogReturnFocus] =
+    useState<ModalFocusableElement | null>(null);
   const [config, setConfig] = useState<AssConversionConfig>(() =>
     createDefaultAssConfig('default'),
   );
@@ -605,6 +1280,12 @@ export function AssWorkspace() {
   const [lyricMarginVDraft, setLyricMarginVDraft] = useState(() =>
     String(config.lyric.position.marginV),
   );
+  const [primaryMarginVDraft, setPrimaryMarginVDraft] = useState(() =>
+    config.style.primaryMarginV === undefined ? '' : String(config.style.primaryMarginV),
+  );
+  const [secondaryMarginVDraft, setSecondaryMarginVDraft] = useState(() =>
+    config.style.secondaryMarginV === undefined ? '' : String(config.style.secondaryMarginV),
+  );
   const [customSourceWDraft, setCustomSourceWDraft] = useState(() =>
     String(DEFAULT_PREVIEW_PREFERENCE.customSourceW),
   );
@@ -620,6 +1301,7 @@ export function AssWorkspace() {
   } | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const saveAsButtonRef = useRef<HTMLButtonElement | null>(null);
   const dragDepthRef = useRef(0);
   const scrubMsRef = useRef(0);
   const videoMockRef = useRef<HTMLDivElement | null>(null);
@@ -631,6 +1313,7 @@ export function AssWorkspace() {
   const videoObserverRef = useRef<ResizeObserver | null>(null);
   const screenObserverRef = useRef<ResizeObserver | null>(null);
   const incomingConsumedRef = useRef(false);
+  const presetFeedbackTimerRef = useRef<number | null>(null);
   const pipelineHydrated = usePipelineStore((state) => state.hydrated);
   const videoSource = useVideoPreviewStore((state) => state.source);
   const {
@@ -703,6 +1386,21 @@ export function AssWorkspace() {
     },
     [applyServerFontCatalog, pushToast],
   );
+
+  const handleOpenCustomFontsDir = useCallback(async () => {
+    if (!isTauri) return;
+    setOpeningFontsDir(true);
+    setOpenFontsDirError(null);
+    try {
+      await openCustomFontsDir();
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      setOpenFontsDirError(message);
+      pushToast(`打开字体目录失败：${message}`, 'err');
+    } finally {
+      setOpeningFontsDir(false);
+    }
+  }, [isTauri, pushToast]);
 
   useEffect(() => {
     let cancelled = false;
@@ -905,16 +1603,34 @@ export function AssWorkspace() {
     markStepStatus('srt-to-ass', validCount > 0, validCount);
   }, [files, markStepStatus]);
 
-  useEffect(() => {
-    const restored = loadAssSettingsSnapshot();
-
-    queueMicrotask(() => {
-      if (restored) {
-        setConfig({ style: restored.style, lyric: restored.lyric });
-        setActivePreset(restored.activePreset);
-      }
-    });
+  const applyPresetSnapshot = useCallback((snapshot: AssSettingsSnapshot) => {
+    setConfig({ style: snapshot.style, lyric: snapshot.lyric });
+    setActivePreset(snapshot.activePreset);
+    setCustomPresets(snapshot.customPresets ?? []);
+    setDefaultPresetId(snapshot.defaultPresetId ?? 'default');
+    setIsDraft(snapshot.isDraft === true);
   }, []);
+
+  useEffect(() => {
+    queueMicrotask(() => {
+      const restored = loadAssSettingsSnapshot();
+      if (restored) {
+        applyPresetSnapshot(restored);
+        return;
+      }
+      const initialDefault = 'default';
+      const initialStyle =
+        resolveAssPresetStyle(initialDefault, []) ?? structuredClone(ASS_PRESETS.default);
+      setConfig({
+        style: initialStyle,
+        lyric: applyLyricHint(createDefaultAssConfig('default').lyric, initialStyle),
+      });
+      setActivePreset(initialDefault);
+      setCustomPresets([]);
+      setDefaultPresetId('default');
+      setIsDraft(false);
+    });
+  }, [applyPresetSnapshot]);
 
   // 预热跨页中转队列
   useEffect(() => {
@@ -949,36 +1665,111 @@ export function AssWorkspace() {
     queueMicrotask(() => setLyricMarginVDraft(String(config.lyric.position.marginV)));
   }, [config.lyric.position.marginV]);
   useEffect(() => {
+    queueMicrotask(() =>
+      setPrimaryMarginVDraft(
+        config.style.primaryMarginV === undefined ? '' : String(config.style.primaryMarginV),
+      ),
+    );
+  }, [config.style.primaryMarginV]);
+  useEffect(() => {
+    queueMicrotask(() =>
+      setSecondaryMarginVDraft(
+        config.style.secondaryMarginV === undefined ? '' : String(config.style.secondaryMarginV),
+      ),
+    );
+  }, [config.style.secondaryMarginV]);
+  useEffect(() => {
     queueMicrotask(() => setCustomSourceWDraft(String(previewPref.customSourceW)));
   }, [previewPref.customSourceW]);
   useEffect(() => {
     queueMicrotask(() => setCustomSourceHDraft(String(previewPref.customSourceH)));
   }, [previewPref.customSourceH]);
 
-  // 配置备份导入后热刷新 ASS 样式与预设
+  // 配置备份导入 / 后端预设水合后热刷新 ASS 样式与预设（绝不反向持久化或触发同步）
   useEffect(() => {
-    const onConfigImported = () => {
-      const restored = loadAssSettingsSnapshot();
-      if (!restored) return;
+    const onSettingsRestored = () => {
       queueMicrotask(() => {
-        setConfig({ style: restored.style, lyric: restored.lyric });
-        setActivePreset(restored.activePreset);
+        const restored = loadAssSettingsSnapshot();
+        if (!restored) return;
+        applyPresetSnapshot(restored);
       });
     };
-    window.addEventListener(CONFIG_IMPORTED_EVENT, onConfigImported);
-    return () => window.removeEventListener(CONFIG_IMPORTED_EVENT, onConfigImported);
+    window.addEventListener(CONFIG_IMPORTED_EVENT, onSettingsRestored);
+    window.addEventListener(ASS_PRESETS_SYNCED_EVENT, onSettingsRestored);
+    return () => {
+      window.removeEventListener(CONFIG_IMPORTED_EVENT, onSettingsRestored);
+      window.removeEventListener(ASS_PRESETS_SYNCED_EVENT, onSettingsRestored);
+    };
+  }, [applyPresetSnapshot]);
+
+  // 窗口重新聚焦时从后端拉取最新预设（如 MCP 改动），1.5s 冷却避免频繁 IPC。
+  useEffect(() => {
+    let lastRefreshAt = 0;
+    const onWindowFocus = () => {
+      const now = Date.now();
+      if (now - lastRefreshAt < 1500) return;
+      lastRefreshAt = now;
+      void refreshAppPresetsFromBackend();
+    };
+    window.addEventListener('focus', onWindowFocus);
+    return () => window.removeEventListener('focus', onWindowFocus);
   }, []);
 
-  const persistConfig = useCallback(
-    (nextConfig: AssConversionConfig, nextPreset: AssPresetId) => {
-      saveAssSettingsSnapshot({
-        activePreset: nextPreset,
-        style: nextConfig.style,
-        lyric: nextConfig.lyric,
-      });
+  useEffect(
+    () => () => {
+      if (presetFeedbackTimerRef.current !== null) {
+        window.clearTimeout(presetFeedbackTimerRef.current);
+        presetFeedbackTimerRef.current = null;
+      }
     },
     [],
   );
+
+  const showPresetFeedback = useCallback((message: string) => {
+    setPresetFeedback(message);
+    if (presetFeedbackTimerRef.current !== null) {
+      window.clearTimeout(presetFeedbackTimerRef.current);
+    }
+    presetFeedbackTimerRef.current = window.setTimeout(() => {
+      presetFeedbackTimerRef.current = null;
+      setPresetFeedback(null);
+    }, 2500);
+  }, []);
+
+  const persistConfig = useCallback(
+    (
+      nextConfig: AssConversionConfig,
+      nextPreset: AssPresetId,
+      draft: boolean,
+      skipBackendSync = false,
+      catalog?: { customPresets?: CustomAssPreset[]; defaultPresetId?: string },
+    ) => {
+      saveAssSettingsSnapshot(
+        {
+          activePreset: nextPreset,
+          style: nextConfig.style,
+          lyric: nextConfig.lyric,
+          ...(catalog?.customPresets !== undefined
+            ? { customPresets: catalog.customPresets }
+            : {}),
+          ...(catalog?.defaultPresetId !== undefined
+            ? { defaultPresetId: catalog.defaultPresetId }
+            : {}),
+          isDraft: draft,
+        },
+        { skipBackendSync },
+      );
+    },
+    [],
+  );
+
+  const activeCustomPreset = useMemo(
+    () => customPresets.find((preset) => preset.id === activePreset) ?? null,
+    [customPresets, activePreset],
+  );
+  const canSetDefaultPreset =
+    activePreset !== defaultPresetId &&
+    (isBuiltinAssPresetId(activePreset) || activeCustomPreset !== null);
 
   const currentFile = useMemo(
     () => files.find((f) => f.id === selectedFileId) ?? null,
@@ -1178,45 +1969,43 @@ export function AssWorkspace() {
 
   const applyPreset = useCallback(
     (preset: AssPresetId) => {
-      setActivePreset(preset);
-      if (preset === 'custom') {
-        persistConfig(config, 'custom');
-        return;
-      }
-      const presetStyle = structuredClone(ASS_PRESETS[preset]);
+      const presetStyle = resolveAssPresetStyle(preset, customPresets);
+      if (!presetStyle) return;
       const next: AssConversionConfig = {
         ...config,
         style: presetStyle,
         lyric: applyLyricHint(config.lyric, presetStyle),
       };
       setConfig(next);
-      persistConfig(next, preset);
+      setActivePreset(preset);
+      setIsDraft(false);
+      persistConfig(next, preset, false, true);
     },
-    [config, persistConfig],
+    [config, customPresets, persistConfig],
   );
 
   const updateStyle = useCallback(
     (updater: (prev: AssConversionConfig['style']) => AssConversionConfig['style']) => {
-      setActivePreset('custom');
+      setIsDraft(true);
       setConfig((prev) => {
         const next: AssConversionConfig = { ...prev, style: updater(prev.style) };
-        persistConfig(next, 'custom');
+        persistConfig(next, activePreset, true);
         return next;
       });
     },
-    [persistConfig],
+    [activePreset, persistConfig],
   );
 
   const updateLyric = useCallback(
     (updater: (prev: AssConversionConfig['lyric']) => AssConversionConfig['lyric']) => {
-      setActivePreset('custom');
+      setIsDraft(true);
       setConfig((prev) => {
         const next: AssConversionConfig = { ...prev, lyric: updater(prev.lyric) };
-        persistConfig(next, 'custom');
+        persistConfig(next, activePreset, true);
         return next;
       });
     },
-    [persistConfig],
+    [activePreset, persistConfig],
   );
 
   const handleResolutionChange = useCallback(
@@ -1240,17 +2029,162 @@ export function AssWorkspace() {
         style: nextStyle,
         lyric: applyLyricHint(config.lyric, nextStyle),
       };
-      setActivePreset('custom');
+      setIsDraft(true);
       setConfig(next);
-      persistConfig(next, 'custom');
+      persistConfig(next, activePreset, true);
 
       pushToast(
         `已按 ${nextResX}×${nextResY} 应用推荐字号 ${hint.zh} / ${hint.other}`,
         'ok',
       );
     },
-    [config, persistConfig, pushToast],
+    [activePreset, config, persistConfig, pushToast],
   );
+
+  const openSaveAsDialog = useCallback((event?: React.MouseEvent<HTMLButtonElement>) => {
+    setPresetDialogReturnFocus(resolvePresetDialogTriggerTarget(event));
+    setPresetDialog({ kind: 'saveAs', name: '', error: null });
+  }, []);
+
+  const openRenameDialog = useCallback(
+    (event?: React.MouseEvent<HTMLButtonElement>) => {
+      if (!activeCustomPreset) return;
+      setPresetDialogReturnFocus(resolvePresetDialogTriggerTarget(event));
+      setPresetDialog({
+        kind: 'rename',
+        presetId: activeCustomPreset.id,
+        name: activeCustomPreset.name,
+        error: null,
+      });
+    },
+    [activeCustomPreset],
+  );
+
+  const openDeleteDialog = useCallback(
+    (event?: React.MouseEvent<HTMLButtonElement>) => {
+      if (!activeCustomPreset) return;
+      setPresetDialogReturnFocus(resolvePresetDialogTriggerTarget(event));
+      setPresetDialog({ kind: 'delete', presetId: activeCustomPreset.id, name: activeCustomPreset.name });
+    },
+    [activeCustomPreset],
+  );
+
+  const closePresetDialog = useCallback(() => setPresetDialog(null), []);
+
+  const readLatestPresetSnapshot = useCallback((): AssSettingsSnapshot => {
+    return (
+      loadAssSettingsSnapshot() ?? {
+        activePreset,
+        style: config.style,
+        lyric: config.lyric,
+        customPresets,
+        defaultPresetId,
+        isDraft,
+      }
+    );
+  }, [activePreset, config.lyric, config.style, customPresets, defaultPresetId, isDraft]);
+
+  const handleConfirmSaveAs = useCallback(() => {
+    if (presetDialog?.kind !== 'saveAs') return;
+    const latest = readLatestPresetSnapshot();
+    const result = resolveSaveAsPresetSubmit(latest, presetDialog.name, config.style);
+    if (!result.ok) {
+      setPresetDialog({ ...presetDialog, error: result.error });
+      return;
+    }
+    applyPresetSnapshot(result.snapshot);
+    saveAssSettingsSnapshot(result.snapshot);
+    setPresetDialog(null);
+    showPresetFeedback('已保存');
+  }, [
+    applyPresetSnapshot,
+    config.style,
+    presetDialog,
+    readLatestPresetSnapshot,
+    showPresetFeedback,
+  ]);
+
+  const handleSaveCurrentChanges = useCallback(() => {
+    if (!activeCustomPreset) return;
+    const latest = readLatestPresetSnapshot();
+    const result = resolveSaveCurrentPresetSubmit(latest, activeCustomPreset.id, config.style);
+    if (!result.ok) {
+      if (result.missingTarget) applyPresetSnapshot(result.latest);
+      showPresetFeedback(result.error);
+      return;
+    }
+    applyPresetSnapshot(result.snapshot);
+    saveAssSettingsSnapshot(result.snapshot);
+    showPresetFeedback('已保存');
+  }, [
+    activeCustomPreset,
+    applyPresetSnapshot,
+    config.style,
+    readLatestPresetSnapshot,
+    showPresetFeedback,
+  ]);
+
+  const handleConfirmRename = useCallback(() => {
+    if (presetDialog?.kind !== 'rename') return;
+    const latest = readLatestPresetSnapshot();
+    const result = resolveRenamePresetSubmit(latest, presetDialog.presetId, presetDialog.name);
+    if (!result.ok) {
+      if (result.missingTarget) applyPresetSnapshot(result.latest);
+      setPresetDialog({ ...presetDialog, error: result.error });
+      return;
+    }
+    applyPresetSnapshot(result.snapshot);
+    saveAssSettingsSnapshot(result.snapshot);
+    setPresetDialog(null);
+    showPresetFeedback('已重命名');
+  }, [
+    applyPresetSnapshot,
+    presetDialog,
+    readLatestPresetSnapshot,
+    showPresetFeedback,
+  ]);
+
+  const handleConfirmDelete = useCallback(() => {
+    if (presetDialog?.kind !== 'delete') return;
+    const latest = readLatestPresetSnapshot();
+    const result = resolveDeletePresetSubmit(latest, presetDialog.presetId);
+    if (!result.ok) {
+      applyPresetSnapshot(result.latest);
+      setPresetDialog(null);
+      showPresetFeedback(result.error);
+      return;
+    }
+    applyPresetSnapshot(result.snapshot);
+    saveAssSettingsSnapshot(result.snapshot);
+    setPresetDialog(null);
+    showPresetFeedback('已删除方案');
+  }, [
+    applyPresetSnapshot,
+    presetDialog,
+    readLatestPresetSnapshot,
+    showPresetFeedback,
+  ]);
+
+  const handleSetDefaultPreset = useCallback(() => {
+    if (!canSetDefaultPreset) return;
+    const latest = readLatestPresetSnapshot();
+    const result = resolveSetDefaultPresetSubmit(latest, activePreset);
+    if (!result.ok) {
+      applyPresetSnapshot(result.latest);
+      showPresetFeedback(result.error);
+      return;
+    }
+    applyPresetSnapshot(result.snapshot);
+    if (!result.changed) return;
+    saveAssSettingsSnapshot(result.snapshot);
+    showPresetFeedback('已设为默认预设');
+  }, [
+    activePreset,
+    applyPresetSnapshot,
+    canSetDefaultPreset,
+    readLatestPresetSnapshot,
+    showPresetFeedback,
+  ]);
 
   const commitResolutionDraft = useCallback(
     (axis: 'resX' | 'resY', raw: string) => {
@@ -1303,6 +2237,25 @@ export function AssWorkspace() {
       updateLyric((l) => ({ ...l, position: { ...l.position, marginV: next } }));
     },
     [config.lyric.position.marginV, config.style.resY, updateLyric],
+  );
+
+  const commitBilingualMarginOverride = useCallback(
+    (field: 'primaryMarginV' | 'secondaryMarginV', raw: string) => {
+      const outcome = resolveMarginOverrideCommit(raw, config.style[field]);
+      if (field === 'primaryMarginV') setPrimaryMarginVDraft(outcome.draft);
+      else setSecondaryMarginVDraft(outcome.draft);
+      if (outcome.action === 'unchanged' || outcome.action === 'ignored') return;
+      if (outcome.action === 'clear') {
+        updateStyle((s) => {
+          const next: AssStyleConfig = { ...s };
+          delete next[field];
+          return next;
+        });
+        return;
+      }
+      updateStyle((s) => ({ ...s, [field]: outcome.value }));
+    },
+    [config.style, updateStyle],
   );
 
   const handlePrevCue = () => {
@@ -1451,9 +2404,11 @@ export function AssWorkspace() {
     const next = createDefaultAssConfig('default');
     setConfig(next);
     setActivePreset('default');
-    persistConfig(next, 'default');
+    setIsDraft(false);
+    persistConfig(next, 'default', false, true);
     pushToast('已恢复默认样式', 'ok');
   }, [persistConfig, pushToast]);
+
 
   const handleDeviceChange = useCallback((id: PreviewDeviceId) => {
     // 仅改预览偏好，绝不触碰 config.style.resX/resY 与持久化的 ASS 配置。
@@ -1560,14 +2515,15 @@ export function AssWorkspace() {
       style: nextStyle,
       lyric: applyLyricHint(config.lyric, nextStyle),
     };
-    setActivePreset('custom');
+    setIsDraft(true);
     setConfig(next);
-    persistConfig(next, 'custom');
+    persistConfig(next, activePreset, true);
     pushToast(
       `已同步 PlayRes 为 ${effectiveCanvas.width}×${effectiveCanvas.height}，推荐字号 ${hint.zh} / ${hint.other}`,
       'ok',
     );
   }, [
+    activePreset,
     config,
     effectiveCanvas.width,
     effectiveCanvas.height,
@@ -1978,6 +2934,7 @@ export function AssWorkspace() {
                   config.style.resY,
                   previewMockHeight,
                   outlineScale,
+                  align,
                 ),
                 textAlign,
               }}
@@ -1994,6 +2951,7 @@ export function AssWorkspace() {
                   config.style.resY,
                   previewMockHeight,
                   outlineScale,
+                  align,
                 ),
                 textAlign,
               }}
@@ -2169,43 +3127,176 @@ export function AssWorkspace() {
         {/* 区块 2：样式预设 */}
         <section className="mt-5 border-t border-line-soft pt-5">
           <div className="flex items-center justify-between gap-2">
-            <h2 className="text-[0.875rem] font-semibold text-fg">样式预设</h2>
+            <div className="flex min-w-0 items-center gap-1.5">
+              <h2 className="text-[0.875rem] font-semibold text-fg">样式预设</h2>
+              {isDraft && (
+                <span
+                  title="当前样式相对所选预设存在未保存修改"
+                  className="rounded-full border border-accent/40 bg-accent-dim px-1.5 py-0.5 text-[0.65rem] font-medium text-accent"
+                >
+                  未保存修改
+                </span>
+              )}
+            </div>
             <button
               type="button"
               onClick={resetDefaultStyles}
-              title="恢复默认预设与全部样式参数"
-              className="text-[0.75rem] font-medium text-accent transition-colors hover:text-accent-hover"
+              title="恢复默认内置预设与全部样式参数"
+              className="shrink-0 text-[0.75rem] font-medium text-accent transition-colors hover:text-accent-hover"
             >
               恢复默认
             </button>
           </div>
 
-          <div className="mt-3 flex flex-wrap items-center gap-1.5">
-            {(
-              [
-                ['default', '默认'],
-                ['cinematic', '电影感'],
-                ['large', '大字号'],
-                ['box', '底框'],
-                ['custom', '自定义'],
-              ] as Array<[AssPresetId, string]>
-            ).map(([presetId, label]) => (
-              <button
-                key={presetId}
-                type="button"
-                aria-pressed={activePreset === presetId}
-                onClick={() => applyPreset(presetId)}
-                className={[
-                  'rounded-full border px-2.5 py-1 text-[0.75rem] transition-colors',
-                  activePreset === presetId
-                    ? 'border-accent bg-accent-dim font-semibold text-accent'
-                    : 'border-line bg-elevated text-fg-dim hover:border-line-strong hover:text-fg',
-                ].join(' ')}
-              >
-                {label}
-              </button>
-            ))}
+          <div
+            className="mt-3 flex flex-wrap items-center gap-1.5"
+            role="group"
+            aria-label="内置样式预设"
+          >
+            {BUILTIN_ASS_PRESET_IDS.map((presetId) => {
+              const label = BUILTIN_ASS_PRESET_LABELS[presetId];
+              const active = activePreset === presetId;
+              const isDefault = defaultPresetId === presetId;
+              return (
+                <button
+                  key={presetId}
+                  type="button"
+                  aria-pressed={active}
+                  title={isDefault ? `${label}（默认预设）` : label}
+                  onClick={() => applyPreset(presetId)}
+                  className={[
+                    'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.75rem] transition-colors',
+                    active
+                      ? 'border-accent bg-accent-dim font-semibold text-accent'
+                      : 'border-line bg-elevated text-fg-dim hover:border-line-strong hover:text-fg',
+                  ].join(' ')}
+                >
+                  <span>{label}</span>
+                  {isDefault && (
+                    <span
+                      title="默认预设"
+                      className="rounded bg-accent/15 px-1 py-0.5 text-[0.62rem] font-medium text-accent"
+                    >
+                      ★ 默认
+                    </span>
+                  )}
+                </button>
+              );
+            })}
           </div>
+
+          {customPresets.length > 0 && (
+            <div
+              className="mt-2 flex flex-wrap items-center gap-1.5"
+              role="group"
+              aria-label="自定义样式预设"
+            >
+              {customPresets.map((preset) => {
+                const active = activePreset === preset.id;
+                const isDefault = defaultPresetId === preset.id;
+                return (
+                  <button
+                    key={preset.id}
+                    type="button"
+                    aria-pressed={active}
+                    title={isDefault ? `${preset.name}（自定义 · 默认预设）` : `${preset.name}（自定义预设）`}
+                    onClick={() => applyPreset(preset.id)}
+                    className={[
+                      'inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[0.75rem] transition-colors',
+                      active
+                        ? 'border-accent bg-accent-dim font-semibold text-accent'
+                        : 'border-line bg-elevated text-fg-dim hover:border-line-strong hover:text-fg',
+                    ].join(' ')}
+                  >
+                    <span>{preset.name}</span>
+                    <span className="rounded bg-elevated-2 px-1 py-0.5 text-[0.62rem] font-normal text-fg-faint">
+                      自定义
+                    </span>
+                    {isDefault && (
+                      <span
+                        title="默认预设"
+                        className="rounded bg-accent/15 px-1 py-0.5 text-[0.62rem] font-medium text-accent"
+                      >
+                        ★
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
+            </div>
+          )}
+
+          <div className="mt-3 flex flex-wrap items-center gap-1.5">
+            <button
+              ref={saveAsButtonRef}
+              type="button"
+              onClick={openSaveAsDialog}
+              title="将当前样式另存为新的自定义方案"
+              className="rounded-md border border-line bg-elevated px-2 py-1 text-[0.72rem] text-fg transition-colors hover:border-line-strong"
+            >
+              另存为新方案
+            </button>
+            <button
+              type="button"
+              disabled={!activeCustomPreset}
+              onClick={handleSaveCurrentChanges}
+              title={
+                activeCustomPreset
+                  ? `覆盖保存自定义方案「${activeCustomPreset.name}」`
+                  : '仅自定义方案可原地保存，内置预设请使用「另存为新方案」'
+              }
+              className="rounded-md border border-line bg-elevated px-2 py-1 text-[0.72rem] text-fg transition-colors hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              保存当前修改
+            </button>
+            <button
+              type="button"
+              disabled={!activeCustomPreset}
+              onClick={openRenameDialog}
+              title={
+                activeCustomPreset ? '重命名当前自定义方案' : '仅自定义方案可重命名'
+              }
+              className="rounded-md border border-line bg-elevated px-2 py-1 text-[0.72rem] text-fg transition-colors hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              重命名
+            </button>
+            <button
+              type="button"
+              disabled={!activeCustomPreset}
+              onClick={openDeleteDialog}
+              title={
+                activeCustomPreset ? '删除当前自定义方案' : '仅自定义方案可删除，内置预设不可删除'
+              }
+              className="rounded-md border border-line bg-elevated px-2 py-1 text-[0.72rem] text-danger transition-colors hover:border-danger/50 disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              删除
+            </button>
+            <button
+              type="button"
+              disabled={!canSetDefaultPreset}
+              onClick={handleSetDefaultPreset}
+              title={
+                activePreset === defaultPresetId
+                  ? '当前选中预设已是默认预设'
+                  : canSetDefaultPreset
+                    ? '将当前选中预设设为启动默认预设'
+                    : '当前未关联已保存的自定义方案，无法设为默认'
+              }
+              className="rounded-md border border-line bg-elevated px-2 py-1 text-[0.72rem] text-fg transition-colors hover:border-line-strong disabled:cursor-not-allowed disabled:opacity-40"
+            >
+              {activePreset === defaultPresetId ? '当前为默认' : '设为默认'}
+            </button>
+          </div>
+
+          {presetFeedback && (
+            <div
+              role="status"
+              aria-live="polite"
+              className="mt-2 inline-flex items-center rounded-full border border-ok-soft/40 bg-ok-dim px-2.5 py-1 text-[0.72rem] font-medium text-ok-soft"
+            >
+              {presetFeedback}
+            </div>
+          )}
         </section>
 
         {/* 区块 3：样式分组（跟随整栏自然滚动，无内嵌滚动抽屉） */}
@@ -2238,6 +3329,50 @@ export function AssWorkspace() {
               </span>
             )}
           </div>
+          {isTauri && (
+            <div className="mb-3 flex flex-wrap items-center gap-2 text-[0.75rem] text-fg-dim">
+              <span className="text-fg-faint">自定义字体目录：</span>
+              {customFontDirs.length > 0 ? (
+                <span className="flex min-w-0 flex-wrap items-center gap-1.5">
+                  <code
+                    title={customFontDirs[0]}
+                    className="max-w-[22rem] truncate rounded border border-line bg-bg px-1.5 py-0.5 font-mono text-[0.7rem] text-accent"
+                  >
+                    {customFontDirs[0]}
+                  </code>
+                  {customFontDirs.length > 1 && (
+                    <span
+                      title={customFontDirs.slice(1).join('\n')}
+                      className="rounded border border-line px-1.5 py-0.5 text-[0.68rem] text-fg-faint"
+                    >
+                      +{customFontDirs.length - 1} 安装目录
+                    </span>
+                  )}
+                </span>
+              ) : (
+                <span className="text-fg-faint">
+                  {appInfoLoading ? '读取中…' : '未获取到字体目录'}
+                </span>
+              )}
+              <button
+                type="button"
+                disabled={openingFontsDir}
+                onClick={() => void handleOpenCustomFontsDir()}
+                className="rounded border border-line bg-elevated px-2 py-0.5 text-[0.75rem] text-fg transition-colors hover:border-line-strong disabled:opacity-50"
+              >
+                {openingFontsDir ? '打开中…' : '打开字体目录'}
+              </button>
+              {openFontsDirError && (
+                <span
+                  role="alert"
+                  className="max-w-[18rem] truncate text-[0.75rem] text-accent"
+                  title={`打开字体目录失败：${openFontsDirError}`}
+                >
+                  打开字体目录失败
+                </span>
+              )}
+            </div>
+          )}
           <div>
             <AccordionSection
               title="中文字幕"
@@ -2248,6 +3383,8 @@ export function AssWorkspace() {
               <LineStyleEditor
                 sub={config.style.zh}
                 serverFonts={serverFonts}
+                customFontDirs={customFontDirs}
+                preferredLang="zh"
                 onUpdate={(patch) => updateStyle((s) => ({ ...s, zh: { ...s.zh, ...patch } }))}
                 onInvalidColor={invalidColorToast}
               />
@@ -2262,6 +3399,8 @@ export function AssWorkspace() {
               <LineStyleEditor
                 sub={config.style.other}
                 serverFonts={serverFonts}
+                customFontDirs={customFontDirs}
+                preferredLang="other"
                 onUpdate={(patch) => updateStyle((s) => ({ ...s, other: { ...s.other, ...patch } }))}
                 onInvalidColor={invalidColorToast}
               />
@@ -2334,6 +3473,80 @@ export function AssWorkspace() {
                   </div>
                 </div>
 
+                {(config.style.bilingualSeparateLayers ||
+                  config.style.primaryMarginV !== undefined ||
+                  config.style.secondaryMarginV !== undefined) && (
+                  <div>
+                    <label className="mb-0.5 block text-[0.75rem] text-fg-dim">
+                      双语独立垂直边距（留空自动计算）
+                    </label>
+                    <div className="grid grid-cols-2 gap-2">
+                      <div>
+                        <label
+                          htmlFor="primary-margin-v"
+                          className="mb-0.5 block text-[0.68rem] text-fg-faint"
+                        >
+                          中文垂直边距 (primaryMarginV)
+                        </label>
+                        <input
+                          id="primary-margin-v"
+                          type="number"
+                          aria-label="中文垂直边距 (primaryMarginV)"
+                          min={0}
+                          max={BILINGUAL_MARGIN_OVERRIDE_MAX}
+                          placeholder="自动"
+                          value={primaryMarginVDraft}
+                          onChange={(e) => setPrimaryMarginVDraft(e.target.value)}
+                          onBlur={(e) =>
+                            commitBilingualMarginOverride('primaryMarginV', e.currentTarget.value)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitBilingualMarginOverride(
+                                'primaryMarginV',
+                                e.currentTarget.value,
+                              );
+                            }
+                          }}
+                          className="w-full rounded border border-line bg-panel px-2 py-1 text-[0.8125rem] text-fg"
+                        />
+                      </div>
+                      <div>
+                        <label
+                          htmlFor="secondary-margin-v"
+                          className="mb-0.5 block text-[0.68rem] text-fg-faint"
+                        >
+                          外语垂直边距 (secondaryMarginV)
+                        </label>
+                        <input
+                          id="secondary-margin-v"
+                          type="number"
+                          aria-label="外语垂直边距 (secondaryMarginV)"
+                          min={0}
+                          max={BILINGUAL_MARGIN_OVERRIDE_MAX}
+                          placeholder="自动"
+                          value={secondaryMarginVDraft}
+                          onChange={(e) => setSecondaryMarginVDraft(e.target.value)}
+                          onBlur={(e) =>
+                            commitBilingualMarginOverride('secondaryMarginV', e.currentTarget.value)
+                          }
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              commitBilingualMarginOverride(
+                                'secondaryMarginV',
+                                e.currentTarget.value,
+                              );
+                            }
+                          }}
+                          className="w-full rounded border border-line bg-panel px-2 py-1 text-[0.8125rem] text-fg"
+                        />
+                      </div>
+                    </div>
+                  </div>
+                )}
+
                 <div>
                   <label className="mb-1 block text-[0.75rem] text-fg-dim">两行间距</label>
                   <div className="flex items-center gap-2">
@@ -2355,6 +3568,96 @@ export function AssWorkspace() {
                   </p>
                 </div>
 
+                <div className="flex items-start justify-between gap-2 rounded-md border border-line-soft bg-panel/40 px-2 py-1.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[0.8125rem] text-fg">超长行自动微缩</span>
+                      <span
+                        title="正常台词保持 100% 原字号，仅超长行自动轻微横向微缩防止折行顶翻中文"
+                        aria-label="超长行自动微缩说明"
+                        className="inline-flex h-4 w-4 cursor-help items-center justify-center rounded-full border border-line text-[0.65rem] text-fg-dim"
+                      >
+                        ?
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[0.68rem] leading-snug text-fg-faint">
+                      正常台词保持 100% 原字号，仅超长行自动轻微横向微缩防止折行顶翻中文
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(config.style.autoFitLongLine)}
+                    aria-label="超长行自动微缩"
+                    title="正常台词保持 100% 原字号，仅超长行自动轻微横向微缩防止折行顶翻中文"
+                    onClick={() =>
+                      updateStyle((s) => ({ ...s, autoFitLongLine: !s.autoFitLongLine }))
+                    }
+                    className={[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
+                      config.style.autoFitLongLine
+                        ? 'border-accent bg-accent'
+                        : 'border-line bg-elevated-2',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform',
+                        config.style.autoFitLongLine ? 'translate-x-[1.05rem]' : 'translate-x-0.5',
+                      ].join(' ')}
+                    />
+                  </button>
+                </div>
+
+                <div className="flex items-start justify-between gap-2 rounded-md border border-line-soft bg-panel/40 px-2 py-1.5">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[0.8125rem] text-fg">
+                        双语独立图层（中文 Layer 1 / 英文 Layer 0）
+                      </span>
+                      <span
+                        title="开启后导出 Default + Secondary 双样式：中文与英文各自套用独立字体/字号/ScaleX，并分属不同图层与垂直位置"
+                        aria-label="双语独立图层说明"
+                        className="inline-flex h-4 w-4 shrink-0 cursor-help items-center justify-center rounded-full border border-line text-[0.65rem] text-fg-dim"
+                      >
+                        ?
+                      </span>
+                    </div>
+                    <p className="mt-0.5 text-[0.68rem] leading-snug text-fg-faint">
+                      开启后导出 Default（中文）与 Secondary（英文）双样式，双语字幕拆分为 Layer
+                      1 / Layer 0 两行
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={Boolean(config.style.bilingualSeparateLayers)}
+                    aria-label="双语独立图层（中文 Layer 1 / 英文 Layer 0）"
+                    title="开启后导出 Default + Secondary 双样式：中文与英文各自套用独立字体/字号/ScaleX，并分属不同图层与垂直位置"
+                    onClick={() =>
+                      updateStyle((s) => ({
+                        ...s,
+                        bilingualSeparateLayers: !s.bilingualSeparateLayers,
+                      }))
+                    }
+                    className={[
+                      'relative mt-0.5 inline-flex h-5 w-9 shrink-0 cursor-pointer items-center rounded-full border transition-colors',
+                      config.style.bilingualSeparateLayers
+                        ? 'border-accent bg-accent'
+                        : 'border-line bg-elevated-2',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'inline-block h-3.5 w-3.5 rounded-full bg-white shadow-sm transition-transform',
+                        config.style.bilingualSeparateLayers
+                          ? 'translate-x-[1.05rem]'
+                          : 'translate-x-0.5',
+                      ].join(' ')}
+                    />
+                  </button>
+                </div>
+
                 <div className="grid grid-cols-2 gap-2">
                   <div>
                     <label className="mb-0.5 block text-[0.75rem] text-fg-dim">左边距</label>
@@ -2362,6 +3665,7 @@ export function AssWorkspace() {
                       type="number"
                       aria-label="左边距"
                       min={0}
+                      max={resolveHorizontalMarginMax(config.style.resX)}
                       value={config.style.marginL}
                       onChange={(e) =>
                         updateStyle((s) => ({ ...s, marginL: Number(e.target.value) || 0 }))
@@ -2375,6 +3679,7 @@ export function AssWorkspace() {
                       type="number"
                       aria-label="右边距"
                       min={0}
+                      max={resolveHorizontalMarginMax(config.style.resX)}
                       value={config.style.marginR}
                       onChange={(e) =>
                         updateStyle((s) => ({ ...s, marginR: Number(e.target.value) || 0 }))
@@ -2442,6 +3747,8 @@ export function AssWorkspace() {
                   <LineStyleEditor
                     sub={config.lyric.zh}
                     serverFonts={serverFonts}
+                    customFontDirs={customFontDirs}
+                    preferredLang="zh"
                     onUpdate={(patch) =>
                       updateLyric((l) => ({ ...l, zh: { ...l.zh, ...patch } }))
                     }
@@ -2457,6 +3764,8 @@ export function AssWorkspace() {
                   <LineStyleEditor
                     sub={config.lyric.other}
                     serverFonts={serverFonts}
+                    customFontDirs={customFontDirs}
+                    preferredLang="other"
                     onUpdate={(patch) =>
                       updateLyric((l) => ({ ...l, other: { ...l.other, ...patch } }))
                     }
@@ -2581,6 +3890,7 @@ export function AssWorkspace() {
                         type="number"
                         aria-label="歌词左边距"
                         min={0}
+                        max={resolveHorizontalMarginMax(config.style.resX)}
                         value={config.lyric.position.marginL}
                         onChange={(e) =>
                           updateLyric((l) => ({
@@ -2599,6 +3909,7 @@ export function AssWorkspace() {
                         type="number"
                         aria-label="歌词右边距"
                         min={0}
+                        max={resolveHorizontalMarginMax(config.style.resX)}
                         value={config.lyric.position.marginR}
                         onChange={(e) =>
                           updateLyric((l) => ({
@@ -3434,6 +4745,155 @@ You can preview bilingual styles and lyric styles in real time.`}
             </p>
           </div>
         </div>
+      )}
+
+      {presetDialog?.kind === 'saveAs' && (
+        <PresetModal
+          title="另存为新方案"
+          onClose={closePresetDialog}
+          fallbackFocusRef={saveAsButtonRef}
+          returnFocusTo={presetDialogReturnFocus}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              handleConfirmSaveAs();
+            }}
+          >
+            <label
+              htmlFor="save-as-preset-name"
+              className="mb-1 block text-[0.75rem] text-fg-dim"
+            >
+              方案名称
+            </label>
+            <input
+              id="save-as-preset-name"
+              autoFocus
+              type="text"
+              value={presetDialog.name}
+              placeholder="例如：4K 影院双语"
+              onChange={(event) =>
+                setPresetDialog({
+                  kind: 'saveAs',
+                  name: event.target.value,
+                  error: null,
+                })
+              }
+              className="w-full rounded-md border border-line bg-bg px-2.5 py-1.5 text-[0.8125rem] text-fg focus:border-accent"
+            />
+            {presetDialog.error && (
+              <p role="alert" className="mt-1.5 text-[0.75rem] text-danger">
+                {presetDialog.error}
+              </p>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closePresetDialog}
+                className="rounded-md border border-line bg-elevated px-3 py-1 text-[0.8125rem] text-fg-dim transition-colors hover:text-fg"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="rounded-md bg-accent px-3 py-1 text-[0.8125rem] font-semibold text-accent-ink transition-colors hover:bg-accent-hover"
+              >
+                保存
+              </button>
+            </div>
+          </form>
+        </PresetModal>
+      )}
+
+      {presetDialog?.kind === 'rename' && (
+        <PresetModal
+          title="重命名自定义方案"
+          onClose={closePresetDialog}
+          fallbackFocusRef={saveAsButtonRef}
+          returnFocusTo={presetDialogReturnFocus}
+        >
+          <form
+            onSubmit={(event) => {
+              event.preventDefault();
+              handleConfirmRename();
+            }}
+          >
+            <label
+              htmlFor="rename-preset-name"
+              className="mb-1 block text-[0.75rem] text-fg-dim"
+            >
+              方案名称
+            </label>
+            <input
+              id="rename-preset-name"
+              autoFocus
+              type="text"
+              value={presetDialog.name}
+              placeholder="例如：4K 影院双语"
+              onChange={(event) =>
+                setPresetDialog({
+                  kind: 'rename',
+                  presetId: presetDialog.presetId,
+                  name: event.target.value,
+                  error: null,
+                })
+              }
+              className="w-full rounded-md border border-line bg-bg px-2.5 py-1.5 text-[0.8125rem] text-fg focus:border-accent"
+            />
+            {presetDialog.error && (
+              <p role="alert" className="mt-1.5 text-[0.75rem] text-danger">
+                {presetDialog.error}
+              </p>
+            )}
+            <div className="mt-4 flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={closePresetDialog}
+                className="rounded-md border border-line bg-elevated px-3 py-1 text-[0.8125rem] text-fg-dim transition-colors hover:text-fg"
+              >
+                取消
+              </button>
+              <button
+                type="submit"
+                className="rounded-md bg-accent px-3 py-1 text-[0.8125rem] font-semibold text-accent-ink transition-colors hover:bg-accent-hover"
+              >
+                重命名
+              </button>
+            </div>
+          </form>
+        </PresetModal>
+      )}
+
+      {presetDialog?.kind === 'delete' && (
+        <PresetModal
+          title="删除自定义方案"
+          onClose={closePresetDialog}
+          fallbackFocusRef={saveAsButtonRef}
+          returnFocusTo={presetDialogReturnFocus}
+        >
+          <p className="text-[0.8125rem] leading-relaxed text-fg-dim">
+            确定要删除自定义方案「
+            <span className="font-semibold text-fg">{presetDialog.name}</span>
+            」吗？此操作无法撤销。
+          </p>
+          <div className="mt-4 flex justify-end gap-2">
+            <button
+              type="button"
+              autoFocus
+              onClick={closePresetDialog}
+              className="rounded-md border border-line bg-elevated px-3 py-1 text-[0.8125rem] text-fg-dim transition-colors hover:text-fg"
+            >
+              取消
+            </button>
+            <button
+              type="button"
+              onClick={handleConfirmDelete}
+              className="rounded-md border border-danger/50 bg-danger-dim px-3 py-1 text-[0.8125rem] font-semibold text-danger-soft transition-colors hover:border-danger"
+            >
+              确认删除
+            </button>
+          </div>
+        </PresetModal>
       )}
 
       <ToastContainer toasts={toasts} onDismiss={dismissToast} />

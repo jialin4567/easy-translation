@@ -8,6 +8,7 @@ export interface AppInfo {
   portable: boolean;
   dataDir: string;
   customFontsDir: string;
+  customFontsDirs?: string[];
   builtinFontsDir: string;
   pgsTmpDir: string;
   webviewDataDir: string | null;
@@ -151,6 +152,7 @@ export type VaultScope = 'translation' | 'cleaner';
 export interface DesktopAssLineStyle {
   font: string;
   fontSize: number;
+  scaleX?: number;
   color: string;
   outlineColor: string;
   outlineWidth: number;
@@ -161,16 +163,31 @@ export interface DesktopAssLineStyle {
 
 /** 与 `subtitle_core::presets::AssStylePreset`（camelCase）保持一致。 */
 export interface DesktopAssStylePreset {
+  /** 自定义预设展示名；内置预设与旧版持久化 JSON 通常缺省。 */
+  name?: string;
   align: number;
   marginV: number;
+  /** 显式覆盖 Default（中文）样式的 MarginV；缺省由转换公式自动计算。 */
+  primaryMarginV?: number;
+  /** 显式覆盖 Secondary（外语）样式的 MarginV；缺省复用 `marginV`。 */
+  secondaryMarginV?: number;
   marginL: number;
   marginR: number;
   gap: number;
   resX: number;
   resY: number;
   encoding: number;
+  autoFitLongLine?: boolean;
+  bilingualSeparateLayers?: boolean;
   zh: DesktopAssLineStyle;
   other: DesktopAssLineStyle;
+}
+
+/** 与 `subtitle_core::vault::CustomStylePreset`（camelCase）保持一致。 */
+export interface DesktopCustomStylePreset {
+  id: string;
+  name: string;
+  style: DesktopAssStylePreset;
 }
 
 export interface SyncedPromptTemplate {
@@ -191,7 +208,22 @@ export interface AppPresetsSyncPayload {
   customPromptTemplates: SyncedPromptTemplate[];
   glossaries: SyncedGlossaryItem[];
   cleanerCustomPrompt: string | null;
+  /** 旧版单槽位字段；新版固定提交 null，仅保留向后兼容。 */
   customAssStyle: DesktopAssStylePreset | null;
+  /** 多套自定义 ASS 样式方案；省略时后端保留旧版兼容行为。 */
+  customStylePresets?: DesktopCustomStylePreset[];
+  /** 默认自定义/内置样式预设 id；显式 null 表示清除默认标记。 */
+  defaultStylePresetId?: string | null;
+}
+
+/** 与 `subtitle_core::vault::PresetsSyncState`（camelCase）保持一致。 */
+export interface AppPresetsSnapshot {
+  revision: number;
+  customPromptTemplates: SyncedPromptTemplate[];
+  glossaries: SyncedGlossaryItem[];
+  cleanerCustomPrompt: string | null;
+  customStylePresets: DesktopCustomStylePreset[];
+  defaultStylePresetId?: string;
 }
 
 /** 与 `src-tauri/src/lib.rs` 中 `AppPresetsSyncResult`（camelCase）保持一致。 */
@@ -245,6 +277,26 @@ export function getAppInfo(): Promise<AppInfo> {
 
 export function openCustomFontsDir(): Promise<void> {
   return invokeTauri<void>('open_custom_fonts_dir');
+}
+
+/**
+ * 解析实际生效的自定义字体目录列表。
+ * 优先使用后端返回的 `customFontsDirs`，缺失或为空时回退到兼容字段 `customFontsDir`。
+ */
+export function getEffectiveCustomFontDirs(info: AppInfo | null | undefined): string[] {
+  if (!info) return [];
+  const seen = new Set<string>();
+  const dirs: string[] = [];
+  for (const raw of info.customFontsDirs ?? []) {
+    if (typeof raw !== 'string') continue;
+    const dir = raw.trim();
+    if (dir.length === 0 || seen.has(dir)) continue;
+    seen.add(dir);
+    dirs.push(dir);
+  }
+  if (dirs.length > 0) return dirs;
+  const fallback = typeof info.customFontsDir === 'string' ? info.customFontsDir.trim() : '';
+  return fallback.length > 0 ? [fallback] : [];
 }
 
 const MCP_DESKTOP_ONLY_ERROR = 'MCP 服务仅在桌面端可用';
@@ -375,6 +427,106 @@ export function llmVaultClearApiKey(
     profileId,
     expectedRevision,
   });
+}
+
+/**
+ * 仅按 Unicode `White_Space` 裁剪首尾空白，与 Rust `str::trim()` 保持一致。
+ * 注意：JS `String.prototype.trim()` 还会裁剪 U+FEFF（BOM），而 Rust 不会。
+ */
+export function trimRustWhitespace(value: string): string {
+  return value.replace(/^[\p{White_Space}]+|[\p{White_Space}]+$/gu, '');
+}
+
+function normalizeAppPresetsSnapshot(raw: unknown): AppPresetsSnapshot {
+  const record =
+    raw && typeof raw === 'object' && !Array.isArray(raw)
+      ? (raw as Record<string, unknown>)
+      : {};
+  const revision =
+    typeof record.revision === 'number' && Number.isFinite(record.revision)
+      ? Math.max(0, Math.trunc(record.revision))
+      : 0;
+  const customPromptTemplates = Array.isArray(record.customPromptTemplates)
+    ? record.customPromptTemplates.flatMap((entry): SyncedPromptTemplate[] => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+        const item = entry as Record<string, unknown>;
+        if (typeof item.id !== 'string' || !item.id.trim()) return [];
+        const id = item.id.trim();
+        return [
+          {
+            id,
+            name: typeof item.name === 'string' ? item.name : id,
+            description: typeof item.description === 'string' ? item.description : '',
+            content: typeof item.content === 'string' ? item.content : '',
+          },
+        ];
+      })
+    : [];
+  const glossaries = Array.isArray(record.glossaries)
+    ? record.glossaries.flatMap((entry): SyncedGlossaryItem[] => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+        const item = entry as Record<string, unknown>;
+        if (typeof item.id !== 'string' || !item.id.trim()) return [];
+        const id = item.id.trim();
+        return [
+          {
+            id,
+            name: typeof item.name === 'string' ? item.name : id,
+            content: typeof item.content === 'string' ? item.content : '',
+          },
+        ];
+      })
+    : [];
+  const customStylePresets = Array.isArray(record.customStylePresets)
+    ? record.customStylePresets.flatMap((entry): DesktopCustomStylePreset[] => {
+        if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return [];
+        const item = entry as Record<string, unknown>;
+        if (
+          typeof item.id !== 'string' ||
+          trimRustWhitespace(item.id).length === 0 ||
+          !item.style ||
+          typeof item.style !== 'object' ||
+          Array.isArray(item.style)
+        ) {
+          return [];
+        }
+        // 后端权威快照的 id/name 原样保留（包括首尾空白与 U+FEFF），避免写回时被破坏。
+        const id = item.id;
+        const name =
+          typeof item.name === 'string' && trimRustWhitespace(item.name).length > 0
+            ? item.name
+            : id;
+        return [
+          {
+            id,
+            name,
+            style: item.style as unknown as DesktopAssStylePreset,
+          },
+        ];
+      })
+    : [];
+  const cleanerCustomPrompt =
+    typeof record.cleanerCustomPrompt === 'string' ? record.cleanerCustomPrompt : null;
+  const defaultStylePresetId =
+    typeof record.defaultStylePresetId === 'string' &&
+    trimRustWhitespace(record.defaultStylePresetId).length > 0
+      ? record.defaultStylePresetId
+      : undefined;
+  return {
+    revision,
+    customPromptTemplates,
+    glossaries,
+    cleanerCustomPrompt,
+    customStylePresets,
+    ...(defaultStylePresetId !== undefined ? { defaultStylePresetId } : {}),
+  };
+}
+
+export function appPresetsLoad(): Promise<AppPresetsSnapshot> {
+  if (!isTauriRuntime()) {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_ERROR));
+  }
+  return invokeTauri<unknown>('app_presets_load').then(normalizeAppPresetsSnapshot);
 }
 
 export function appPresetsSync(

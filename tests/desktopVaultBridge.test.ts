@@ -4,6 +4,7 @@ import {
   bootstrapDesktopVaultAndPresets,
   getDesktopVaultBridgeRevisionState,
   isDesktopVaultHydrationEvent,
+  refreshAppPresetsFromBackend,
   resetDesktopVaultBridgeForTests,
   resyncLocalConfigToDesktopVault,
   setDesktopVaultBridgeIpcClient,
@@ -36,6 +37,8 @@ import { createHydrationPersistGuard } from '@/lib/llm/hydrationPersistGuard';
 import {
   ASS_SETTINGS_STORAGE_KEY,
   createDefaultAssConfig,
+  loadAssSettingsSnapshot,
+  saveAssSettingsSnapshot,
 } from '@/modules/ass-converter/presets';
 import {
   BUILTIN_PROMPT_TEMPLATES,
@@ -47,6 +50,8 @@ import {
   savePromptTemplateStore,
 } from '@/modules/translator/promptPresets';
 import type {
+  AppPresetsSnapshot,
+  AppPresetsSyncPayload,
   DesktopVaultLlmConfig,
   DesktopVaultSnapshot,
 } from '@/lib/tauri';
@@ -193,6 +198,45 @@ function makeIpcClient(): {
       revision: 1,
     })),
   };
+}
+
+function makeAppPresetsSnapshot(
+  revision: number,
+  overrides: Partial<AppPresetsSnapshot> = {},
+): AppPresetsSnapshot {
+  return {
+    revision,
+    customPromptTemplates: [],
+    glossaries: [],
+    cleanerCustomPrompt: null,
+    customStylePresets: [],
+    ...overrides,
+  };
+}
+
+function makeAssPreset(id: string, name: string, marginV = 40) {
+  return {
+    id,
+    name,
+    style: { ...createDefaultAssConfig('default').style, marginV },
+  };
+}
+
+function persistAssPresets(
+  customPresets: ReturnType<typeof makeAssPreset>[],
+  options: { activePreset?: string; defaultPresetId?: string } = {},
+): void {
+  const activePreset = options.activePreset ?? customPresets[0]?.id ?? 'default';
+  const activePresetEntry = customPresets.find((preset) => preset.id === activePreset);
+  saveAssSettingsSnapshot({
+    activePreset,
+    style: activePresetEntry?.style ?? createDefaultAssConfig('default').style,
+    lyric: createDefaultAssConfig('default').lyric,
+    customPresets,
+    ...(options.defaultPresetId !== undefined
+      ? { defaultPresetId: options.defaultPresetId }
+      : {}),
+  });
 }
 
 function createDeferred<T>() {
@@ -556,7 +600,7 @@ describe('desktopVaultBridge', () => {
     expect(getDesktopVaultBridgeRevisionState().vaultRevision).toBe(8);
   });
 
-  it('forwards custom prompt templates, glossaries, cleaner prompt and custom ASS style', async () => {
+  it('forwards custom prompt templates, glossaries, cleaner prompt and multi custom ASS presets', async () => {
     const { storage } = installWindow();
     const customTemplate = {
       id: 'my-custom-prompt',
@@ -631,7 +675,11 @@ describe('desktopVaultBridge', () => {
       { id: 'g1', name: '人名表', content: 'Alice=爱丽丝' },
     ]);
     expect(payload.cleanerCustomPrompt).toBe('请检查标点并返回 JSON');
-    expect(payload.customAssStyle).toEqual(customStyle);
+    expect(payload.customAssStyle).toBeNull();
+    expect(payload.customStylePresets).toEqual([
+      { id: 'custom', name: '自定义', style: customStyle },
+    ]);
+    expect(payload.defaultStylePresetId).toBeNull();
     expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(4);
   });
 
@@ -1913,4 +1961,655 @@ describe('desktopVaultBridge', () => {
       ).apiKey,
     ).toBe('sk-cleaner-remote-c');
   });
+  it('refreshes backend presets on bootstrap without redundant sync and hydrates MCP custom presets', async () => {
+    const { storage } = installWindow();
+    const mcpStyle = createDefaultAssConfig('cinema_4k_harmony').style;
+    storage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'local-old',
+        style: createDefaultAssConfig('default').style,
+        lyric: createDefaultAssConfig('default').lyric,
+        customPresets: [
+          {
+            id: 'local-old',
+            name: '本地旧方案',
+            style: createDefaultAssConfig('default').style,
+          },
+        ],
+      }),
+    );
+    const callOrder: string[] = [];
+    const appPresetsLoad = vi.fn(async () => {
+      callOrder.push('load');
+      return {
+        revision: 5,
+        customPromptTemplates: [],
+        glossaries: [],
+        cleanerCustomPrompt: null,
+        customStylePresets: [{ id: 'mcp-4k', name: 'MCP 4K', style: mcpStyle }],
+        defaultStylePresetId: 'mcp-4k',
+      };
+    });
+    const client = makeIpcClient();
+    client.syncAppPresets.mockImplementation(async () => {
+      callOrder.push('sync');
+      return { revision: 6 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+
+    expect(callOrder).toEqual(['load']);
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+    expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(5);
+
+    const cached = JSON.parse(storage.getItem(ASS_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      activePreset: string;
+      defaultPresetId?: string;
+      customPresets: Array<{ id: string; name: string }>;
+      style: { resX: number; primaryMarginV?: number };
+    };
+    expect(cached.activePreset).toBe('mcp-4k');
+    expect(cached.defaultPresetId).toBe('mcp-4k');
+    expect(cached.customPresets.map((preset) => preset.id)).toEqual(['mcp-4k']);
+    expect(cached.style.resX).toBe(3840);
+    expect(cached.style.primaryMarginV).toBe(120);
+  });
+
+  it('preserves local legacy custom preset when backend revision is zero and empty on bootstrap', async () => {
+    const { storage } = installWindow();
+    const legacyStyle = { ...createDefaultAssConfig('default').style, marginV: 42 };
+    storage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'custom',
+        style: legacyStyle,
+        lyric: createDefaultAssConfig('default').lyric,
+      }),
+    );
+    const appPresetsLoad = vi.fn(async () => ({
+      revision: 0,
+      customPromptTemplates: [],
+      glossaries: [],
+      cleanerCustomPrompt: null,
+      customStylePresets: [],
+    }));
+    const client = makeIpcClient();
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(1);
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    const [payload, expectedRevision] = client.syncAppPresets.mock.calls[0];
+    expect(expectedRevision).toBe(0);
+    expect(payload.customStylePresets).toEqual([
+      { id: 'custom', name: '自定义', style: legacyStyle },
+    ]);
+    expect(payload.defaultStylePresetId).toBeNull();
+    const cached = loadAssSettingsSnapshot();
+    expect(cached?.activePreset).toBe('custom');
+    expect(cached?.customPresets?.[0].id).toBe('custom');
+    expect(cached?.customPresets?.[0].style.marginV).toBe(42);
+  });
+
+  it('refreshAppPresetsFromBackend is a no-op when injected client lacks appPresetsLoad', async () => {
+    installWindow();
+    const client = makeIpcClient();
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await refreshAppPresetsFromBackend();
+
+    expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(0);
+  });
+
+  it('hydrates latest authoritative presets on revision conflict instead of overwriting MCP presets with stale local data', async () => {
+    const { storage } = installWindow();
+    const staleStyle = { ...createDefaultAssConfig('default').style, marginV: 77 };
+    const mcp1080Style = createDefaultAssConfig('cinema_1080p_harmony').style;
+    const mcp4kStyle = createDefaultAssConfig('cinema_4k_harmony').style;
+    storage.setItem(
+      ASS_SETTINGS_STORAGE_KEY,
+      JSON.stringify({
+        activePreset: 'stale-local',
+        style: staleStyle,
+        lyric: createDefaultAssConfig('default').lyric,
+        customPresets: [{ id: 'stale-local', name: '陈旧本地方案', style: staleStyle }],
+      }),
+    );
+    const conflict = Object.assign(new Error('revision conflict'), {
+      code: 'revisionConflict',
+      currentRevision: 6,
+    });
+    const appPresetsLoad = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(5, {
+          customStylePresets: [{ id: 'mcp-1080', name: 'MCP 1080', style: mcp1080Style }],
+          defaultStylePresetId: 'mcp-1080',
+        }),
+      )
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(6, {
+          customStylePresets: [{ id: 'mcp-4k', name: 'MCP 4K', style: mcp4kStyle }],
+          defaultStylePresetId: 'mcp-4k',
+        }),
+      );
+    const client = makeIpcClient();
+    client.syncAppPresets
+      .mockRejectedValueOnce(conflict)
+      .mockResolvedValueOnce({ revision: 7 });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await syncAppPresetsToBackend();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(2);
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(2);
+    const [firstPayload, firstRevision] = client.syncAppPresets.mock.calls[0];
+    expect(firstRevision).toBe(5);
+    expect(
+      firstPayload.customStylePresets?.map((preset: { id: string }) => preset.id),
+    ).toEqual(['mcp-1080']);
+    const [secondPayload, secondRevision] = client.syncAppPresets.mock.calls[1];
+    expect(secondRevision).toBe(6);
+    expect(secondPayload.defaultStylePresetId).toBe('mcp-4k');
+    expect(secondPayload.customStylePresets).toEqual([
+      { id: 'mcp-4k', name: 'MCP 4K', style: mcp4kStyle },
+    ]);
+    expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(7);
+
+    const cached = JSON.parse(storage.getItem(ASS_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      activePreset: string;
+      defaultPresetId?: string;
+      customPresets: Array<{ id: string; name: string }>;
+    };
+    expect(cached.activePreset).toBe('mcp-4k');
+    expect(cached.defaultPresetId).toBe('mcp-4k');
+    expect(cached.customPresets.map((preset) => preset.id)).toEqual(['mcp-4k']);
+  });
+
+  it('merges concurrent desktop and MCP ASS adds on revision conflict without dropping either', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    const c = makeAssPreset('C', '方案 C', 60);
+    const conflict = Object.assign(new Error('revision conflict'), {
+      code: 'revisionConflict',
+      currentRevision: 5,
+    });
+    const appPresetsLoad = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(4, { customStylePresets: [a], defaultStylePresetId: 'A' }),
+      )
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(5, { customStylePresets: [a, c], defaultStylePresetId: 'A' }),
+      );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets.mockImplementation(async (payload, expectedRevision) => {
+      if (expectedRevision === 4) throw conflict;
+      committedPayload = payload;
+      return { revision: 6 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(2);
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(2);
+    expect(client.syncAppPresets.mock.calls[0][1]).toBe(4);
+    expect(client.syncAppPresets.mock.calls[1][1]).toBe(5);
+    expect(
+      committedPayload?.customStylePresets?.map((preset) => preset.id),
+    ).toEqual(['A', 'C', 'B']);
+    expect(committedPayload?.defaultStylePresetId).toBe('A');
+    const cached = loadAssSettingsSnapshot();
+    expect(cached?.customPresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'C',
+      'B',
+    ]);
+  });
+
+  it('preserves a local ASS save while an earlier appPresetsLoad refresh is in flight', async () => {
+    const { storage } = installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    saveAssSettingsSnapshot(
+      {
+        activePreset: 'A',
+        style: a.style,
+        lyric: createDefaultAssConfig('default').lyric,
+        customPresets: [a],
+        defaultPresetId: 'A',
+      },
+      { skipBackendSync: true, preserveExisting: false },
+    );
+    const deferred = createDeferred<AppPresetsSnapshot>();
+    const appPresetsLoad = vi.fn(() => deferred.promise);
+    const client = makeIpcClient();
+    client.syncAppPresets.mockResolvedValue({ revision: 5 });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    const refreshPromise = refreshAppPresetsFromBackend();
+    await flushAsync();
+    expect(appPresetsLoad).toHaveBeenCalledTimes(1);
+
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+
+    deferred.resolve(
+      makeAppPresetsSnapshot(4, { customStylePresets: [a], defaultStylePresetId: 'A' }),
+    );
+    await refreshPromise;
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    const [payload, expectedRevision] = client.syncAppPresets.mock.calls[0];
+    expect(expectedRevision).toBe(4);
+    expect(payload.customStylePresets?.map((preset: { id: string }) => preset.id).sort()).toEqual(
+      ['A', 'B'],
+    );
+    const cached = JSON.parse(storage.getItem(ASS_SETTINGS_STORAGE_KEY) ?? '{}') as {
+      customPresets: Array<{ id: string }>;
+    };
+    expect(cached.customPresets.map((preset) => preset.id).sort()).toEqual(['A', 'B']);
+  });
+
+  it('keeps MCP-deleted ASS presets deleted when merging a concurrent desktop add after conflict', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    const c = makeAssPreset('C', '方案 C', 60);
+    const conflict = Object.assign(new Error('revision conflict'), {
+      code: 'revisionConflict',
+      currentRevision: 5,
+    });
+    const appPresetsLoad = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(4, { customStylePresets: [a, b], defaultStylePresetId: 'B' }),
+      )
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(5, { customStylePresets: [b], defaultStylePresetId: 'B' }),
+      );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets.mockImplementation(async (payload, expectedRevision) => {
+      if (expectedRevision === 4) throw conflict;
+      committedPayload = payload;
+      return { revision: 6 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    persistAssPresets([a, b, c], { activePreset: 'C', defaultPresetId: 'B' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(2);
+    expect(client.syncAppPresets.mock.calls[1][1]).toBe(5);
+    const firstPayload = client.syncAppPresets.mock.calls[0][0] as AppPresetsSyncPayload;
+    expect(
+      firstPayload.customStylePresets?.map((preset) => preset.id).sort(),
+    ).toEqual(['A', 'B', 'C']);
+    expect(
+      committedPayload?.customStylePresets?.map((preset) => preset.id).sort(),
+    ).toEqual(['B', 'C']);
+    const cached = loadAssSettingsSnapshot();
+    expect(cached?.customPresets?.map((preset) => preset.id).sort()).toEqual(['B', 'C']);
+  });
+
+  it('bootstrap preserves backend non-ASS presets without destructive full sync', async () => {
+    installWindow();
+    const template = { id: 't1', name: '模板 T', description: 'desc', content: 'content' };
+    const glossary = { id: 'g1', name: '术语 G', content: 'A=B' };
+    const appPresetsLoad = vi.fn(async () =>
+      makeAppPresetsSnapshot(5, {
+        customPromptTemplates: [template],
+        glossaries: [glossary],
+        cleanerCustomPrompt: 'P',
+      }),
+    );
+    const client = makeIpcClient();
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(1);
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+    expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(5);
+  });
+
+  it('ASS-only save preserves backend non-ASS presets verbatim', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    const template = { id: 't1', name: '模板 T', description: 'desc', content: 'content' };
+    const glossary = { id: 'g1', name: '术语 G', content: 'A=B' };
+    const appPresetsLoad = vi.fn(async () =>
+      makeAppPresetsSnapshot(5, {
+        customPromptTemplates: [template],
+        glossaries: [glossary],
+        cleanerCustomPrompt: 'P',
+        customStylePresets: [a],
+        defaultStylePresetId: 'A',
+      }),
+    );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets.mockImplementation(async (payload, expectedRevision) => {
+      expect(expectedRevision).toBe(5);
+      committedPayload = payload;
+      return { revision: 6 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    expect(committedPayload?.customPromptTemplates).toEqual([template]);
+    expect(committedPayload?.glossaries).toEqual([glossary]);
+    expect(committedPayload?.cleanerCustomPrompt).toBe('P');
+    expect(committedPayload?.customStylePresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'B',
+    ]);
+  });
+
+  it('preserves backend U+FEFF preset ids and names end-to-end when adding a new ASS preset', async () => {
+    installWindow();
+    const p1 = makeAssPreset('p1', 'Alpha', 40);
+    const p2 = makeAssPreset('p2', '\uFEFFAlpha', 41);
+    const p3 = makeAssPreset('p3', '方案 P3', 42);
+    const appPresetsLoad = vi.fn(async () =>
+      makeAppPresetsSnapshot(4, {
+        customStylePresets: [p1, p2],
+        defaultStylePresetId: 'p2',
+      }),
+    );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets.mockImplementation(async (payload, expectedRevision) => {
+      expect(expectedRevision).toBe(4);
+      committedPayload = payload;
+      return { revision: 5 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    const current = loadAssSettingsSnapshot();
+    expect(current?.customPresets?.map((preset) => preset.name)).toEqual([
+      'Alpha',
+      '\uFEFFAlpha',
+    ]);
+    saveAssSettingsSnapshot({
+      activePreset: 'p3',
+      style: p3.style,
+      lyric: createDefaultAssConfig('default').lyric,
+      customPresets: [...(current?.customPresets ?? []), p3],
+      defaultPresetId: current?.defaultPresetId ?? 'p2',
+    });
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    expect(committedPayload?.customStylePresets?.map((preset) => preset.id)).toEqual([
+      'p1',
+      'p2',
+      'p3',
+    ]);
+    expect(committedPayload?.customStylePresets?.map((preset) => preset.name)).toEqual([
+      'Alpha',
+      '\uFEFFAlpha',
+      '方案 P3',
+    ]);
+    expect(committedPayload?.defaultStylePresetId).toBe('p2');
+    const cached = loadAssSettingsSnapshot();
+    expect(cached?.customPresets?.map((preset) => preset.name)).toEqual([
+      'Alpha',
+      '\uFEFFAlpha',
+      '方案 P3',
+    ]);
+  });
+
+  it('migrates full local ASS presets on first save before bootstrap completes against fresh empty revision 0 backend', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    saveAssSettingsSnapshot(
+      {
+        activePreset: 'A',
+        style: a.style,
+        lyric: createDefaultAssConfig('default').lyric,
+        customPresets: [a],
+        defaultPresetId: 'A',
+      },
+      { skipBackendSync: true, preserveExisting: false },
+    );
+    const deferredLoadDesktop = createDeferred<DesktopVaultSnapshot>();
+    let backend = makeAppPresetsSnapshot(0);
+    const appPresetsLoad = vi.fn(async () => backend);
+    const client = makeIpcClient();
+    client.loadDesktop.mockImplementation(() => deferredLoadDesktop.promise);
+    client.syncAppPresets.mockImplementation(async (payload, expectedRevision) => {
+      backend = makeAppPresetsSnapshot(expectedRevision + 1, {
+        customPromptTemplates: payload.customPromptTemplates,
+        glossaries: payload.glossaries,
+        cleanerCustomPrompt: payload.cleanerCustomPrompt,
+        customStylePresets: payload.customStylePresets ?? [],
+        defaultStylePresetId: payload.defaultStylePresetId ?? undefined,
+      });
+      return { revision: expectedRevision + 1 };
+    });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    const bootstrapPromise = bootstrapDesktopVaultAndPresets();
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    const [payload, expectedRevision] = client.syncAppPresets.mock.calls[0];
+    expect(expectedRevision).toBe(0);
+    expect(payload.customStylePresets?.map((preset: { id: string }) => preset.id)).toEqual([
+      'A',
+      'B',
+    ]);
+    expect(payload.defaultStylePresetId).toBe('A');
+    expect(loadAssSettingsSnapshot()?.customPresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'B',
+    ]);
+
+    deferredLoadDesktop.resolve(makeSnapshot(1));
+    await bootstrapPromise;
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    const cached = loadAssSettingsSnapshot();
+    expect(cached?.customPresets?.map((preset) => preset.id)).toEqual(['A', 'B']);
+    expect(cached?.defaultPresetId).toBe('A');
+  });
+
+  it('preserves explicit ASS delta when conflict reload fails and commits it on next retry', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    const c = makeAssPreset('C', '方案 C', 60);
+    const conflict = Object.assign(new Error('revision conflict'), {
+      code: 'revisionConflict',
+      currentRevision: 5,
+    });
+    const appPresetsLoad = vi
+      .fn()
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(4, { customStylePresets: [a], defaultStylePresetId: 'A' }),
+      )
+      .mockRejectedValueOnce(new Error('reload failed'))
+      .mockResolvedValueOnce(
+        makeAppPresetsSnapshot(5, {
+          customStylePresets: [a, c],
+          defaultStylePresetId: 'A',
+        }),
+      );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets
+      .mockRejectedValueOnce(conflict)
+      .mockImplementation(async (payload, expectedRevision) => {
+        expect(expectedRevision).toBe(5);
+        committedPayload = payload;
+        return { revision: 6 };
+      });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(2);
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    expect(loadAssSettingsSnapshot()?.customPresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'B',
+    ]);
+
+    await syncAppPresetsToBackend({ source: 'ass' });
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(3);
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(2);
+    expect(committedPayload?.customStylePresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'C',
+      'B',
+    ]);
+    expect(committedPayload?.defaultStylePresetId).toBe('A');
+    expect(loadAssSettingsSnapshot()?.customPresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'C',
+      'B',
+    ]);
+  });
+
+  it('failed full sync does not leak pending non-ASS sections into a subsequent ASS-only sync', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    const b = makeAssPreset('B', '方案 B', 50);
+    const template = { id: 't1', name: '模板 T', description: 'desc', content: 'content' };
+    const glossary = { id: 'g1', name: '术语 G', content: 'A=B' };
+    const appPresetsLoad = vi.fn(async () =>
+      makeAppPresetsSnapshot(5, {
+        customPromptTemplates: [template],
+        glossaries: [glossary],
+        cleanerCustomPrompt: 'P',
+        customStylePresets: [a],
+        defaultStylePresetId: 'A',
+      }),
+    );
+    const client = makeIpcClient();
+    let committedPayload: AppPresetsSyncPayload | undefined;
+    client.syncAppPresets
+      .mockRejectedValueOnce(new Error('full sync failed'))
+      .mockImplementation(async (payload) => {
+        committedPayload = payload;
+        return { revision: 6 };
+      });
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+
+    await syncAppPresetsToBackend({ source: 'all' });
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(1);
+    const failedPayload = client.syncAppPresets.mock.calls[0][0] as AppPresetsSyncPayload;
+    expect(failedPayload.customPromptTemplates).toEqual([]);
+    expect(failedPayload.glossaries).toEqual([]);
+    expect(failedPayload.cleanerCustomPrompt).toBeNull();
+
+    persistAssPresets([a, b], { activePreset: 'B', defaultPresetId: 'A' });
+    await flushAsync();
+    await flushAsync();
+
+    expect(client.syncAppPresets).toHaveBeenCalledTimes(2);
+    expect(committedPayload?.customStylePresets?.map((preset) => preset.id)).toEqual([
+      'A',
+      'B',
+    ]);
+    expect(committedPayload?.customPromptTemplates).toEqual([template]);
+    expect(committedPayload?.glossaries).toEqual([glossary]);
+    expect(committedPayload?.cleanerCustomPrompt).toBe('P');
+  });
+
+  it('bootstrap does not call syncAppPresets when appPresetsLoad fails', async () => {
+    installWindow();
+    const a = makeAssPreset('A', '方案 A', 40);
+    saveAssSettingsSnapshot(
+      {
+        activePreset: 'A',
+        style: a.style,
+        lyric: createDefaultAssConfig('default').lyric,
+        customPresets: [a],
+        defaultPresetId: 'A',
+      },
+      { skipBackendSync: true, preserveExisting: false },
+    );
+    const appPresetsLoad = vi.fn(async () => {
+      throw new Error('preset load failed');
+    });
+    const client = makeIpcClient();
+    (client as unknown as Record<string, unknown>).appPresetsLoad = appPresetsLoad;
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+
+    expect(appPresetsLoad).toHaveBeenCalledTimes(1);
+    expect(client.syncAppPresets).not.toHaveBeenCalled();
+    expect(getDesktopVaultBridgeRevisionState().presetsRevision).toBe(0);
+  });
+
 });

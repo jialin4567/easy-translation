@@ -1,5 +1,21 @@
 # DEVLOG
 
+## 2026-12-31 工作日志（v1.3.1 真机验收通过 + v1.3.2 细节优化与发布收口）
+
+- **v1.3.1 真机验收通过**：Windows 实机完成 `v1.3.1` 核心功能验收（多套预设管理、中文字体展示名、`strip_all` 标点后处理与 MCP 路径/导出修复），确认发布可用。
+- **v1.3.2 细节优化全部审查闭环（Commit `2204c65`）**：
+  - 移除冗余内置预设 `cinema_4k_harmony` 与 `cinema_1080p_harmony`，仅保留 `default` / `cinematic` / `large` / `box` 4 套基础内置预设；旧版本默认预设优雅回退为 `default`，用户自定义预设完全保留；
+  - 字体设置区域（SRT 转 ASS 与 ASS 转 PGS）新增「更改目录」与「恢复默认」按钮，持久化至 `<data_dir>/font-settings.json` 并通过共享快照零重启实时同步至 Tauri、PGS 与 MCP `subtitle_app_info` / `subtitle_list_fonts`（保留 `<安装目录>\fonts` 兼容扫描与去重）；
+  - 修复 MCP `subtitle_list_fonts` 与前端 `dirs.custom_count` / `dirs.builtin_count` 统计口径，统一按家族去重后的实际可用条目计数；
+  - 修复中文标点 `strip_all` 模式下句中 `！`/`？`/`!`/`?` 直接删除导致文字粘连的问题，统一转为单空格并修正保护标签相邻引号/括号的可见性判定。
+- **全量门禁验证**：Rust 565 passed / Vitest 42 files 859 passed / `npx tsc --noEmit` / `npm run lint` / `npm run build` 全部通过。
+- **v1.3.2 发布准备**：同步全仓版本号至 `1.3.2`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`）。
+
+### 下一会话交接
+
+- **下一阶段重点**：**MKV 批量封装**（已完成现有媒体工具链摸底与三档工期评估，待确认目标档位及 `mkvmerge` 分发方式后启动阶段 0 架构设计）。
+- **待真机/CI 关注项**：核对 GitHub Actions `v1.3.2` Windows/macOS 构建产物。
+
 ## 2026-12-31 工作日志（v1.3.0 实测修复 + 排版/标点引擎 + 多套 ASS 样式预设与字体中文名升级）
 
 - **v1.3.1 正式版发布**：同步全仓版本号至 `1.3.1`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`），推送 `main` 与 `v1.3.1` 标签触发 `.github/workflows/build-desktop.yml` 自动构建与发布。

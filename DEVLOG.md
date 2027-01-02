@@ -1,5 +1,31 @@
 # DEVLOG
 
+## 2027-01-02 工作日志（CI Node 24 升级 + LLM SSE 流式保活开关 + PGS 错误提示/样本/文档补全收口）
+
+- **CI Actions 升级至 Node 24（`.github/workflows/build-desktop.yml`）**：升级 `actions/checkout@v4` → `@v6`、`actions/setup-node@v4` → `@v6`、`actions/upload-artifact@v4` → `@v7`、`actions/download-artifact@v4` → `@v8`、`softprops/action-gh-release@v2` → `@v3`（与已基于 Node 24 的 `Swatinem/rust-cache@v2` 一致），消除 Node.js 20 弃用警告。
+- **LLM 可选 `stream: true` SSE 流式保活开关（全链路落地）**：
+  - 后端（`src-tauri/crates/subtitle-core/src/{vault.rs,llm.rs,ai_jobs/protocol.rs,ai_jobs/manager.rs}`）与前端（`src/lib/llm/{configStore.ts,desktopVaultBridge.ts,llmClient.ts}`、`src/lib/{tauri.ts,configExportImport.ts}`、`src/modules/translator/TranslatorSettingsModal.tsx`）贯通可选 `streamKeepAlive`（`stream_keep_alive`，默认关闭），覆盖模型方案持久化、Vault 同步、严格配置导出/导入、幂等指纹与翻译设置界面。
+  - 支持 `/chat/completions` 与 `/responses` SSE 流式保活，`Accept: text/event-stream, application/json` 协商，严格空行分帧，跨分片 BOM/CRLF 终结检测与终结/错误事件立即提前完成，桌面端与浏览器端 20 MiB 原始字节上限，结构化 SSE 错误归类（不泄露上游原始 JSON）及普通 JSON 回退。
+- **PGS 渲染错误提示、兼容性测试、合成样本与文档补全**：
+  - Rust `pgs/manager.rs` 扩充确定性中文错误摘要（缺失字体变体含路径/引号噪声遮蔽与 160 字符上限、空事件/时间戳、不支持的分辨率/帧率、权限不足/磁盘已满），避免误命中正常 `fontselect:` 选择日志；
+  - Rust `pgs/normalize.rs` 补充兼容性测试，覆盖 CJK 字体名、`@` 竖排字体、BOM/CRLF/CR、4 字节 GB18030（`𠀀`）、尾部 `&` 颜色与保留 `{\an8}` 的行内 `\fn` 回退；
+  - 新增多风格双语 ASS 可复现样本 `tests/fixtures/bilingual-sample.ass`，扩充 `tests/pgsPreviewDecoders.test.ts` 的合成 `.sup` PGS RLE / crop / 多对象 / 清屏 / alpha / 错误用例，并在 `README.md` 补充 PGS 故障排查表、MCP 工作流与 SSE 流式保活说明。
+- **v1.3.3 提交与发布收口**：上述改动提交为 Commit `1325bc5`（`feat(llm,pgs,ci): add optional SSE keep-alive, harden PGS diagnostics/samples, and upgrade CI to Node 24`）；同步全仓版本号至 `1.3.3`（`package.json`、`package-lock.json`、`src-tauri/tauri.conf.json`、`src-tauri/Cargo.toml`、`src-tauri/Cargo.lock`、`README.md`、`CHANGELOG.md`、`DEVLOG.md` 共 8 个文件），推送 `main` 与 `v1.3.3` 发布标签触发 GitHub Actions 自动构建与发布。
+- **v1.3.2 Windows 实机反馈**：用户已安装 `v1.3.2` Windows 版，暂未发现问题。
+- **全仓门禁验证**：
+  - Rust：`cargo test --manifest-path src-tauri/Cargo.toml --workspace --locked` **602 passed, 0 failed**（`subtitle-core` 588 + `subtitle-master` 14）；`RUSTFLAGS=-Dwarnings cargo check --manifest-path src-tauri/Cargo.toml --workspace --locked` 通过（0 warnings）；
+  - 前端：`npm run test`（Vitest）**42 files / 895 tests passed**；`npx tsc --noEmit`、`npm run lint`、`npm run build`、`git diff --check` 全部通过。
+- **后续待办**：
+  - 批量 MKV 混流 / 封装（`yaser01/mkv-muxing-batch-gui`）调研与集成；
+  - 翻译第二批（`{\an8}` 顶部注释 / `<note id="N">` 协议）；
+  - Windows / macOS 实机回归清单验证。
+
+### 下一会话交接
+
+- **CI 产物核对**：确认 GitHub Actions `v1.3.3` 构建全程零 Node 20 弃用警告，并下载 Windows / macOS 安装包。
+- **下一功能方向二选一**：在批量 MKV 混流 / 封装（`yaser01/mkv-muxing-batch-gui`）与翻译第二批（文化梗 / 专有名词顶部注释 `{\an8}` / `<note id="N">`）之间确定下一阶段主线。
+- **实机回归**：按清单完成 Windows / macOS 实机回归验证。
+
 ## 2026-12-31 工作日志（v1.3.1 真机验收通过 + v1.3.2 细节优化与发布收口）
 
 - **v1.3.1 真机验收通过**：Windows 实机完成 `v1.3.1` 核心功能验收（多套预设管理、中文字体展示名、`strip_all` 标点后处理与 MCP 路径/导出修复），确认发布可用。

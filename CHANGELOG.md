@@ -1,15 +1,30 @@
 # Changelog
 
-本项目遵循语义化版本。当前发布版本为 `1.3.2`。
+本项目遵循语义化版本。当前发布版本为 `1.3.3`。
 
 ## [Unreleased]
 
 ### 后续规划
 
 - **批量 MKV 混流 / 封装**：调研并合并集成 [`yaser01/mkv-muxing-batch-gui`](https://github.com/yaser01/mkv-muxing-batch-gui)，补齐字幕处理与 PGS 导出后的批量 MKV 封装闭环。
-- **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}`），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
-- **（低优先级 / 可选优化）LLM 可选流式接收（`stream: true`）开关**：为慢思考推理模型或易触发 60–100s 网关超时的中转站提供 SSE 流式保活接收；收齐分片后仍按完整 JSON 解析。
-- 继续完善 PGS 渲染引擎兼容性与错误提示，补充更多可复现的合成测试样本与文档示例，以及 Windows / macOS 实机回归验证。
+- **翻译第二批（顶部注释）**：可选文化梗 / 专有名词顶部注释生成（`{\an8}` 与 `<note id="N">` 协议），并与第 3 步 SRT 转 ASS 的顶部独立小号注释样式及视频预览联动。
+- **Windows / macOS 实机回归清单**：按清单完成 Windows / macOS 实机回归验证。
+
+## [1.3.3] - 2027-01-02
+
+### 新增
+
+- **LLM 可选 `stream: true` SSE 流式保活开关（全链路落地）**：
+  - 模型方案新增可选 `streamKeepAlive`（Rust / Vault 字段 `stream_keep_alive`，默认关闭），贯通 Rust 后端（`vault.rs`、`llm.rs`、`ai_jobs/protocol.rs`、`ai_jobs/manager.rs`）与前端（`configStore.ts`、`tauri.ts`、`desktopVaultBridge.ts`、`configExportImport.ts`、`TranslatorSettingsModal.tsx`、`llmClient.ts`），覆盖方案持久化、严格配置导出/导入、幂等指纹与翻译设置界面。
+  - 支持 `/chat/completions` 与 `/responses` 的 SSE 流式保活接收：通过 `Accept: text/event-stream, application/json` 协商，严格空行分帧，跨分片检测 BOM/CRLF 与终结/错误事件并立即提前收束；桌面端与浏览器端均设 20 MiB 原始字节上限，结构化归类 SSE 错误且不泄露上游原始 JSON，服务端不支持流式时自动回退普通 JSON。
+
+### 优化与修复
+
+- **PGS 渲染错误提示、兼容性测试样本与文档补全**：
+  - Rust `pgs/manager.rs` 扩充确定性中文错误摘要（缺失字体变体含路径/引号噪声遮蔽与 160 字符上限、空事件/时间戳、不支持的分辨率/帧率、权限不足/磁盘已满），且不误命中正常 `fontselect:` 选择日志。
+  - Rust `pgs/normalize.rs` 补充兼容性测试，覆盖 CJK 字体名、`@` 竖排字体、BOM/CRLF/CR、4 字节 GB18030（`𠀀`）、尾部 `&` 颜色及保留 `{\an8}` 的行内 `\fn` 回退。
+  - 新增可复现多风格双语 ASS 测试样本 `tests/fixtures/bilingual-sample.ass`，扩充 `tests/pgsPreviewDecoders.test.ts` 的合成 `.sup` PGS RLE / crop / 多对象 / 清屏 / alpha / 错误用例，并在 `README.md` 补充 PGS 故障排查表、MCP 工作流与 SSE 流式保活说明。
+- **CI GitHub Actions 升级至 Node 24**：`.github/workflows/build-desktop.yml` 升级 `actions/checkout@v6`、`actions/setup-node@v6`、`actions/upload-artifact@v7`、`actions/download-artifact@v8` 与 `softprops/action-gh-release@v3`（与已基于 Node 24 的 `Swatinem/rust-cache@v2` 保持一致），消除 Node.js 20 弃用警告。
 
 ## [1.3.2] - 2026-12-31
 

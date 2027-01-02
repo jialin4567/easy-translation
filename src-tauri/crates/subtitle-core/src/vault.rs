@@ -100,6 +100,8 @@ pub struct VaultLlmConfig {
     pub send_system_prompt: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub low_latency_mode: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_keep_alive: Option<bool>,
 }
 
 impl Default for VaultLlmConfig {
@@ -113,6 +115,7 @@ impl Default for VaultLlmConfig {
             max_tokens: 0,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
         }
     }
 }
@@ -131,6 +134,7 @@ impl fmt::Debug for VaultLlmConfig {
             .field("max_tokens", &self.max_tokens)
             .field("send_system_prompt", &self.send_system_prompt)
             .field("low_latency_mode", &self.low_latency_mode)
+            .field("stream_keep_alive", &self.stream_keep_alive)
             .finish()
     }
 }
@@ -277,6 +281,7 @@ pub struct ResolvedLlmConfig {
     pub max_tokens: u32,
     pub send_system_prompt: bool,
     pub low_latency_mode: Option<bool>,
+    pub stream_keep_alive: Option<bool>,
     pub revision: u64,
 }
 
@@ -301,6 +306,7 @@ impl fmt::Debug for ResolvedLlmConfig {
             .field("max_tokens", &self.max_tokens)
             .field("send_system_prompt", &self.send_system_prompt)
             .field("low_latency_mode", &self.low_latency_mode)
+            .field("stream_keep_alive", &self.stream_keep_alive)
             .field("revision", &self.revision)
             .finish()
     }
@@ -1026,6 +1032,7 @@ impl LlmVaultStore {
                     max_tokens: config.max_tokens,
                     send_system_prompt: config.send_system_prompt,
                     low_latency_mode: config.low_latency_mode,
+                    stream_keep_alive: config.stream_keep_alive,
                     revision: state.revision,
                 })
             }
@@ -1060,6 +1067,7 @@ impl LlmVaultStore {
                         max_tokens: config.max_tokens,
                         send_system_prompt: config.send_system_prompt,
                         low_latency_mode: config.low_latency_mode,
+                        stream_keep_alive: config.stream_keep_alive,
                         revision: state.revision,
                     });
                 }
@@ -1077,6 +1085,7 @@ impl LlmVaultStore {
                     max_tokens: config.max_tokens,
                     send_system_prompt: config.send_system_prompt,
                     low_latency_mode: config.low_latency_mode,
+                    stream_keep_alive: config.stream_keep_alive,
                     revision: state.revision,
                 })
             }
@@ -2911,6 +2920,7 @@ mod tests {
             max_tokens: 2048,
             send_system_prompt: true,
             low_latency_mode: Some(true),
+            stream_keep_alive: None,
         }
     }
 
@@ -3955,6 +3965,7 @@ mod tests {
             max_tokens: 0,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
         };
         let standalone_debug = format!("{standalone:?}");
         assert!(!standalone_debug.contains(standalone_secret));
@@ -5284,5 +5295,80 @@ mod tests {
         assert_eq!(snap_after_dur.custom_style_presets.len(), 2);
         let reloaded = AppPresetsStore::new(dir.path());
         assert_eq!(reloaded.load_snapshot().unwrap().revision, 2);
+    }
+
+    #[test]
+    fn stream_keep_alive_is_omitted_when_none_and_preserved_roundtrip() {
+        let mut config = sample_config("deepseek", "deepseek-chat", "sk-secret");
+        config.stream_keep_alive = None;
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert!(serialized.get("streamKeepAlive").is_none());
+
+        let omitted: VaultLlmConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(omitted.stream_keep_alive, None);
+
+        config.stream_keep_alive = Some(false);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["streamKeepAlive"], json!(false));
+        let roundtrip: VaultLlmConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.stream_keep_alive, Some(false));
+
+        config.stream_keep_alive = Some(true);
+        let serialized = serde_json::to_value(&config).unwrap();
+        assert_eq!(serialized["streamKeepAlive"], json!(true));
+        let roundtrip: VaultLlmConfig = serde_json::from_value(serialized).unwrap();
+        assert_eq!(roundtrip.stream_keep_alive, Some(true));
+    }
+
+    #[test]
+    fn stream_keep_alive_resolves_for_translation_and_cleaner_scopes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = LlmVaultStore::new(dir.path());
+        let mut enabled = sample_config("deepseek", "deepseek-chat", "sk-enabled");
+        enabled.stream_keep_alive = Some(true);
+        let mut disabled = sample_config("ollama", "qwen2.5:14b", "");
+        disabled.stream_keep_alive = Some(false);
+        let mut cleaner = sample_config("openai", "gpt-4o-mini", "sk-cleaner");
+        cleaner.stream_keep_alive = Some(false);
+        store
+            .migrate_from_frontend(VaultMigrationPayload {
+                active_translation_profile_id: "p1".to_string(),
+                translation_profiles: vec![
+                    sample_profile("p1", "启用保活", enabled),
+                    sample_profile("p2", "禁用保活", disabled),
+                    sample_profile(
+                        "p3",
+                        "默认保活",
+                        sample_config("deepseek", "deepseek-chat", "sk-default"),
+                    ),
+                ],
+                cleaner_config: cleaner,
+            })
+            .unwrap();
+
+        let translation_on = store
+            .resolve_execution_config(VaultScope::Translation, Some("p1"))
+            .unwrap();
+        assert_eq!(translation_on.stream_keep_alive, Some(true));
+
+        let translation_off = store
+            .resolve_execution_config(VaultScope::Translation, Some("p2"))
+            .unwrap();
+        assert_eq!(translation_off.stream_keep_alive, Some(false));
+
+        let translation_default = store
+            .resolve_execution_config(VaultScope::Translation, Some("p3"))
+            .unwrap();
+        assert_eq!(translation_default.stream_keep_alive, None);
+
+        let cleaner_default = store
+            .resolve_execution_config(VaultScope::Cleaner, None)
+            .unwrap();
+        assert_eq!(cleaner_default.stream_keep_alive, Some(false));
+
+        let cleaner_profile = store
+            .resolve_execution_config(VaultScope::Cleaner, Some("p1"))
+            .unwrap();
+        assert_eq!(cleaner_profile.stream_keep_alive, Some(true));
     }
 }

@@ -1,3 +1,5 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { describe, expect, it } from 'vitest';
 import {
   getActiveAssCues,
@@ -11,6 +13,11 @@ import {
   renderPgsItemToRgba,
 } from '@/modules/ass-to-pgs/lib/pgsDecoder';
 import type { PgsDisplaySet, PgsTrack } from '@/modules/ass-to-pgs/lib/pgsDecoder';
+
+const BILINGUAL_FIXTURE_ASS = fs.readFileSync(
+  path.resolve(__dirname, 'fixtures/bilingual-sample.ass'),
+  'utf-8',
+);
 
 const SAMPLE_ASS = [
   '[Script Info]',
@@ -247,6 +254,154 @@ describe('assPreviewParser', () => {
     expect(active.map((cue) => cue.plainText)).toEqual(['Shown', 'Second, with, commas']);
     expect(getActiveAssCues(parsed.cues, 500).map((cue) => cue.layer)).toEqual([0]);
     expect(getActiveAssCues(parsed.cues, 5000)).toEqual([]);
+  });
+});
+
+describe('bilingual ASS fixture', () => {
+  it('parses 1080p styles, bilingual cues and an8 top alignment reproducibly', () => {
+    expect(BILINGUAL_FIXTURE_ASS).toContain('YCbCr Matrix: TV.709');
+    const parsed = parseAssForPreview(BILINGUAL_FIXTURE_ASS);
+    expect(parsed.playResX).toBe(1920);
+    expect(parsed.playResY).toBe(1080);
+    expect(parsed.scaledBorderAndShadow).toBe(true);
+    expect(Object.keys(parsed.styles).sort()).toEqual(['Default', 'Secondary', 'TopNote']);
+    expect(parsed.styles.Default).toMatchObject({
+      fontName: 'Noto Sans SC',
+      fontSize: 64,
+      primaryColor: 'rgba(255, 255, 255, 1)',
+      bold: false,
+      outline: 3,
+      shadow: 1,
+      alignment: 2,
+      marginL: 60,
+      marginR: 60,
+      marginV: 50,
+    });
+    expect(parsed.styles.Secondary).toMatchObject({
+      fontName: 'Noto Sans SC',
+      fontSize: 44,
+      // Trailing & style color (&H0000FFFF&) parses as opaque yellow.
+      primaryColor: 'rgba(255, 255, 0, 1)',
+      italic: false,
+      outline: 2,
+      alignment: 2,
+      marginV: 36,
+    });
+    expect(parsed.styles.TopNote).toMatchObject({
+      fontName: 'Roboto',
+      fontSize: 38,
+      bold: true,
+      outline: 2,
+      shadow: 1,
+      alignment: 8,
+      marginL: 50,
+      marginR: 50,
+      marginV: 32,
+    });
+    expect(parsed.styles.TopNote?.backColor).toBe('rgba(0, 0, 0, 0.498)');
+
+    expect(parsed.dialogues).toHaveLength(4);
+    expect(parsed.dialogues.map((cue) => cue.startMs)).toEqual([500, 1000, 1000, 5000]);
+
+    const [topNote, secondary, primary, chapter] = parsed.dialogues;
+    expect(topNote).toMatchObject({
+      layer: 2,
+      styleName: 'TopNote',
+      overrideAlign: 8,
+      plainText: 'Episode 01 · 第一集',
+    });
+    expect(topNote?.pos).toBeUndefined();
+    expect(topNote?.segments).toHaveLength(1);
+    expect(topNote?.segments[0]).toMatchObject({
+      text: 'Episode 01 · 第一集',
+      bold: true,
+      fontName: 'Roboto',
+      fontSize: 38,
+      alignment: 8,
+      primaryColor: 'rgba(255, 255, 255, 1)',
+    });
+
+    expect(secondary).toMatchObject({
+      layer: 0,
+      styleName: 'Secondary',
+      plainText: 'Hello, world! 双语字幕',
+    });
+    expect(secondary?.segments.map((segment) => segment.text)).toEqual([
+      'Hello, world!',
+      ' ',
+      '双语字幕',
+    ]);
+    expect(secondary?.segments[0]).toMatchObject({
+      italic: true,
+      fontName: 'Noto Sans SC',
+      fontSize: 44,
+      primaryColor: 'rgba(255, 255, 0, 1)',
+    });
+    expect(secondary?.segments[2]).toMatchObject({
+      italic: false,
+      primaryColor: 'rgba(0, 255, 255, 1)',
+    });
+
+    expect(primary).toMatchObject({
+      layer: 1,
+      styleName: 'Default',
+      plainText: '你好，世界！\nHello, world!',
+    });
+    expect(primary?.segments).toHaveLength(2);
+    expect(primary?.segments[0]).toMatchObject({
+      text: '你好，世界！',
+      bold: true,
+      italic: false,
+      fontName: 'Roboto',
+      fontSize: 64,
+      primaryColor: 'rgba(255, 255, 255, 1)',
+    });
+    expect(primary?.segments[1]).toMatchObject({
+      text: '\nHello, world!',
+      bold: false,
+      fontName: 'Noto Sans SC',
+      fontSize: 64,
+    });
+
+    expect(chapter).toMatchObject({
+      layer: 2,
+      styleName: 'Default',
+      overrideAlign: 8,
+      plainText: 'Chapter 2\n第二章节',
+    });
+    expect(chapter?.segments).toHaveLength(1);
+    expect(chapter?.segments[0]).toMatchObject({
+      text: 'Chapter 2\n第二章节',
+      bold: true,
+      alignment: 8,
+      primaryColor: 'rgba(255, 255, 0, 1)',
+    });
+  });
+
+  it('returns active fixture cues ordered by layer across time ranges', () => {
+    const parsed = parseAssForPreview(BILINGUAL_FIXTURE_ASS);
+
+    expect(getActiveAssCues(parsed.cues, 0)).toEqual([]);
+    expect(getActiveAssCues(parsed.cues, 500).map((cue) => cue.plainText)).toEqual([
+      'Episode 01 · 第一集',
+    ]);
+
+    const at1500 = getActiveAssCues(parsed.cues, 1500);
+    expect(at1500.map((cue) => cue.layer)).toEqual([0, 1, 2]);
+    expect(at1500.map((cue) => cue.plainText)).toEqual([
+      'Hello, world! 双语字幕',
+      '你好，世界！\nHello, world!',
+      'Episode 01 · 第一集',
+    ]);
+
+    const at3500 = getActiveAssCues(parsed.cues, 3500);
+    expect(at3500.map((cue) => cue.layer)).toEqual([0, 1]);
+    expect(getActiveAssCues(parsed.cues, 4000)).toEqual([]);
+
+    const at5000 = getActiveAssCues(parsed.cues, 5000);
+    expect(at5000.map((cue) => cue.plainText)).toEqual(['Chapter 2\n第二章节']);
+    expect(at5000[0]?.overrideAlign).toBe(8);
+    expect(getActiveAssCues(parsed.cues, 8000)).toEqual([]);
   });
 });
 
@@ -525,5 +680,289 @@ describe('pgsDecoder', () => {
     expect(rgba).toBeInstanceOf(Uint8ClampedArray);
     expect(rgba.length).toBe(2 * 1 * 4);
     expect(Array.from(rgba)).toEqual([255, 255, 255, 255, 255, 255, 255, 255]);
+  });
+
+  it('composes two objects with distinct coordinates, crops and palette entries in one display set', () => {
+    const sup = buildSup([
+      segment(
+        0x16,
+        pcsPayload({
+          width: 1920,
+          height: 1080,
+          state: 0x80,
+          objects: [
+            { objectId: 1, windowId: 1, x: 100, y: 200 },
+            {
+              objectId: 2,
+              windowId: 2,
+              x: 400,
+              y: 600,
+              crop: { x: 1, y: 0, w: 2, h: 2 },
+            },
+          ],
+        }),
+        500,
+      ),
+      segment(
+        0x14,
+        pdsPayload(0, [
+          [0, 16, 128, 128, 0],
+          [1, 235, 128, 128, 255], // white
+          [2, 81, 240, 90, 255], // red-ish
+          [3, 145, 54, 34, 255], // green-ish
+          [4, 81, 90, 240, 255], // blue-ish
+        ]),
+        500,
+      ),
+      // Object 1: 2x2 rows [1, 2] / [2, 1].
+      segment(0x15, odsSinglePayload(1, 2, 2, [1, 2, 0x00, 0x00, 2, 1, 0x00, 0x00]), 500),
+      // Object 2: 3x2 rows [2, 3, 3] / [2, 4, 4]; cropped-out column x=0 uses palette 2 (red).
+      segment(
+        0x15,
+        odsSinglePayload(
+          2,
+          3,
+          2,
+          [2, 0x00, 0x82, 3, 0x00, 0x00, 2, 0x00, 0x82, 4, 0x00, 0x00],
+        ),
+        500,
+      ),
+      segment(0x80, [], 500),
+    ]);
+
+    const track = decodePgsSup(sup);
+    expect(track.warnings).toEqual([]);
+    expect(track.displaySets).toHaveLength(1);
+    const ds = track.displaySets[0]!;
+    expect(ds.items).toHaveLength(2);
+
+    const [first, second] = ds.items;
+    expect(first).toMatchObject({
+      objectId: 1,
+      windowId: 1,
+      x: 100,
+      y: 200,
+      width: 2,
+      height: 2,
+    });
+    expect(first!.crop).toBeUndefined();
+    expect(Array.from(first!.indices)).toEqual([1, 2, 2, 1]);
+    expect(second).toMatchObject({
+      objectId: 2,
+      windowId: 2,
+      x: 400,
+      y: 600,
+      width: 3,
+      height: 2,
+      crop: { x: 1, y: 0, w: 2, h: 2 },
+    });
+    expect(Array.from(second!.indices)).toEqual([2, 3, 3, 2, 4, 4]);
+
+    expect(bytesToRgba(renderPgsItemToRgba(first!))).toEqual([
+      [255, 255, 255, 255],
+      [255, 24, 0, 255],
+      [255, 24, 0, 255],
+      [255, 255, 255, 255],
+    ]);
+    // Object 2 is cropped to x=1..2 of both rows: [3, 3] then [4, 4]; x=0 (red) must be skipped.
+    expect(bytesToRgba(renderPgsItemToRgba(second!))).toEqual([
+      [18, 210, 0, 255],
+      [18, 210, 0, 255],
+      [8, 72, 255, 255],
+      [8, 72, 255, 255],
+    ]);
+  });
+
+  it('decodes RLE transparent runs, long runs, colored runs and EOL markers from .sup', () => {
+    const rle = [
+      // Row 0: literal(1), short color(2x idx 2), long color(4x idx 3), short zero(5),
+      // long zero(65) at cols 12..76, literal idx 4 at col 77, EOL
+      0x01,
+      0x00, 0x82, 0x02,
+      0x00, 0xc0, 0x04, 0x03,
+      0x00, 0x05,
+      0x00, 0x40, 0x41,
+      0x04,
+      0x00, 0x00,
+      // Row 1: short color(3x idx 2), short zero(5), literal(1), EOL
+      0x00, 0x83, 0x02,
+      0x00, 0x05,
+      0x01,
+      0x00, 0x00,
+      // Row 2: long color(5x idx 3), literal(2), EOL
+      0x00, 0xc0, 0x05, 0x03,
+      0x02,
+      0x00, 0x00,
+    ];
+    const sup = buildSup([
+      segment(
+        0x16,
+        pcsPayload({ width: 1920, height: 1080, state: 0x80, objects: [{ objectId: 5, x: 0, y: 0 }] }),
+        300,
+      ),
+      segment(
+        0x14,
+        pdsPayload(0, [
+          [1, 235, 128, 128, 255],
+          [2, 81, 240, 90, 255],
+          [3, 145, 54, 34, 255],
+          [4, 81, 90, 240, 255],
+        ]),
+        300,
+      ),
+      segment(0x15, odsSinglePayload(5, 78, 3, rle), 300),
+      segment(0x80, [], 300),
+    ]);
+
+    const track = decodePgsSup(sup);
+    expect(track.warnings).toEqual([]);
+    const item = track.displaySets[0]!.items[0]!;
+    expect(item).toMatchObject({ objectId: 5, x: 0, y: 0, width: 78, height: 3 });
+    expect(item.indices).toHaveLength(78 * 3);
+
+    const row0 = Array.from(item.indices.subarray(0, 78));
+    expect(row0.slice(0, 12)).toEqual([1, 2, 2, 3, 3, 3, 3, 0, 0, 0, 0, 0]);
+    expect(row0.filter((index) => index !== 0)).toHaveLength(8);
+    expect(row0[76]).toBe(0);
+    expect(row0[77]).toBe(4);
+
+    const row1 = Array.from(item.indices.subarray(78, 156));
+    expect(row1.slice(0, 9)).toEqual([2, 2, 2, 0, 0, 0, 0, 0, 1]);
+    expect(row1.filter((index) => index !== 0)).toHaveLength(4);
+
+    const row2 = Array.from(item.indices.subarray(156, 234));
+    expect(row2.slice(0, 6)).toEqual([3, 3, 3, 3, 3, 2]);
+    expect(row2.filter((index) => index !== 0)).toHaveLength(6);
+
+    const pixels = bytesToRgba(renderPgsItemToRgba(item));
+    expect(pixels[0]).toEqual([255, 255, 255, 255]);
+    expect(pixels[1]).toEqual([255, 24, 0, 255]);
+    expect(pixels[3]).toEqual([18, 210, 0, 255]);
+    expect(pixels[7]).toEqual([0, 0, 0, 0]);
+    // Literal color placed after the 65px transparent run lands at exact column 77.
+    expect(pixels[77]).toEqual([8, 72, 255, 255]);
+    expect(pixels[78]).toEqual([255, 24, 0, 255]);
+    expect(pixels[161]).toEqual([255, 24, 0, 255]);
+  });
+
+  it('clears the previous subtitle with an empty display set at its end timestamp', () => {
+    const sup = buildSup([
+      segment(
+        0x16,
+        pcsPayload({ width: 1920, height: 1080, state: 0x80, objects: [{ objectId: 1, x: 10, y: 20 }] }),
+        0,
+      ),
+      segment(0x14, pdsPayload(0, [[1, 235, 128, 128, 255]]), 0),
+      segment(0x15, odsSinglePayload(1, 1, 1, [1]), 0),
+      segment(0x80, [], 0),
+      segment(
+        0x16,
+        pcsPayload({ width: 1920, height: 1080, state: 0x00, objects: [] }),
+        2000,
+      ),
+      segment(0x80, [], 2000),
+    ]);
+
+    const track = decodePgsSup(sup);
+    expect(track.warnings).toEqual([]);
+    expect(track.displaySets).toHaveLength(2);
+    expect(track.displaySets[0]!.ptsMs).toBe(0);
+    expect(track.displaySets[0]!.endMs).toBe(2000);
+    expect(track.displaySets[0]!.items).toHaveLength(1);
+    expect(track.displaySets[1]).toMatchObject({
+      ptsMs: 2000,
+      endMs: null,
+      videoWidth: 1920,
+      videoHeight: 1080,
+    });
+    expect(track.displaySets[1]!.items).toEqual([]);
+    expect(track.visibleCueCount).toBe(1);
+    expect(track.durationMs).toBe(2000);
+    expect(findActivePgsDisplaySet(track, 1999)?.ptsMs).toBe(0);
+    expect(findActivePgsDisplaySet(track, 2000)).toBeNull();
+    expect(findActivePgsDisplaySet(track, 2001)).toBeNull();
+  });
+
+  it('applies palette alpha transparency to rendered pixels', () => {
+    const sup = buildSup([
+      segment(
+        0x16,
+        pcsPayload({ width: 640, height: 360, state: 0x80, objects: [{ objectId: 1, x: 0, y: 0 }] }),
+        0,
+      ),
+      segment(
+        0x14,
+        pdsPayload(0, [
+          [1, 235, 128, 128, 0], // fully transparent
+          [2, 235, 128, 128, 128], // semi-transparent
+          [3, 235, 128, 128, 255], // opaque
+        ]),
+        0,
+      ),
+      segment(0x15, odsSinglePayload(1, 3, 1, [1, 2, 3]), 0),
+      segment(0x80, [], 0),
+    ]);
+
+    const track = decodePgsSup(sup);
+    expect(track.warnings).toEqual([]);
+    const pixels = bytesToRgba(renderPgsItemToRgba(track.displaySets[0]!.items[0]!));
+    expect(pixels).toEqual([
+      [255, 255, 255, 0],
+      [255, 255, 255, 128],
+      [255, 255, 255, 255],
+    ]);
+  });
+
+  it('warns on invalid magic, truncated segments and malformed PDS/ODS without throwing', () => {
+    const recovered = decodePgsSup(
+      new Uint8Array([
+        0x00,
+        0x01,
+        ...segment(
+          0x16,
+          pcsPayload({ width: 640, height: 360, state: 0x80, objects: [] }),
+          100,
+        ),
+        ...segment(0x80, [], 100),
+      ]),
+    );
+    expect(recovered.warnings.some((warning) => warning.includes('Invalid segment magic'))).toBe(
+      true,
+    );
+    expect(recovered.displaySets).toHaveLength(1);
+
+    const truncatedHeader = decodePgsSup(new Uint8Array([0x50, 0x47, 0x00, 0x00]));
+    expect(truncatedHeader.displaySets).toEqual([]);
+    expect(truncatedHeader.warnings).toContain('Truncated segment header');
+
+    const truncatedPayload = decodePgsSup(new Uint8Array(segment(0x14, [0, 0], 0).slice(0, 14)));
+    expect(truncatedPayload.displaySets).toEqual([]);
+    expect(
+      truncatedPayload.warnings.some((warning) =>
+        warning.includes('Truncated segment payload (type 0x14)'),
+      ),
+    ).toBe(true);
+
+    const malformedBytes = buildSup([
+      segment(0x14, [0], 0),
+      segment(0x15, [1, 2], 0),
+      segment(0x15, [0, 1, 0, 0x40], 0),
+      segment(0x16, [0, 1, 2], 0),
+      segment(0x99, [], 0),
+      segment(0x80, [], 0),
+    ]);
+    expect(() => decodePgsSup(malformedBytes)).not.toThrow();
+    const malformed = decodePgsSup(malformedBytes);
+    expect(malformed.displaySets).toEqual([]);
+    expect(malformed.warnings).toEqual(
+      expect.arrayContaining([
+        'PDS payload too short',
+        'ODS payload too short',
+        'ODS continuation without first packet for object 1',
+        'Malformed PCS payload',
+        'Unknown segment type 0x99',
+        'END segment without preceding PCS',
+      ]),
+    );
   });
 });

@@ -163,6 +163,7 @@
 - **配置落盘**：代理配置保存于 `<data_dir>/llm-proxy-settings.json`（Unix 权限 `0o600`）；界面只展示脱敏后的代理地址与「已保存凭据」标记。
 - **API Key 存储**：API Key 仍保存在桌面 WebView 的本地 `localStorage`，导出个人配置备份时会自动清空 Key。
 - **低延迟思考降级**：对推理模型可选附带 `reasoning_effort` / `enable_thinking` 参数；上游不支持时自动分级剥离并重试。
+- **SSE 流式保活（可选）**：翻译设置中可开启「SSE 流式保活（防代理超时）」，开启后请求携带 `stream: true`，边接收分片边保持长连接，收齐后再统一解析，可缓解慢模型或中转网关 504 超时（默认关闭）。
 - **Token 用量统计**：翻译与 AI 审阅实时展示 `usage`（输入 / 输出 / 总计 / 思考 / 缓存命中）。
 - **安全约束**：LLM 目标仅允许 `http` / `https`，禁用自动重定向并拦截 3xx，限制请求超时（`LLM_PROXY_TIMEOUT_MS`，默认 180s）与响应体上限（20MB），额外请求头走白名单。
 
@@ -220,7 +221,7 @@ npm run lint
 | 变量 | 默认值 | 说明 |
 | :--- | :--- | :--- |
 | `LLM_PROXY_TIMEOUT_MS` | `180000`（180 秒） | LLM 上游请求超时；去除首尾空白后可解析为 `u64` 的越界值钳制至 `1000–600000` 毫秒；无法解析为 `u64` 的值（含负数、小数、非数字或超出 `u64` 范围）一律回退默认值 `180000` 毫秒 |
-| `MKVTOOL_BIN` / `PGS_MKVTOOL_BIN` | 空（自动热扫描） | 显式指定 `mkvtool` 可执行文件路径，优先级高于同级目录与 `bin/` 扫描 |
+| `MKVTOOL_BIN` / `PGS_MKVTOOL_BIN` | 空（自动热扫描） | 显式指定 `mkvtool` 可执行文件路径，优先级高于同级目录与 `bin/` 扫描；修改后需重启应用生效 |
 | `PGS_ENABLED_ENGINES` | 空（自动探测） | 逗号分隔启用引擎；桌面端当前提供 `mkvtool` |
 | `PGS_DEFAULT_ENGINE` | 空（按探测结果） | 默认渲染引擎 |
 | `PGS_FONT_DIR` | 空 | 额外字体目录，多个路径用系统分隔符拼接 |
@@ -267,7 +268,7 @@ npm run lint
 
 1. 在第 3 步点击「送入第 4 步」，或直接在「ASS 转 PGS」页上传 `.ass`。
 2. 选择分辨率与帧率（`mkvtool` 自动探测；如未放置请先按上文配置并重新检测）。
-3. 检查字体：缺失字体可选择回退字体，或确认忽略并使用播放器默认字体。
+3. 检查字体：缺失字体可先安装所需字体，或在创建渲染任务时明确指定可用的回退字体。
 4. 提交渲染任务，等待队列与渲染完成。
 5. 下载 `.sup`；产物超过 `PGS_JOB_TTL_MS` 后会被自动清理。也可通过 MCP 的 `subtitle_pgs_save_job_sup` 导出到 `<data_dir>/exports/`。
 
@@ -280,6 +281,24 @@ npm run lint
 - 终态任务元数据保留 **24 小时**，最多 **50** 条。
 
 每个任务使用独立临时目录，失败详情与日志会脱敏并截断；任务状态与 `[pgs]` 结构化事件可在界面与任务详情中查看。
+
+### PGS 常见问题排查与合成样本
+
+| 错误摘要 / 现象 | 常见原因 | 处理方式 |
+| :--- | :--- | :--- |
+| `缺失字体 …` / `Missing the font` / `fontselect:` | ASS 引用了不在字体池中的字体，或自定义字体只有 `woff` / `woff2` | PGS 引擎仅读取 `ttf` / `otf` / `ttc` 轮廓字体；将字体放入 `<data_dir>/fonts`（便携模式 `<exe_dir>/fonts`）或设置 `PGS_FONT_DIR`，或在创建渲染任务时明确传入可用的 `fallbackFont`；播放器无法为已栅格化的 `.sup` 替换字体 |
+| `ASS 样式解析失败` / `ASS 中没有可渲染的对白事件` / `ASS 时间戳无效` | ASS 语法不完整、缺少 `[Events]` / `Dialogue`，或时间格式非法、时长为 0 | 先用 `subtitle_pgs_normalize_ass` 校验并规范化，确认包含 `[Script Info]`、`[V4+ Styles]` 与至少一条有效的 `Dialogue` 行 |
+| `不支持的分辨率` / `不支持的帧率` | 选择了受支持列表之外的输出参数 | 使用界面支持的 `1920x1080` / `3840x2160` / `1280x720` 与 `23.976` / `24` / `25` / `29.97` / `30` / `50` / `59.94` / `60` |
+| `mkvtool` 未找到 / 探测失败 | 未放置 `mkvtool` 或其不在扫描路径内 | 按「桌面版 mkvtool 配置」放入程序同级目录或 `bin/` 后点击「重新检测」；通过 `MKVTOOL_BIN` / `PGS_MKVTOOL_BIN` 显式指定时需重启应用生效 |
+| `权限不足` / `磁盘空间不足` / 任务超时 | 临时目录或导出目录不可写、磁盘已满，或单任务超过 `PGS_JOB_TIMEOUT_MS` | 检查 `<data_dir>/pgs-tmp` 与 `<data_dir>/exports/` 的读写权限及剩余空间，清理过期产物或调整限制后重试 |
+| 任务已过期 / 产物不存在 | 超过 `PGS_JOB_TTL_MS` 产物被自动清理，或任务被取消 | 在保留期内下载，或通过 MCP 及时导出到 `<data_dir>/exports/` |
+
+可复现的合成样本：[`tests/fixtures/bilingual-sample.ass`](./tests/fixtures/bilingual-sample.ass)（1920x1080 / TV.709，`Default` / `Secondary` / `TopNote` 样式，双语底部字幕、`{\an8}` 顶部标题与行内 `{\fn…}` / `{\b1}` / `{\i1}` / `{\c&H…&}` 覆写）。最小 MCP PGS 工作流：
+
+1. `subtitle_pgs_check_fonts`：传入 `{"assContent": "..."}` 检查命中 / 缺失字体（该步骤不接收 `fallbackFont`）；若缺字，先安装所需字体，或在下一步创建任务时明确传入可用的 `fallbackFont`；
+2. `subtitle_pgs_create_job`：提交 ASS → PGS 渲染任务，传入 `assContent`、`resolution`（如 `"1920x1080"`）、`fps`（如 `"23.976"`），需要回退字体时传入 `fallbackFont`，并记录返回的任务 `id`；
+3. `subtitle_pgs_get_job`：使用该 `id` 轮询任务状态与快照，直到渲染完成；
+4. `subtitle_pgs_save_job_sup`：使用该 `id` 将完成的 `.sup` 安全导出；省略 `outputDir` 时导出到 `<data_dir>/exports/`。
 
 ---
 

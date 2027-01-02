@@ -5,6 +5,7 @@ import {
   completeLlmText,
   extractLlmUsage,
   LlmRequestError,
+  SseTerminalStreamDetector,
 } from '@/lib/llm/llmClient';
 
 function config() {
@@ -1117,5 +1118,921 @@ describe('llmClient - extractLlmUsage', () => {
       totalTokens: 7,
       reasoningTokens: 1,
     });
+  });
+});
+
+function sseResponse(body: string, contentType = 'text/event-stream'): Response {
+  return {
+    ok: true,
+    status: 200,
+    headers: new Headers({ 'content-type': contentType }),
+    text: async () => body,
+  } as unknown as Response;
+}
+
+function sseFrame(data: string, event?: string): string {
+  const lines: string[] = [];
+  if (event !== undefined) lines.push(`event: ${event}`);
+  lines.push(`data: ${data}`);
+  return `${lines.join('\n')}\n\n`;
+}
+
+describe('llmClient - streamKeepAlive request payload and headers', () => {
+  it('sets chat/completions stream flag only when streamKeepAlive is enabled without stream_options', () => {
+    const messages = [{ role: 'user' as const, content: 'Ping' }];
+    const off = buildLlmPayload(
+      'https://api.deepseek.com/v1/chat/completions',
+      messages,
+      { model: 'deepseek-chat' },
+    );
+    const on = buildLlmPayload(
+      'https://api.deepseek.com/v1/chat/completions',
+      messages,
+      { model: 'deepseek-chat', streamKeepAlive: true },
+    );
+
+    expect(off.stream).toBe(false);
+    expect(off.stream_options).toBeUndefined();
+    expect(on.stream).toBe(true);
+    expect(on.stream_options).toBeUndefined();
+  });
+
+  it('omits /responses stream unless streamKeepAlive is enabled', () => {
+    const messages = [{ role: 'user' as const, content: 'Ping' }];
+    const off = buildLlmPayload(
+      'https://api.openai.com/v1/responses',
+      messages,
+      { model: 'gpt-5' },
+    );
+    const on = buildLlmPayload(
+      'https://api.openai.com/v1/responses',
+      messages,
+      { model: 'gpt-5', streamKeepAlive: true },
+    );
+
+    expect(off).not.toHaveProperty('stream');
+    expect(on.stream).toBe(true);
+  });
+
+  it('sends Accept: text/event-stream, application/json only for streamed payloads', async () => {
+    const sentHeaders: Array<Record<string, string>> = [];
+    const fetchImpl = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+      sentHeaders.push({ ...(init?.headers as Record<string, string>) });
+      return jsonResponse(200, { choices: [{ message: { content: 'OK' } }] });
+    }) as unknown as typeof fetch;
+
+    await completeLlmText(
+      { ...config(), streamKeepAlive: false },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+    await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(sentHeaders[0].Accept).toBe('application/json');
+    expect(sentHeaders[1].Accept).toBe('text/event-stream, application/json');
+  });
+});
+
+describe('llmClient - SSE response parsing', () => {
+  it('parses chat completions SSE deltas, text parts, usage and [DONE]', async () => {
+    const body =
+      sseFrame('{"choices":[{"delta":{"content":"你"}}]}') +
+      sseFrame('{"choices":[{"delta":{"content":[{"type":"text","text":"好"}]}}]}') +
+      sseFrame(
+        '{"choices":[],"usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12}}',
+      ) +
+      sseFrame('[DONE]');
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      config(),
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('你好');
+    expect(result.usage).toEqual({
+      promptTokens: 10,
+      completionTokens: 2,
+      totalTokens: 12,
+    });
+  });
+
+  it('parses Responses SSE deltas and stops before trailing junk after response.completed', async () => {
+    const body =
+      sseFrame(
+        '{"type":"response.output_text.delta","delta":"Hello"}',
+        'response.output_text.delta',
+      ) +
+      sseFrame(
+        '{"type":"response.completed","response":{"usage":{"input_tokens":3,"output_tokens":4,"total_tokens":7}}}',
+        'response.completed',
+      ) +
+      sseFrame(
+        '{"type":"response.failed","error":{"status":500,"message":"should be ignored"}}',
+        'response.failed',
+      ) +
+      sseFrame('{"usage":{"prompt_tokens":999,"completion_tokens":999,"total_tokens":1998}}');
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      config(),
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('Hello');
+    expect(result.usage).toEqual({
+      promptTokens: 3,
+      completionTokens: 4,
+      totalTokens: 7,
+    });
+  });
+
+  it('parses Responses completed fallback text when no deltas were emitted', async () => {
+    const body = sseFrame(
+      '{"type":"response.completed","response":{"output_text":"Fallback","usage":{"input_tokens":2,"output_tokens":3,"total_tokens":5}}}',
+      'response.completed',
+    );
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      config(),
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('Fallback');
+    expect(result.usage).toEqual({
+      promptTokens: 2,
+      completionTokens: 3,
+      totalTokens: 5,
+    });
+  });
+
+  it('handles BOM, mixed CRLF/CR, comments, id/retry, event reset and multi-line data', async () => {
+    const body =
+      '\uFEFF: keep-alive\r\n' +
+      'id: 42\r\n' +
+      'retry: 1500\r\n' +
+      'event: message\r\n' +
+      'event:\r\n' +
+      'data: {"choices":[{"delta":\n' +
+      'data: {"content":"A"}}]}\r\n' +
+      '\r\n' +
+      'data: {"choices":[{"delta":{"content":"B"},"finish_reason":"stop"}]}\r' +
+      '\r' +
+      'data: [DONE]\r\n\r\n';
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('AB');
+  });
+
+  it('supports SSE sniffing with streamKeepAlive even without event-stream content type', async () => {
+    const body = sseFrame('{"choices":[{"delta":{"content":"Sniffed"},"finish_reason":"stop"}]}');
+    const fetchImpl = vi.fn(async () =>
+      sseResponse(body, 'application/json'),
+    ) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('Sniffed');
+  });
+
+  it('falls back cleanly to JSON when body starts with { even on text/event-stream content type', async () => {
+    const jsonBody = JSON.stringify({ choices: [{ message: { content: 'Plain JSON' } }] });
+    const fetchImpl = vi.fn(async () =>
+      sseResponse(`\uFEFF  ${jsonBody}`, 'text/event-stream'),
+    ) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('Plain JSON');
+  });
+
+  it('rejects unframed trailing [DONE] and [DONE]\\n as truncated streams', async () => {
+    for (const body of [
+      'data: {"choices":[{"delta":{"content":"A"}}]}\n\ndata: [DONE]',
+      'data: {"choices":[{"delta":{"content":"A"}}]}\n\ndata: [DONE]\n',
+    ]) {
+      const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          config(),
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({
+        name: 'LlmRequestError',
+        status: 502,
+        code: 'INVALID_RESPONSE',
+        message: expect.stringContaining('结束标记前中断'),
+      });
+    }
+  });
+
+  it('rejects explicit failure events even when carrying [DONE] or empty data', async () => {
+    for (const body of [
+      'event: response.failed\ndata: [DONE]\n\n',
+      'event: response.failed\n\n',
+      'event: error\ndata: [DONE]\n\n',
+    ]) {
+      const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          config(),
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toMatchObject({
+        name: 'LlmRequestError',
+        code: 'INVALID_RESPONSE',
+      });
+    }
+  });
+
+  it('preserves structured 429/401/403/504 SSE error statuses without leaking raw JSON bodies', async () => {
+    const cases = [
+      {
+        body: sseFrame(
+          '{"error":{"status":429,"code":"rate_limit_exceeded","message":"Too many requests"},"debug":"sk-secret-raw"}',
+        ),
+        status: 429,
+        code: 'RATE_LIMIT',
+      },
+      {
+        body: sseFrame(
+          '{"error":{"code":"rate_limit_exceeded","message":"Slow down"},"debug":"sk-secret-raw"}',
+        ),
+        status: 429,
+        code: 'RATE_LIMIT',
+      },
+      {
+        body: sseFrame(
+          '{"error":{"code":"invalid_api_key","message":"Bad key"},"debug":"sk-secret-raw"}',
+        ),
+        status: 401,
+        code: 'AUTH_ERROR',
+      },
+      {
+        body: sseFrame(
+          '{"type":"authentication_error","message":"Auth failed","debug":"sk-secret-raw"}',
+          'error',
+        ),
+        status: 401,
+        code: 'AUTH_ERROR',
+      },
+      {
+        body: sseFrame(
+          '{"response":{"error":{"status":403,"code":"forbidden","message":"Forbidden"},"debug":"sk-secret-raw"}}',
+          'response.failed',
+        ),
+        status: 403,
+        code: 'FORBIDDEN',
+      },
+      {
+        body: sseFrame('{"error":{"status":504,"message":"Gateway timeout"},"debug":"sk-secret-raw"}'),
+        status: 504,
+        code: 'GATEWAY_TIMEOUT',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fetchImpl = vi.fn(async () =>
+        sseResponse(testCase.body),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          config(),
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toSatisfy((error: unknown) => {
+        if (!(error instanceof LlmRequestError)) return false;
+        if (error.status !== testCase.status || error.code !== testCase.code) return false;
+        if (error.message.includes('sk-secret-raw')) return false;
+        if (error.message.includes('"debug"') || error.message.includes('{"error"')) {
+          return false;
+        }
+        return true;
+      });
+    }
+  });
+
+  it('hides raw payload from unparseable explicit error events', async () => {
+    const body = sseFrame('upstream failed: {"debug":"private-marker"}', 'error');
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        config(),
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toSatisfy((error: unknown) => {
+      if (!(error instanceof LlmRequestError)) return false;
+      if (error.message.includes('private-marker')) return false;
+      if (error.message.includes('{"debug"')) return false;
+      return error.status === 502 && error.code === 'INVALID_RESPONSE';
+    });
+  });
+
+  it('keeps rate limit classification while hiding serialized JSON in error.message', async () => {
+    const body = sseFrame(
+      JSON.stringify({
+        error: {
+          code: 'rate_limit_exceeded',
+          message: JSON.stringify({ debug: 'private-marker', detail: 'upstream raw' }),
+        },
+      }),
+    );
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        config(),
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toSatisfy((error: unknown) => {
+      if (!(error instanceof LlmRequestError)) return false;
+      if (error.status !== 429 || error.code !== 'RATE_LIMIT') return false;
+      if (error.message.includes('private-marker')) return false;
+      return !error.message.includes('{');
+    });
+  });
+
+  it('hides embedded JSON scalar arrays after a plain-text prefix in error.message and detail while preserving classification', async () => {
+    const cases = [
+      {
+        payload: {
+          error: {
+            code: 'rate_limit_exceeded',
+            message: 'upstream failed: [123,"private-marker"]',
+          },
+        },
+        status: 429,
+        code: 'RATE_LIMIT',
+      },
+      {
+        payload: {
+          error: {
+            code: 'rate_limit_exceeded',
+            detail: 'upstream failed: [true, false, 456, "private-marker"]',
+          },
+        },
+        status: 429,
+        code: 'RATE_LIMIT',
+      },
+      {
+        payload: {
+          error: {
+            code: 'invalid_api_key',
+            message: 'upstream failed: {"debug":"private-marker"}',
+          },
+        },
+        status: 401,
+        code: 'AUTH_ERROR',
+      },
+      {
+        payload: {
+          error: {
+            status: 504,
+            message: 'upstream failed: "[123,\\"private-marker\\"]"',
+          },
+        },
+        status: 504,
+        code: 'GATEWAY_TIMEOUT',
+      },
+    ];
+
+    for (const testCase of cases) {
+      const fetchImpl = vi.fn(async () =>
+        sseResponse(sseFrame(JSON.stringify(testCase.payload))),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          config(),
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toSatisfy((error: unknown) => {
+        if (!(error instanceof LlmRequestError)) return false;
+        if (error.status !== testCase.status || error.code !== testCase.code) {
+          return false;
+        }
+        if (error.message.includes('private-marker')) return false;
+        return !error.message.includes('[') && !error.message.includes('{');
+      });
+    }
+  });
+
+  it('fails closed when JSON scan step budget is exceeded in error.message or error.detail', async () => {
+    const oversizedEmbeddedArray = `upstream failed: [123,"private-marker${'x'.repeat(50_001)}"]`;
+    const payloads = [
+      { error: { code: 'rate_limit_exceeded', message: oversizedEmbeddedArray } },
+      { error: { code: 'rate_limit_exceeded', detail: oversizedEmbeddedArray } },
+    ];
+
+    for (const payload of payloads) {
+      const fetchImpl = vi.fn(async () =>
+        sseResponse(sseFrame(JSON.stringify(payload))),
+      ) as unknown as typeof fetch;
+
+      await expect(
+        completeLlmText(
+          config(),
+          [{ role: 'user', content: 'Ping' }],
+          { fetchImpl },
+        ),
+      ).rejects.toSatisfy((error: unknown) => {
+        if (!(error instanceof LlmRequestError)) return false;
+        if (error.status !== 429 || error.code !== 'RATE_LIMIT') return false;
+        if (error.message.includes('private-marker')) return false;
+        return !error.message.includes('[') && !error.message.includes('123');
+      });
+    }
+  });
+
+  it('preserves normal short error messages containing non-JSON brackets or quotes', async () => {
+    const body = sseFrame(
+      JSON.stringify({
+        error: {
+          code: 'rate_limit_exceeded',
+          message: 'Rate limit exceeded [ERR_TOO_MANY]: retry "soon"',
+        },
+      }),
+    );
+    const fetchImpl = vi.fn(async () => sseResponse(body)) as unknown as typeof fetch;
+
+    await expect(
+      completeLlmText(
+        config(),
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      status: 429,
+      code: 'RATE_LIMIT',
+      message: 'Rate limit exceeded [ERR_TOO_MANY]: retry "soon"',
+    });
+  });
+});
+
+describe('llmClient - browser ReadableStream handling', () => {
+  it('stops early on a framed terminal event across split CRLF chunks and ignores trailing data', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"A"}}]}\r',
+      '\n\r\ndata: [DONE]\r\n\r',
+      '\ndata: {"choices":[{"delta":{"content":"LATE"}}]}\r\n\r\n',
+    ];
+    let canceled = false;
+    let index = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) {
+          controller.enqueue(encoder.encode(chunks[index++]));
+        }
+        // 保持长连接打开，验证消费完跨块 \r\n 终态空行后由客户端主动 cancel。
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('A');
+    expect(result.text).not.toContain('LATE');
+    expect(canceled).toBe(true);
+  });
+
+  it('does not stop early on finish_reason and still reads later usage and [DONE]', async () => {
+    const encoder = new TextEncoder();
+    const chunks = [
+      'data: {"choices":[{"delta":{"content":"A"},"finish_reason":"stop"}]}\n\n',
+      'data: {"choices":[],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}\n\n',
+      'data: [DONE]\n\n',
+    ];
+    let index = 0;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) {
+          controller.enqueue(encoder.encode(chunks[index++]));
+        } else {
+          controller.close();
+        }
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('A');
+    expect(result.usage).toEqual({
+      promptTokens: 1,
+      completionTokens: 1,
+      totalTokens: 2,
+    });
+  });
+
+  it('cancels the stream reader and rejects ABORTED when AbortSignal fires mid-stream', async () => {
+    const encoder = new TextEncoder();
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(
+          encoder.encode('data: {"choices":[{"delta":{"content":"A"}}]}\n\n'),
+        );
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+    const abortController = new AbortController();
+
+    const pending = completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl, signal: abortController.signal },
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    abortController.abort();
+
+    await expect(pending).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      code: 'ABORTED',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
+  });
+
+  it('rejects with 413 PAYLOAD_TOO_LARGE and cancels reader after 20 MiB + 1 heartbeat bytes', async () => {
+    const encoder = new TextEncoder();
+    const maxBytes = 20 * 1024 * 1024;
+    const heartbeat = encoder.encode(`:${'x'.repeat(65536 - 2)}\n`);
+    const fullChunks = Math.floor(maxBytes / heartbeat.byteLength);
+    let sent = 0;
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sent < fullChunks) {
+          controller.enqueue(heartbeat);
+          sent += 1;
+        } else if (sent === fullChunks) {
+          controller.enqueue(encoder.encode('\n'));
+          sent += 1;
+        }
+        // 达到 20 MiB + 1 后保持连接打开，不 close。
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    expect(response.headers.get('content-length')).toBeNull();
+    await expect(
+      completeLlmText(
+        { ...config(), streamKeepAlive: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
+  });
+
+  it('accepts a completed terminal frame when only same-chunk trailing garbage exceeds 20 MiB', async () => {
+    const encoder = new TextEncoder();
+    const valid =
+      'data: {"choices":[{"delta":{"content":"OK"}}]}\n\n' +
+      'data: [DONE]\n\n';
+    const validBytes = encoder.encode(valid).byteLength;
+    const maxBytes = 20 * 1024 * 1024;
+    const oversizeChunk = encoder.encode(
+      valid + 'x'.repeat(maxBytes + 1 - validBytes),
+    );
+    expect(oversizeChunk.byteLength).toBeGreaterThan(maxBytes);
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(oversizeChunk);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    const result = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl },
+    );
+
+    expect(result.text).toBe('OK');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
+  });
+
+  it('counts leading UTF-8 BOM bytes toward the 20 MiB limit on a terminal chunk with trailing garbage', async () => {
+    const encoder = new TextEncoder();
+    const maxBytes = 20 * 1024 * 1024;
+    const bom = Uint8Array.from([0xef, 0xbb, 0xbf]);
+    const prefix = 'data: {"choices":[{"delta":{"content":"';
+    const suffix = '"}}]}\n\ndata: [DONE]\n\n';
+    const fillLength =
+      maxBytes +
+      1 -
+      bom.byteLength -
+      encoder.encode(prefix).byteLength -
+      encoder.encode(suffix).byteLength;
+    expect(fillLength).toBeGreaterThan(0);
+
+    const terminalFrameBytes = encoder.encode(
+      `${prefix}${'a'.repeat(fillLength)}${suffix}x`,
+    );
+    const chunk = new Uint8Array(bom.byteLength + terminalFrameBytes.byteLength);
+    chunk.set(bom, 0);
+    chunk.set(terminalFrameBytes, bom.byteLength);
+    // 含 BOM 到终态空行恰好 20 MiB + 1，额外末尾 'x' 为 1 字节。
+    expect(chunk.byteLength).toBe(maxBytes + 2);
+
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(chunk);
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    expect(response.headers.get('content-length')).toBeNull();
+    await expect(
+      completeLlmText(
+        { ...config(), streamKeepAlive: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
+  });
+
+  it('rejects 413 PAYLOAD_TOO_LARGE when terminal CRLF empty line splits with \\r at byte 20 MiB and \\n in next chunk', async () => {
+    const encoder = new TextEncoder();
+    const maxBytes = 20 * 1024 * 1024;
+    const validEvent = 'data: {"choices":[{"delta":{"content":"OK"}}]}\r\n\r\n';
+    const doneUntilCr = 'data: [DONE]\r\n\r';
+    const paddingSize =
+      maxBytes -
+      encoder.encode(validEvent).byteLength -
+      encoder.encode(doneUntilCr).byteLength;
+    expect(paddingSize).toBeGreaterThan(2);
+    const heartbeat = `:${'x'.repeat(paddingSize - 3)}\r\n`;
+    const firstChunk = encoder.encode(validEvent + heartbeat + doneUntilCr);
+    expect(firstChunk.byteLength).toBe(maxBytes);
+
+    const secondChunk = encoder.encode('\ndata: {"choices":[{"delta":{"content":"LATE"}}]}\r\n\r\n');
+    let index = 0;
+    let canceled = false;
+    const chunks = [firstChunk, secondChunk];
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (index < chunks.length) {
+          controller.enqueue(chunks[index++]);
+        }
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    expect(response.headers.get('content-length')).toBeNull();
+    await expect(
+      completeLlmText(
+        { ...config(), streamKeepAlive: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
+  });
+
+  it('handles split BOM plain-JSON fallback and CR-only split terminal frame cleanly via ReadableStream', async () => {
+    const encoder = new TextEncoder();
+    const jsonChunks = [
+      Uint8Array.from([0xef, 0xbb]),
+      Uint8Array.from([0xbf, 0x20, 0x20]),
+      encoder.encode(JSON.stringify({ choices: [{ message: { content: 'Plain JSON' } }] })),
+    ];
+    let jsonIndex = 0;
+    const jsonStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (jsonIndex < jsonChunks.length) {
+          controller.enqueue(jsonChunks[jsonIndex++]);
+        } else {
+          controller.close();
+        }
+      },
+    });
+    const jsonFetch = vi.fn(async () =>
+      new Response(jsonStream, {
+        status: 200,
+        headers: { 'content-type': 'application/json' },
+      }),
+    ) as unknown as typeof fetch;
+
+    const jsonResult = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl: jsonFetch },
+    );
+    expect(jsonResult.text).toBe('Plain JSON');
+
+    const sseChunks = [
+      encoder.encode('data: {"choices":[{"delta":{"content":"CR"}}]}\r\rdata: [DONE]\r\r'),
+      encoder.encode('data: {not-json}\r\r'),
+    ];
+    let sseIndex = 0;
+    let sseCanceled = false;
+    const sseStream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (sseIndex < sseChunks.length) {
+          controller.enqueue(sseChunks[sseIndex++]);
+        }
+      },
+      cancel() {
+        sseCanceled = true;
+      },
+    });
+    const sseFetch = vi.fn(async () =>
+      new Response(sseStream, {
+        status: 200,
+        headers: { 'content-type': 'text/event-stream' },
+      }),
+    ) as unknown as typeof fetch;
+
+    const sseResult = await completeLlmText(
+      { ...config(), streamKeepAlive: true },
+      [{ role: 'user', content: 'Ping' }],
+      { fetchImpl: sseFetch },
+    );
+    expect(sseResult.text).toBe('CR');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(sseCanceled).toBe(true);
+  });
+
+  it('rejects a 64 MiB single no-newline chunk with 413 without copying or buffering excess bytes', async () => {
+    const detector = new SseTerminalStreamDetector();
+    const hugeNoNewline = new Uint8Array(64 * 1024 * 1024).fill(0x61);
+    const smallBudget = 128;
+    expect(detector.feed(hugeNoNewline, smallBudget)).toEqual({
+      status: 'exceeded',
+    });
+    expect(detector.scannedBytes).toBe(smallBudget);
+    expect(detector.bufferedLineBytes).toBeLessThanOrEqual(3);
+
+    const bomPrefixedNoNewline = new Uint8Array(64 * 1024 * 1024).fill(0x61);
+    bomPrefixedNoNewline.set([0xef, 0xbb, 0xbf], 0);
+    const bomDetector = new SseTerminalStreamDetector();
+    expect(bomDetector.feed(bomPrefixedNoNewline, smallBudget)).toEqual({
+      status: 'exceeded',
+    });
+    expect(bomDetector.scannedBytes).toBe(smallBudget);
+    expect(bomDetector.bufferedLineBytes).toBe(0);
+
+    // 验证终态 CR 恰好落于预算末字节时仅做 1 字节边界探测以区分 CRLF 与独立 CR。
+    const encoder = new TextEncoder();
+    const crlfAtLimit = encoder.encode('data: [DONE]\r\n\r\ntrailing');
+    const crOffset = 'data: [DONE]\r\n\r'.length;
+    const crlfDetector = new SseTerminalStreamDetector();
+    expect(crlfDetector.feed(crlfAtLimit, crOffset)).toEqual({
+      status: 'exceeded',
+    });
+    expect(crlfDetector.scannedBytes).toBe(crOffset + 1);
+
+    const standaloneCrAtLimit = encoder.encode('data: [DONE]\r\rxtrailing');
+    const standaloneCrOffset = 'data: [DONE]\r\r'.length;
+    const standaloneCrDetector = new SseTerminalStreamDetector();
+    expect(standaloneCrDetector.feed(standaloneCrAtLimit, standaloneCrOffset)).toEqual({
+      status: 'terminal',
+      end: standaloneCrOffset,
+    });
+    expect(standaloneCrDetector.scannedBytes).toBe(standaloneCrOffset + 1);
+
+    let sent = false;
+    let canceled = false;
+    const stream = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        if (!sent) {
+          sent = true;
+          controller.enqueue(hugeNoNewline);
+        }
+        // 保持长连接打开，验证客户端主动 cancel。
+      },
+      cancel() {
+        canceled = true;
+      },
+    });
+    const response = new Response(stream, {
+      status: 200,
+      headers: { 'content-type': 'text/event-stream' },
+    });
+    const fetchImpl = vi.fn(async () => response) as unknown as typeof fetch;
+
+    expect(response.headers.get('content-length')).toBeNull();
+    await expect(
+      completeLlmText(
+        { ...config(), streamKeepAlive: true },
+        [{ role: 'user', content: 'Ping' }],
+        { fetchImpl },
+      ),
+    ).rejects.toMatchObject({
+      name: 'LlmRequestError',
+      status: 413,
+      code: 'PAYLOAD_TOO_LARGE',
+    });
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(canceled).toBe(true);
   });
 });

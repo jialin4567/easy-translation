@@ -801,6 +801,40 @@ export function TranslatorSettingsModal({
                     />
                   </button>
                 </div>
+
+                <div className="flex items-start justify-between gap-4 border-t border-[var(--border-soft)] pt-3.5 md:col-span-2">
+                  <div>
+                    <div className="text-[0.875rem] font-medium text-[var(--text)]">
+                      SSE 流式保活（防代理超时）
+                    </div>
+                    <p className="mt-0.5 text-[0.75rem] leading-relaxed text-[var(--text-dim)]">
+                      开启后请求携带 <code className="font-mono">stream: true</code>，边收分片边保持长连接，收齐后再统一解析；可缓解慢模型或中转网关 504 超时（默认关闭）。
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={activeConfig.streamKeepAlive === true}
+                    disabled={isRunning}
+                    onClick={() =>
+                      updateActiveConfig((prev) => ({
+                        ...prev,
+                        streamKeepAlive: !prev.streamKeepAlive,
+                      }))
+                    }
+                    className={[
+                      'relative inline-flex h-6 w-11 shrink-0 items-center rounded-full transition-colors disabled:opacity-45',
+                      activeConfig.streamKeepAlive === true ? 'bg-accent' : 'bg-line-strong',
+                    ].join(' ')}
+                  >
+                    <span
+                      className={[
+                        'inline-block h-4.5 w-4.5 rounded-full bg-fg transition-transform',
+                        activeConfig.streamKeepAlive === true ? 'translate-x-5.5' : 'translate-x-1',
+                      ].join(' ')}
+                    />
+                  </button>
+                </div>
               </div>
 
               {/* 测试结果与隐私提示 */}

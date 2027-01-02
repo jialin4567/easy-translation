@@ -462,6 +462,71 @@ describe('desktopVaultBridge', () => {
     expect(isDesktopVaultHydrationEvent(configEvent)).toBe(true);
   });
 
+  it('round-trips optional streamKeepAlive between localStorage and desktop vault', async () => {
+    const { storage } = installWindow();
+    const client = makeIpcClient();
+    client.loadDesktop.mockResolvedValue(
+      makeSnapshot(3, {
+        translationProfiles: [
+          {
+            id: 'p1',
+            name: '主力方案',
+            config: makeConfig({ streamKeepAlive: true }),
+          },
+          {
+            id: 'p2',
+            name: '普通方案',
+            config: makeConfig({ streamKeepAlive: false }),
+          },
+        ],
+        cleanerConfig: makeConfig({
+          providerId: 'openai',
+          apiUrl: 'https://api.openai.com/v1/chat/completions',
+          model: 'gpt-4o-mini',
+          streamKeepAlive: true,
+        }),
+      }),
+    );
+    setDesktopVaultBridgeIpcClient(client as unknown as DesktopVaultBridgeIpcClient);
+    setDesktopVaultBridgeRuntimeDetector(() => true);
+
+    await bootstrapDesktopVaultAndPresets();
+
+    const hydratedProfiles = JSON.parse(
+      storage.getItem(LLM_PROFILES_STORAGE_KEY) ?? '{}',
+    ) as LlmProfileStore;
+    expect(hydratedProfiles.profiles[0].config.streamKeepAlive).toBe(true);
+    expect(hydratedProfiles.profiles[1].config).not.toHaveProperty('streamKeepAlive');
+    expect(
+      JSON.parse(storage.getItem(CLEANER_LLM_CONFIG_STORAGE_KEY) ?? '{}').streamKeepAlive,
+    ).toBe(true);
+
+    // 写回桌面 Vault 时显式携带 streamKeepAlive。
+    client.saveTranslationStore.mockClear();
+    client.saveCleanerConfig.mockClear();
+    await syncTranslationStoreToVault({
+      activeProfileId: 'p1',
+      profiles: [
+        {
+          id: 'p1',
+          name: '主力方案',
+          config: { ...createDefaultLlmConfig('deepseek'), streamKeepAlive: true },
+        },
+      ],
+    });
+    await syncCleanerConfigToVault({
+      ...createDefaultLlmConfig('openai'),
+      model: 'gpt-4o-mini',
+      streamKeepAlive: true,
+    });
+    expect(client.saveTranslationStore).toHaveBeenCalledTimes(1);
+    expect(client.saveTranslationStore.mock.calls[0][1][0].config.streamKeepAlive).toBe(true);
+    expect(client.saveCleanerConfig).toHaveBeenCalledTimes(1);
+    expect(
+      (client.saveCleanerConfig.mock.calls[0][0] as DesktopVaultLlmConfig).streamKeepAlive,
+    ).toBe(true);
+  });
+
   it('logs sanitized warning and never migrates or overwrites when vault is corrupt', async () => {
     const { storage } = installWindow();
     const secret = 'sk-secret-must-not-leak-123456';

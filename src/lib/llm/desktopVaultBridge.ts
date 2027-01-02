@@ -341,6 +341,9 @@ function toVaultConfig(config: Partial<LlmConfig> | null | undefined): DesktopVa
     ...(typeof raw.lowLatencyMode === 'boolean'
       ? { lowLatencyMode: raw.lowLatencyMode }
       : {}),
+    ...(typeof raw.streamKeepAlive === 'boolean'
+      ? { streamKeepAlive: raw.streamKeepAlive }
+      : {}),
   };
 }
 
@@ -355,6 +358,7 @@ function toLlmConfig(raw: Partial<DesktopVaultLlmConfig> | null | undefined): Ll
     maxTokens: config.maxTokens,
     sendSystemPrompt: config.sendSystemPrompt,
     lowLatencyMode: config.lowLatencyMode,
+    streamKeepAlive: config.streamKeepAlive,
   });
   return {
     providerId: (base.providerId || DEFAULT_PROVIDER_ID) as LlmConfig['providerId'],
@@ -364,8 +368,9 @@ function toLlmConfig(raw: Partial<DesktopVaultLlmConfig> | null | undefined): Ll
     temperature: base.temperature,
     maxTokens: base.maxTokens,
     sendSystemPrompt: base.sendSystemPrompt,
-    // 与前端持久化白名单一致：仅在明确开启时写入 lowLatencyMode。
+    // 与前端持久化白名单一致：仅在明确开启时写入可选开关字段。
     ...(base.lowLatencyMode === true ? { lowLatencyMode: true } : {}),
+    ...(base.streamKeepAlive === true ? { streamKeepAlive: true } : {}),
   };
 }
 
@@ -450,7 +455,8 @@ function areLlmConfigsEqual(a: LlmConfig, b: LlmConfig): boolean {
     a.temperature === b.temperature &&
     a.maxTokens === b.maxTokens &&
     a.sendSystemPrompt === b.sendSystemPrompt &&
-    (a.lowLatencyMode === true) === (b.lowLatencyMode === true)
+    (a.lowLatencyMode === true) === (b.lowLatencyMode === true) &&
+    (a.streamKeepAlive === true) === (b.streamKeepAlive === true)
   );
 }
 

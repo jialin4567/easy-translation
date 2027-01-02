@@ -245,6 +245,70 @@ describe('LLM config isolation between cleaner review and translator', () => {
     expect(loadLlmProfileStore()).toEqual(store);
   });
 
+  it('preserves optional streamKeepAlive through sanitize, connection-only apply and export/import', () => {
+    const store = translatorStore();
+    const withStream: LlmProfileStore = {
+      ...store,
+      profiles: [
+        {
+          ...store.profiles[0],
+          config: { ...store.profiles[0].config, streamKeepAlive: true },
+        },
+        store.profiles[1],
+      ],
+    };
+    saveLlmProfileStore(withStream);
+    const loaded = loadLlmProfileStore();
+    expect(loaded.profiles[0].config.streamKeepAlive).toBe(true);
+    // 关闭时不写入字段，保持旧配置对象形状兼容。
+    expect(loaded.profiles[1].config).not.toHaveProperty('streamKeepAlive');
+
+    // 非法类型按 fallback 处理，不落盘。
+    fakeWindow.localStorage.setItem(
+      LLM_PROFILES_STORAGE_KEY,
+      JSON.stringify({
+        activeProfileId: 'p1',
+        profiles: [
+          {
+            id: 'p1',
+            name: '非法类型',
+            config: {
+              ...createDefaultLlmConfig('deepseek'),
+              streamKeepAlive: 'yes',
+            },
+          },
+        ],
+      }),
+    );
+    expect(loadLlmProfileStore().profiles[0].config).not.toHaveProperty('streamKeepAlive');
+
+    // applyLlmConnectionOnly 保留目标配置自身的 streamKeepAlive。
+    const target: LlmConfig = { ...cleanerConfig(), streamKeepAlive: true };
+    const source = { ...createDefaultLlmConfig('openrouter'), streamKeepAlive: false };
+    const applied = applyLlmConnectionOnly(target, source);
+    expect(applied.streamKeepAlive).toBe(true);
+    const targetOff = cleanerConfig();
+    expect(applyLlmConnectionOnly(targetOff, source)).not.toHaveProperty('streamKeepAlive');
+
+    // 导出 / 导入往返保留开关，拒绝非布尔值。
+    saveLlmProfileStore(withStream);
+    const exported = collectPersonalConfig({ includeApiKeys: true });
+    expect(exported.translator.llmProfiles.profiles[0].config.streamKeepAlive).toBe(true);
+    const parsed = parsePersonalConfigJson(serializePersonalConfig(exported));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.config.translator.llmProfiles.profiles[0].config.streamKeepAlive).toBe(true);
+    }
+
+    const badBackup = JSON.parse(serializePersonalConfig(exported)) as {
+      translator: { llmProfiles: { profiles: Array<{ config: Record<string, unknown> }> } };
+    };
+    badBackup.translator.llmProfiles.profiles[0].config.streamKeepAlive = 'true';
+    const badParsed = parsePersonalConfigJson(JSON.stringify(badBackup));
+    expect(badParsed.ok).toBe(false);
+    if (!badParsed.ok) expect(badParsed.error).toContain('streamKeepAlive');
+  });
+
   it('drops legacy connectionMode from stored config on load and apply', () => {
     fakeWindow.localStorage.setItem(
       LLM_CONFIG_STORAGE_KEY,

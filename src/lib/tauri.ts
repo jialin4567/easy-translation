@@ -120,6 +120,7 @@ export interface DesktopVaultLlmConfig {
   maxTokens: number;
   sendSystemPrompt: boolean;
   lowLatencyMode?: boolean;
+  streamKeepAlive?: boolean;
 }
 
 /** 与 `subtitle_core::vault::VaultLlmProfile`（camelCase）保持一致。 */

@@ -502,6 +502,57 @@ describe('personal config export / import', () => {
     expect(profileStoreWithKeys().profiles[0].config.apiKey).toBe('sk-secret-a');
   });
 
+  it('round-trips optional streamKeepAlive through export/import and strips only API keys', () => {
+    const store: LlmProfileStore = {
+      activeProfileId: 'profile-a',
+      profiles: [
+        {
+          id: 'profile-a',
+          name: '工作 DeepSeek',
+          config: {
+            ...createDefaultLlmConfig('deepseek'),
+            apiKey: 'sk-secret-a',
+            streamKeepAlive: true,
+          },
+        },
+        {
+          id: 'profile-b',
+          name: '备用中转',
+          config: { ...createDefaultLlmConfig('deepseek'), apiKey: 'sk-secret-b' },
+        },
+      ],
+    };
+    seedProfiles(store);
+
+    const stripped = stripApiKeysFromProfileStore(store);
+    expect(stripped.profiles[0].config.streamKeepAlive).toBe(true);
+    expect(stripped.profiles[1].config).not.toHaveProperty('streamKeepAlive');
+
+    const config = collectPersonalConfig();
+    expect(config.translator.llmProfiles.profiles[0].config.streamKeepAlive).toBe(true);
+    const parsed = parsePersonalConfigJson(serializePersonalConfig(config));
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.config.translator.llmProfiles.profiles[0].config.streamKeepAlive).toBe(true);
+      expect(parsed.config.translator.llmProfiles.profiles[1].config).not.toHaveProperty(
+        'streamKeepAlive',
+      );
+    }
+
+    // 旧备份不含该字段时保持兼容；非布尔值严格拒绝。
+    const legacy = JSON.parse(serializePersonalConfig(config)) as {
+      translator: { llmProfiles: { profiles: Array<{ config: Record<string, unknown> }> } };
+    };
+    delete legacy.translator.llmProfiles.profiles[0].config.streamKeepAlive;
+    expect(parsePersonalConfigJson(JSON.stringify(legacy)).ok).toBe(true);
+
+    const bad = JSON.parse(serializePersonalConfig(config)) as typeof legacy;
+    bad.translator.llmProfiles.profiles[0].config.streamKeepAlive = 1;
+    const badResult = parsePersonalConfigJson(JSON.stringify(bad));
+    expect(badResult.ok).toBe(false);
+    if (!badResult.ok) expect(badResult.error).toContain('streamKeepAlive');
+  });
+
   it('keeps API keys only when explicitly requested', () => {
     seedProfiles(profileStoreWithKeys());
     const config = collectPersonalConfig({ includeApiKeys: true });

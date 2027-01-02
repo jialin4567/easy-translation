@@ -26,10 +26,11 @@ use crate::vault::ResolvedLlmConfig;
 
 use super::protocol::{
     apply_review_suggestions, build_llm_payload, build_translation_placeholder_maps,
-    classify_llm_http_error, extract_llm_text_and_usage, finalize_and_format_translation_result,
-    normalize_llm_api_url, parse_and_validate_review_response,
-    parse_and_validate_translation_response, prepare_review_batch, prepare_review_batch_cues,
-    prepare_translation_batch,
+    classify_llm_extract_error, classify_llm_http_error,
+    extract_llm_text_and_usage_from_response_detailed,
+    finalize_and_format_translation_result, normalize_llm_api_url,
+    parse_and_validate_review_response, parse_and_validate_translation_response,
+    prepare_review_batch, prepare_review_batch_cues, prepare_translation_batch,
 };
 use super::types::{
     AiErrorClass, AiJobKind, AiJobSnapshot, AiJobStatus, AiReviewJobInput, AiReviewResult,
@@ -1132,6 +1133,7 @@ fn normalized_config_fingerprint(config: &ResolvedLlmConfig) -> serde_json::Valu
         "max_tokens": config.max_tokens,
         "send_system_prompt": config.send_system_prompt,
         "low_latency_mode": config.low_latency_mode,
+        "stream_keep_alive": config.stream_keep_alive.unwrap_or(false),
         "revision": config.revision,
     })
 }
@@ -1673,13 +1675,18 @@ async fn execute_review_batch(
         match result {
             Ok(response) => {
                 if (200..300).contains(&response.status) {
-                    let (text, usage) = match extract_llm_text_and_usage(&response.body) {
+                    let (text, usage) = match extract_llm_text_and_usage_from_response_detailed(
+                        &response.body,
+                        Some(response.content_type.as_str()),
+                        spec.config.stream_keep_alive.unwrap_or(false),
+                    ) {
                         Ok(value) => value,
-                        Err(_) => {
+                        Err(error) => {
+                            let class = classify_llm_extract_error(&error);
                             return CallAttempt::Failure {
-                                failure: JobFailure::from_class(AiErrorClass::ProtocolError),
+                                failure: JobFailure::from_class(class),
                                 usage: None,
-                            }
+                            };
                         }
                     };
                     return match parse_and_validate_review_response(&text, &prepared_cues) {
@@ -2093,13 +2100,18 @@ async fn execute_translate_segment(
     match result {
         Ok(response) => {
             if (200..300).contains(&response.status) {
-                let (text, usage) = match extract_llm_text_and_usage(&response.body) {
+                let (text, usage) = match extract_llm_text_and_usage_from_response_detailed(
+                    &response.body,
+                    Some(response.content_type.as_str()),
+                    spec.config.stream_keep_alive.unwrap_or(false),
+                ) {
                     Ok(value) => value,
-                    Err(_) => {
+                    Err(error) => {
+                        let class = classify_llm_extract_error(&error);
                         return CallAttempt::Failure {
-                            failure: JobFailure::from_class(AiErrorClass::ProtocolError),
+                            failure: JobFailure::from_class(class),
                             usage: None,
-                        }
+                        };
                     }
                 };
                 return match parse_and_validate_translation_response(
@@ -2284,6 +2296,7 @@ mod tests {
             max_tokens: 2048,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
             revision: 1,
         }
     }
@@ -2355,6 +2368,192 @@ mod tests {
             content_type: "text/plain".to_string(),
             body: body.to_string(),
             retry_after: None,
+        }
+    }
+
+    fn sse_chat_response(content: &str, content_type: &str) -> LlmResponse {
+        let mut split = content.len() / 2;
+        while split > 0 && !content.is_char_boundary(split) {
+            split -= 1;
+        }
+        let (first, second) = content.split_at(split);
+        let body = format!(
+            ": keep-alive\n\n\
+             data: {}\n\n\
+             data: {}\n\n\
+             data: {}\n\n\
+             data: [DONE]\n\n",
+            json!({ "choices": [{ "delta": { "content": first } }] }),
+            json!({ "choices": [{ "delta": { "content": second } }] }),
+            json!({
+                "choices": [{ "delta": {}, "finish_reason": "stop" }],
+                "usage": {
+                    "prompt_tokens": 10,
+                    "completion_tokens": 5,
+                    "total_tokens": 15,
+                    "completion_tokens_details": { "reasoning_tokens": 2 },
+                    "prompt_tokens_details": { "cached_tokens": 1 }
+                }
+            }),
+        );
+        LlmResponse {
+            status: 200,
+            content_type: content_type.to_string(),
+            body,
+            retry_after: None,
+        }
+    }
+
+    fn sse_error_response(status: u16, code: &str, message: &str) -> LlmResponse {
+        let body = format!(
+            "data: {}\n\n",
+            json!({
+                "error": {
+                    "status": status,
+                    "code": code,
+                    "message": message
+                }
+            })
+        );
+        LlmResponse {
+            status: 200,
+            content_type: "text/event-stream".to_string(),
+            body,
+            retry_after: None,
+        }
+    }
+
+    async fn spawn_open_chunked_sse_server(
+        frame: &'static str,
+    ) -> (u16, Arc<AtomicUsize>, Arc<StdMutex<Vec<String>>>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let connections = Arc::new(AtomicUsize::new(0));
+        let bodies = Arc::new(StdMutex::new(Vec::<String>::new()));
+        let connections_clone = Arc::clone(&connections);
+        let bodies_clone = Arc::clone(&bodies);
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                connections_clone.fetch_add(1, Ordering::SeqCst);
+                let bodies = Arc::clone(&bodies_clone);
+                tokio::spawn(async move {
+                    let mut buffer = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let mut header_end = None;
+                    let mut content_length = 0usize;
+                    loop {
+                        match socket.read(&mut chunk).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => {
+                                buffer.extend_from_slice(&chunk[..read]);
+                                if header_end.is_none() {
+                                    if let Some(end) = buffer
+                                        .windows(4)
+                                        .position(|window| window == b"\r\n\r\n")
+                                    {
+                                        let head = String::from_utf8_lossy(&buffer[..end]);
+                                        content_length = head
+                                            .lines()
+                                            .find_map(|line| {
+                                                let (name, value) = line.split_once(':')?;
+                                                if name.eq_ignore_ascii_case("content-length") {
+                                                    value.trim().parse::<usize>().ok()
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .unwrap_or(0);
+                                        header_end = Some(end);
+                                    }
+                                }
+                                if let Some(end) = header_end {
+                                    if buffer.len() >= end + 4 + content_length {
+                                        let body = String::from_utf8_lossy(
+                                            &buffer[end + 4..end + 4 + content_length],
+                                        )
+                                        .to_string();
+                                        bodies
+                                            .lock()
+                                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                                            .push(body);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let mut response = String::from(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                    );
+                    response.push_str(&format!("{:x}\r\n{frame}\r\n", frame.len()));
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.flush().await;
+                    // 保持连接与响应体打开，不发送零长度结束块。
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                });
+            }
+        });
+        (port, connections, bodies)
+    }
+
+    struct RealSseErrorOutcome {
+        snapshot: AiJobSnapshot,
+        batch_counts: Vec<usize>,
+        connections: usize,
+    }
+
+    async fn run_real_sse_error_case(is_review: bool, frame: &'static str) -> RealSseErrorOutcome {
+        let (port, connections, bodies) = spawn_open_chunked_sse_server(frame).await;
+        let client = Arc::new(LlmClient::new(5_000, 1024 * 1024).unwrap());
+        let executor: Arc<dyn AiLlmExecutor> = Arc::new(LiveLlmExecutor::new(client));
+        let manager = manager_with(executor, fast_limits());
+        let mut config = test_config();
+        config.api_url = format!("http://127.0.0.1:{port}/v1");
+        let job = if is_review {
+            manager
+                .create_review_job(review_input(&sample_srt(2), 20, 1), config)
+                .unwrap()
+        } else {
+            manager
+                .create_translate_job(
+                    translate_input(&sample_srt(2), 20, 1),
+                    config,
+                    None,
+                    None,
+                )
+                .unwrap()
+        };
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(2)).await;
+        let bodies = bodies
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let batch_counts = bodies
+            .iter()
+            .map(|body| {
+                let request = LlmRequest {
+                    target_url: String::new(),
+                    api_key: None,
+                    payload: serde_json::from_str(body).expect("请求体应为 JSON"),
+                    extra_headers: None,
+                };
+                if is_review {
+                    review_request_cue_count(&request)
+                } else {
+                    translation_count_in_request(&request)
+                }
+            })
+            .collect();
+        RealSseErrorOutcome {
+            snapshot,
+            batch_counts,
+            connections: connections.load(Ordering::SeqCst),
         }
     }
 
@@ -2567,6 +2766,409 @@ mod tests {
             manager.cancel_job(&job.job_id),
             AiCancelResult::AlreadyTerminal(_)
         ));
+    }
+
+    #[test]
+    fn normalized_config_fingerprint_distinguishes_stream_keep_alive() {
+        let base = test_config();
+        let mut none = base.clone();
+        none.stream_keep_alive = None;
+        let mut explicit_false = base.clone();
+        explicit_false.stream_keep_alive = Some(false);
+        let mut enabled = base.clone();
+        enabled.stream_keep_alive = Some(true);
+
+        assert_eq!(
+            normalized_config_fingerprint(&none),
+            normalized_config_fingerprint(&explicit_false)
+        );
+        assert_ne!(
+            normalized_config_fingerprint(&none),
+            normalized_config_fingerprint(&enabled)
+        );
+
+        let raw_srt = sample_srt(1);
+        let input = review_input(&raw_srt, 20, 3);
+        assert_ne!(
+            review_fingerprint(&raw_srt, &input, &none),
+            review_fingerprint(&raw_srt, &input, &enabled)
+        );
+    }
+
+    #[tokio::test]
+    async fn review_parses_sse_stream_with_keep_alive_enabled() {
+        let captured = Arc::new(StdMutex::new(Vec::<LlmRequest>::new()));
+        let captured_clone = Arc::clone(&captured);
+        let executor = sync_executor(move |req| {
+            captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(req.clone());
+            let content = review_suggestions_for_request(&req);
+            Ok(sse_chat_response(&content, "text/event-stream"))
+        });
+        let manager = manager_with(executor, fast_limits());
+        let mut config = test_config();
+        config.stream_keep_alive = Some(true);
+        let job = manager
+            .create_review_job(review_input(&sample_srt(2), 20, 1), config)
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Done);
+        assert_eq!(snapshot.completed_items, 2);
+        assert_eq!(snapshot.failed_items, 0);
+        assert_eq!(snapshot.usage.request_count, 1);
+        assert_eq!(snapshot.usage.prompt_tokens, 10);
+        assert_eq!(snapshot.usage.completion_tokens, 5);
+        assert_eq!(snapshot.usage.total_tokens, 15);
+        assert_eq!(snapshot.usage.reasoning_tokens, 2);
+        assert_eq!(snapshot.usage.cached_tokens, 1);
+        {
+            let requests = captured
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            assert_eq!(requests.len(), 1);
+            assert_eq!(requests[0].payload["stream"], true);
+            assert!(requests[0].payload.get("stream_options").is_none());
+        }
+        match manager.get_job_result(&job.job_id) {
+            AiJobResultLookup::Ready(payload) => match payload.result {
+                AiJobResultData::Review(result) => {
+                    assert_eq!(result.suggestions.len(), 1);
+                    assert_eq!(result.suggestions[0].cue_index, 1);
+                    assert!(result.reviewed_srt.contains("Fixed Line 1"));
+                }
+                _ => panic!("应当返回审阅结果"),
+            },
+            other => panic!("应当可读取结果：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn translate_parses_sniffed_sse_stream_with_keep_alive_enabled() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_clone = Arc::clone(&calls);
+        let executor = sync_executor(move |req| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            let content = translate_all_from_request(&req);
+            // 故意返回非 SSE Content-Type，仅靠 `data:` 嗅探识别流式响应。
+            let body = sse_chat_response(&content, "application/json").body;
+            Ok(LlmResponse {
+                status: 200,
+                content_type: "application/json".to_string(),
+                body: body.replacen(": keep-alive\n\n", "", 1),
+                retry_after: None,
+            })
+        });
+        let manager = manager_with(executor, fast_limits());
+        let mut config = test_config();
+        config.stream_keep_alive = Some(true);
+        let job = manager
+            .create_translate_job(
+                translate_input(&sample_srt(2), 20, 1),
+                config,
+                None,
+                None,
+            )
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Done);
+        assert_eq!(snapshot.usage.request_count, 1);
+        assert_eq!(snapshot.usage.total_tokens, 15);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        match manager.get_job_result(&job.job_id) {
+            AiJobResultLookup::Ready(payload) => match payload.result {
+                AiJobResultData::Translate(result) => {
+                    assert_eq!(result.translated_count, 2);
+                    assert_eq!(result.failed_count, 0);
+                    assert_eq!(result.cues[0].translated.as_deref(), Some("译文 1"));
+                    assert_eq!(result.cues[1].translated.as_deref(), Some("译文 2"));
+                }
+                _ => panic!("应当返回翻译结果"),
+            },
+            other => panic!("应当可读取结果：{other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn review_sse_embedded_errors_preserve_rate_limit_and_auth_classification() {
+        // 429 限流：走退避重试且不拆批。
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let calls_clone = Arc::clone(&calls);
+        let captured_clone = Arc::clone(&captured);
+        let executor = sync_executor(move |req| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(review_request_cue_count(&req));
+            Ok(sse_error_response(
+                429,
+                "rate_limit_exceeded",
+                "raw upstream rate limit sk-secret-key-should-never-leak",
+            ))
+        });
+        let manager = manager_with(executor, fast_limits());
+        let job = manager
+            .create_review_job(review_input(&sample_srt(2), 20, 1), test_config())
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Failed);
+        assert_eq!(
+            snapshot.error_code.as_deref(),
+            Some("transient_rate_or_5xx")
+        );
+        assert_eq!(
+            snapshot.error.as_deref(),
+            Some("上游服务暂时不可用或触发限流")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let counts = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(counts.as_slice(), &[2, 2, 2]);
+        let message = snapshot.error.as_deref().unwrap_or("");
+        assert!(!message.contains("sk-secret"));
+        assert!(!message.contains("raw"));
+
+        // 401 鉴权失败：首个失败后立即终止，不再重试或拆批。
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let calls_clone = Arc::clone(&calls);
+        let captured_clone = Arc::clone(&captured);
+        let executor = sync_executor(move |req| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(review_request_cue_count(&req));
+            Ok(sse_error_response(
+                401,
+                "invalid_api_key",
+                "raw upstream auth sk-secret-key-should-never-leak",
+            ))
+        });
+        let manager = manager_with(executor, fast_limits());
+        let job = manager
+            .create_review_job(review_input(&sample_srt(2), 20, 1), test_config())
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Failed);
+        assert_eq!(
+            snapshot.error_code.as_deref(),
+            Some("fatal_auth_or_forbidden")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let counts = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(counts.as_slice(), &[2]);
+        let message = snapshot.error.as_deref().unwrap_or("");
+        assert!(!message.contains("sk-secret"));
+        assert!(!message.contains("raw"));
+    }
+
+    #[tokio::test]
+    async fn translate_sse_embedded_errors_preserve_rate_limit_and_auth_classification() {
+        // 429 限流：走退避重试且不拆批。
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let calls_clone = Arc::clone(&calls);
+        let captured_clone = Arc::clone(&captured);
+        let executor = sync_executor(move |req| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(translation_count_in_request(&req));
+            Ok(sse_error_response(
+                429,
+                "rate_limit_exceeded",
+                "raw upstream rate limit sk-secret-key-should-never-leak",
+            ))
+        });
+        let manager = manager_with(executor, fast_limits());
+        let job = manager
+            .create_translate_job(
+                translate_input(&sample_srt(2), 20, 1),
+                test_config(),
+                None,
+                None,
+            )
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Failed);
+        assert_eq!(
+            snapshot.error_code.as_deref(),
+            Some("transient_rate_or_5xx")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let counts = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(counts.as_slice(), &[2, 2, 2]);
+        let message = snapshot.error.as_deref().unwrap_or("");
+        assert!(!message.contains("sk-secret"));
+        assert!(!message.contains("raw"));
+
+        // 401 鉴权失败：首个失败后立即终止，不再重试或拆批。
+        let calls = Arc::new(AtomicUsize::new(0));
+        let captured = Arc::new(StdMutex::new(Vec::<usize>::new()));
+        let calls_clone = Arc::clone(&calls);
+        let captured_clone = Arc::clone(&captured);
+        let executor = sync_executor(move |req| {
+            calls_clone.fetch_add(1, Ordering::SeqCst);
+            captured_clone
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(translation_count_in_request(&req));
+            Ok(sse_error_response(
+                401,
+                "invalid_api_key",
+                "raw upstream auth sk-secret-key-should-never-leak",
+            ))
+        });
+        let manager = manager_with(executor, fast_limits());
+        let job = manager
+            .create_translate_job(
+                translate_input(&sample_srt(2), 20, 1),
+                test_config(),
+                None,
+                None,
+            )
+            .unwrap();
+        let snapshot = wait_terminal(&manager, &job.job_id, Duration::from_secs(3)).await;
+        assert_eq!(snapshot.status, AiJobStatus::Failed);
+        assert_eq!(
+            snapshot.error_code.as_deref(),
+            Some("fatal_auth_or_forbidden")
+        );
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let counts = captured
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert_eq!(counts.as_slice(), &[2]);
+        let message = snapshot.error.as_deref().unwrap_or("");
+        assert!(!message.contains("sk-secret"));
+        assert!(!message.contains("raw"));
+    }
+
+    #[tokio::test]
+    async fn sse_embedded_errors_preserve_rate_limit_and_auth_classification() {
+        const RATE_LIMIT_FRAME: &str =
+            "data: {\"error\":{\"code\":\"rate_limit_exceeded\",\"message\":\"secret-marker\"}}\n\n";
+        const AUTH_ERROR_FRAMES: &[(&str, &str)] = &[
+            (
+                "event:error",
+                "event: error\ndata: {\"status\":403,\"message\":\"secret-marker\"}\n\n",
+            ),
+            (
+                "event:error_trailing_space",
+                "event: error \ndata: {\"status\":403,\"message\":\"secret-marker\"}\n\n",
+            ),
+            (
+                "json_type:error",
+                "data: {\"type\":\"error\",\"status\":403,\"message\":\"secret-marker\"}\n\n",
+            ),
+            (
+                "event:response.failed_shadowed_by_json_type",
+                "event: response.failed \ndata: {\"type\":\"message\",\"status\":403,\"message\":\"secret-marker\"}\n\n",
+            ),
+        ];
+
+        for is_review in [true, false] {
+            let path = if is_review { "review" } else { "translate" };
+
+            let rate_limit = run_real_sse_error_case(is_review, RATE_LIMIT_FRAME).await;
+            assert_eq!(
+                rate_limit.snapshot.status,
+                AiJobStatus::Failed,
+                "{path} 限流应失败"
+            );
+            assert_eq!(
+                rate_limit.snapshot.error_code.as_deref(),
+                Some("transient_rate_or_5xx"),
+                "{path} 限流分类"
+            );
+            assert_eq!(rate_limit.connections, 3, "{path} 限流重试次数");
+            assert_eq!(
+                rate_limit.batch_counts,
+                vec![2, 2, 2],
+                "{path} 限流应按原批大小重试而非拆批"
+            );
+            let message = rate_limit.snapshot.error.as_deref().unwrap_or("");
+            assert!(
+                !message.contains("secret-marker"),
+                "{path} 限流错误泄露上游消息：{message}"
+            );
+
+            for &(case_name, auth_frame) in AUTH_ERROR_FRAMES {
+                let auth = run_real_sse_error_case(is_review, auth_frame).await;
+                assert_eq!(
+                    auth.snapshot.status,
+                    AiJobStatus::Failed,
+                    "{path}({case_name}) 鉴权失败应失败"
+                );
+                assert_eq!(
+                    auth.snapshot.error_code.as_deref(),
+                    Some("fatal_auth_or_forbidden"),
+                    "{path}({case_name}) 鉴权分类"
+                );
+                assert_eq!(auth.connections, 1, "{path}({case_name}) 鉴权失败不应重试");
+                assert_eq!(
+                    auth.batch_counts,
+                    vec![2],
+                    "{path}({case_name}) 鉴权失败不应拆批"
+                );
+                let message = auth.snapshot.error.as_deref().unwrap_or("");
+                assert!(
+                    !message.contains("secret-marker"),
+                    "{path}({case_name}) 鉴权错误泄露上游消息：{message}"
+                );
+            }
+        }
+
+        // 反例 ① 与 ②：`event: response.failed` 在携带 `data: [DONE]` 或无数据时，
+        // 真实 HTTP 200 长连接均应在关闭前返回完整帧，且协议层必须返回带上游错误的 StreamError。
+        const RESPONSE_FAILED_WITH_DONE: &str =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[]\"}}]}\n\nevent: response.failed \ndata: [DONE]\n\n";
+        const RESPONSE_FAILED_EMPTY: &str = "event: response.failed \n\n";
+        for frame in [RESPONSE_FAILED_WITH_DONE, RESPONSE_FAILED_EMPTY] {
+            let (port, _, _) = spawn_open_chunked_sse_server(frame).await;
+            let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+            let req = LlmRequest {
+                target_url: format!("http://127.0.0.1:{port}/v1/chat/completions"),
+                api_key: None,
+                payload: json!({"model": "x", "messages": [], "stream": true}),
+                extra_headers: None,
+            };
+            let response = tokio::time::timeout(Duration::from_millis(1_000), client.request(req))
+                .await
+                .unwrap_or_else(|_| panic!("未关闭 HTTP 连接也应立即返回完整帧：{frame:?}"))
+                .unwrap();
+            assert_eq!(response.body, frame);
+            let err = extract_llm_text_and_usage_from_response_detailed(
+                &response.body,
+                Some(response.content_type.as_str()),
+                false,
+            )
+            .unwrap_err();
+            assert!(err.is_upstream_error(), "应当保留上游错误标记：{err:?}");
+            assert!(
+                matches!(
+                    err.protocol,
+                    crate::ai_jobs::AiProtocolError::StreamError(_)
+                ),
+                "应当返回 StreamError：{err:?}"
+            );
+        }
+
+        // 验证带有效前序内容 + `event: response.failed \ndata: [DONE]\n\n` 在审阅与翻译任务中不会误判成功。
+        for is_review in [true, false] {
+            let outcome = run_real_sse_error_case(is_review, RESPONSE_FAILED_WITH_DONE).await;
+            assert_eq!(outcome.snapshot.status, AiJobStatus::Failed);
+        }
     }
 
     #[tokio::test]

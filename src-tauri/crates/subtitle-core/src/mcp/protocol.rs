@@ -14283,6 +14283,7 @@ mod tests {
             max_tokens: 2048,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
         }
     }
 
@@ -14309,6 +14310,7 @@ mod tests {
                             max_tokens: 2048,
                             send_system_prompt: true,
                             low_latency_mode: None,
+                            stream_keep_alive: None,
                         },
                     },
                 ],

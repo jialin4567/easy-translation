@@ -35,6 +35,8 @@ export interface LlmConfig {
   sendSystemPrompt: boolean;
   /** 低延迟模式：向 OpenAI 兼容端点附带 reasoning_effort=low，尽量减少深度思考耗时（默认 false） */
   lowLatencyMode?: boolean;
+  /** SSE 流式保活：请求携带 stream: true，边收分片边保持长连接，收齐后统一解析（默认 false） */
+  streamKeepAlive?: boolean;
 }
 
 export interface LlmProfile {
@@ -176,6 +178,8 @@ export function sanitizeLlmConfig(raw: Partial<LlmConfig> | undefined, fallback:
     typeof raw.sendSystemPrompt === 'boolean' ? raw.sendSystemPrompt : fallback.sendSystemPrompt;
   const lowLatencyMode =
     typeof raw.lowLatencyMode === 'boolean' ? raw.lowLatencyMode : fallback.lowLatencyMode;
+  const streamKeepAlive =
+    typeof raw.streamKeepAlive === 'boolean' ? raw.streamKeepAlive : fallback.streamKeepAlive;
 
   return {
     providerId,
@@ -187,6 +191,7 @@ export function sanitizeLlmConfig(raw: Partial<LlmConfig> | undefined, fallback:
     sendSystemPrompt,
     // 可选字段：仅在明确开启时写入，保持旧配置对象形状完全兼容。
     ...(lowLatencyMode === true ? { lowLatencyMode: true } : {}),
+    ...(streamKeepAlive === true ? { streamKeepAlive: true } : {}),
   };
 }
 
@@ -334,6 +339,7 @@ export function applyLlmConnectionOnly(
     maxTokens: target.maxTokens,
     sendSystemPrompt: target.sendSystemPrompt,
     ...(target.lowLatencyMode === true ? { lowLatencyMode: true } : {}),
+    ...(target.streamKeepAlive === true ? { streamKeepAlive: true } : {}),
   };
 }
 

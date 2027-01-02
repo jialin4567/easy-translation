@@ -810,6 +810,232 @@ impl std::fmt::Debug for ProxyRuntime {
     }
 }
 
+/// 判断响应体开头是否像 SSE（而非 JSON 对象/数组）。
+///
+/// 按顺序扫描尚未拼接的字节片段；返回 `None` 表示当前字节不足
+/// （例如 BOM 被拆开或仅有空白），需要继续等待。
+fn body_starts_like_sse(parts: &[&[u8]]) -> Option<bool> {
+    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+    let mut iter = parts.iter().flat_map(|part| part.iter().copied());
+    let mut head = Vec::with_capacity(BOM.len());
+    for _ in 0..BOM.len() {
+        match iter.next() {
+            Some(byte) => head.push(byte),
+            None => break,
+        }
+    }
+    if head.len() < BOM.len() && BOM.starts_with(&head) {
+        return None;
+    }
+    let body_prefix = if head.starts_with(&BOM) {
+        &head[BOM.len()..]
+    } else {
+        head.as_slice()
+    };
+    for byte in body_prefix.iter().copied().chain(iter) {
+        if !byte.is_ascii_whitespace() {
+            return Some(byte != b'{' && byte != b'[');
+        }
+    }
+    None
+}
+
+/// 识别 SSE 流中已完整分帧的确定性结束事件（`[DONE]` 或 Responses API 终态事件），
+/// 使代理在响应体仍保持打开时也能立即完成请求。
+struct SseTerminalDetector {
+    line: Vec<u8>,
+    data_lines: Vec<String>,
+    event_name: Option<String>,
+    after_cr: bool,
+    pending_terminal_cr: bool,
+    bom_pending: Vec<u8>,
+    bom_done: bool,
+}
+
+impl SseTerminalDetector {
+    fn new() -> Self {
+        Self {
+            line: Vec::new(),
+            data_lines: Vec::new(),
+            event_name: None,
+            after_cr: false,
+            pending_terminal_cr: false,
+            bom_pending: Vec::new(),
+            bom_done: false,
+        }
+    }
+
+    /// 喂入任意边界的原始字节；若观察到已完整分帧的确定性终态事件
+    /// （`[DONE]`、Responses 终态事件或协议层会拒绝的错误帧），返回该帧
+    /// 结束空行之后在 `bytes` 内的字节偏移。
+    fn feed(&mut self, bytes: &[u8]) -> Option<usize> {
+        if self.pending_terminal_cr {
+            if bytes.is_empty() {
+                return None;
+            }
+            self.pending_terminal_cr = false;
+            self.after_cr = false;
+            // 上一块恰好在终态空行的 `\r` 处结束：只有看到下一字节才能区分 CRLF
+            // （紧随 `\n`，纳入该字节）与独立 CR（非 `\n`，不吞入下一帧任何字节）。
+            return Some(usize::from(bytes[0] == b'\n'));
+        }
+        let mut start = 0usize;
+        if !self.bom_done {
+            const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            let pending_before = self.bom_pending.len();
+            let mut index = 0usize;
+            while index < bytes.len() {
+                self.bom_pending.push(bytes[index]);
+                index += 1;
+                if !BOM.starts_with(&self.bom_pending) {
+                    self.bom_done = true;
+                    let pending = std::mem::take(&mut self.bom_pending);
+                    for (pending_index, &pending_byte) in pending.iter().enumerate() {
+                        if self.process_byte(pending_byte) {
+                            let current_index = pending_index.saturating_sub(pending_before);
+                            let next_index = current_index.min(index - 1) + 1;
+                            if pending_byte == b'\r' {
+                                return self.finish_terminal_cr(bytes, next_index);
+                            }
+                            return Some(next_index);
+                        }
+                    }
+                    break;
+                }
+                if self.bom_pending.len() == BOM.len() {
+                    self.bom_done = true;
+                    self.bom_pending.clear();
+                    break;
+                }
+            }
+            if !self.bom_done {
+                return None;
+            }
+            start = index;
+        }
+        for (index, &byte) in bytes[start..].iter().enumerate() {
+            if self.process_byte(byte) {
+                let next_index = start + index + 1;
+                if byte == b'\r' {
+                    return self.finish_terminal_cr(bytes, next_index);
+                }
+                return Some(next_index);
+            }
+        }
+        None
+    }
+
+    fn finish_terminal_cr(&mut self, bytes: &[u8], next_index: usize) -> Option<usize> {
+        match bytes.get(next_index) {
+            Some(&b'\n') => {
+                self.after_cr = false;
+                Some(next_index + 1)
+            }
+            Some(_) => {
+                self.after_cr = false;
+                Some(next_index)
+            }
+            None => {
+                // 块在终态空行末尾 `\r` 处结束时等待下一字节或 EOF，确保原始字节
+                // 与未拆块完全一致；若连接保持打开且无后续字节，独立 CR 会等至 EOF。
+                self.pending_terminal_cr = true;
+                None
+            }
+        }
+    }
+
+    fn process_byte(&mut self, byte: u8) -> bool {
+        if byte == b'\r' {
+            self.after_cr = true;
+            return self.finish_line();
+        }
+        if byte == b'\n' {
+            if self.after_cr {
+                self.after_cr = false;
+                return false;
+            }
+            return self.finish_line();
+        }
+        self.after_cr = false;
+        self.line.push(byte);
+        false
+    }
+
+    fn finish_line(&mut self) -> bool {
+        let raw_line = std::mem::take(&mut self.line);
+        let line = String::from_utf8_lossy(&raw_line).into_owned();
+        if line.is_empty() {
+            return self.dispatch_event();
+        }
+        if line.starts_with(':') {
+            return false;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
+            None => (line.as_str(), ""),
+        };
+        match field {
+            "event" => {
+                let trimmed = value.trim();
+                self.event_name = if trimmed.is_empty() {
+                    None
+                } else {
+                    Some(trimmed.to_string())
+                };
+            }
+            "data" => self.data_lines.push(value.to_string()),
+            _ => {}
+        }
+        false
+    }
+
+    fn dispatch_event(&mut self) -> bool {
+        let event_name = self.event_name.take();
+        let event_name = event_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty());
+        let data_lines = std::mem::take(&mut self.data_lines);
+        if matches!(event_name, Some("error") | Some("response.failed")) {
+            return true;
+        }
+        if data_lines.is_empty() {
+            return false;
+        }
+        let data = data_lines.join("\n");
+        let data_trimmed = data.trim();
+        if data_trimmed.is_empty() {
+            return false;
+        }
+        if data_trimmed == "[DONE]" {
+            return true;
+        }
+        let Ok(serde_json::Value::Object(obj)) =
+            serde_json::from_str::<serde_json::Value>(data_trimmed)
+        else {
+            return false;
+        };
+        if obj.get("error").is_some_and(|value| !value.is_null()) {
+            return true;
+        }
+        let json_type = obj
+            .get("type")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        matches!(json_type, Some("error") | Some("response.failed"))
+            || event_name == Some("response.failed")
+            || matches!(
+                json_type,
+                Some("response.completed") | Some("response.incomplete")
+            )
+            || matches!(
+                event_name,
+                Some("response.completed") | Some("response.incomplete")
+            )
+    }
+}
+
 /// 代理客户端。保持 `reqwest::Client` 常驻以复用连接池（50+ 批次翻译时效果明显）。
 #[derive(Clone)]
 pub struct LlmClient {
@@ -1088,7 +1314,18 @@ impl LlmClient {
         if !request.payload.is_object() {
             return Err(LlmError::invalid_payload("payload 必须是 JSON 对象"));
         }
-        let headers = self.build_headers(&request)?;
+        let mut headers = self.build_headers(&request)?;
+        let streaming = request
+            .payload
+            .get("stream")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        if streaming {
+            headers.insert(
+                reqwest::header::ACCEPT,
+                reqwest::header::HeaderValue::from_static("text/event-stream, application/json"),
+            );
+        }
         let body = serde_json::to_string(&request.payload)
             .map_err(|error| LlmError::invalid_payload(format!("payload 无法序列化：{error}")))?;
 
@@ -1139,15 +1376,61 @@ impl LlmClient {
 
         let mut response = response;
         let mut buffer: Vec<u8> = Vec::new();
+        let response_is_sse = content_type
+            .to_ascii_lowercase()
+            .contains("text/event-stream");
+        let mut sse_detector = if status.is_success() && response_is_sse {
+            Some(SseTerminalDetector::new())
+        } else {
+            None
+        };
+        // 仅当请求声明 stream=true 而响应 Content-Type 又不是 SSE 时，
+        // 才在首批字节上判定是否为 SSE（避免误伤普通 JSON 响应）。
+        let mut sse_undecided = status.is_success() && !response_is_sse && streaming;
         while let Some(chunk) = response.chunk().await.map_err(map_request_error)? {
-            if buffer.len() + chunk.len() > self.max_response_bytes {
+            let mut take = chunk.len();
+            let mut terminal = false;
+
+            if let Some(detector) = sse_detector.as_mut() {
+                if let Some(end) = detector.feed(&chunk) {
+                    take = end.min(chunk.len());
+                    terminal = true;
+                }
+            } else if sse_undecided {
+                match body_starts_like_sse(&[buffer.as_slice(), chunk.as_ref()]) {
+                    Some(true) => {
+                        sse_undecided = false;
+                        let mut detector = SseTerminalDetector::new();
+                        if let Some(end) = detector.feed(&buffer) {
+                            buffer.truncate(end.min(buffer.len()));
+                            take = 0;
+                            terminal = true;
+                        } else if let Some(end) = detector.feed(&chunk) {
+                            take = end.min(chunk.len());
+                            terminal = true;
+                        }
+                        sse_detector = Some(detector);
+                    }
+                    Some(false) => {
+                        sse_undecided = false;
+                    }
+                    None => {}
+                }
+            }
+
+            if buffer.len() + take > self.max_response_bytes {
                 return Err(LlmError::new(
                     413,
                     "RESPONSE_TOO_LARGE",
                     "上游响应体超出大小限制",
                 ));
             }
-            buffer.extend_from_slice(&chunk);
+            if take > 0 {
+                buffer.extend_from_slice(&chunk[..take]);
+            }
+            if terminal {
+                break;
+            }
         }
 
         Ok(LlmResponse {
@@ -1467,6 +1750,33 @@ mod tests {
             }
         }
         0
+    }
+
+    async fn read_captured_request(
+        socket: &mut tokio::net::TcpStream,
+    ) -> Option<CapturedRequest> {
+        let mut buffer = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match socket.read(&mut chunk).await {
+                Ok(0) => return None,
+                Ok(read) => {
+                    buffer.extend_from_slice(&chunk[..read]);
+                    if let Some(end) = find_header_end(&buffer) {
+                        let head = String::from_utf8_lossy(&buffer[..end]).to_string();
+                        let content_length = parse_content_length(&head);
+                        if buffer.len() >= end + 4 + content_length {
+                            let body = String::from_utf8_lossy(
+                                &buffer[end + 4..end + 4 + content_length],
+                            )
+                            .to_string();
+                            return Some(CapturedRequest { head, body });
+                        }
+                    }
+                }
+                Err(_) => return None,
+            }
+        }
     }
 
     fn sample_request(url: String) -> LlmRequest {
@@ -2444,5 +2754,472 @@ mod tests {
         let later = start + Duration::from_secs(1) + EARLY_CANCEL_TTL;
         registry.cancel("req-fresh", later);
         assert_eq!(registry.early_cancel_len(), 1);
+    }
+
+    #[tokio::test]
+    async fn accept_header_negotiates_sse_only_for_boolean_stream_true() {
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+
+        let (url, captured) = spawn_mock(
+            "HTTP/1.1 200 OK",
+            "Content-Type: application/json\r\n",
+            "{}",
+            0,
+        )
+        .await;
+        let mut streaming = sample_request(url);
+        streaming.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        client.request(streaming).await.unwrap();
+        let head = captured
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("captured request")
+            .head
+            .to_ascii_lowercase();
+        assert!(
+            head.contains("accept: text/event-stream, application/json"),
+            "stream=true 应协商 SSE：{head}"
+        );
+
+        for payload in [
+            serde_json::json!({"model": "x", "messages": [], "stream": false}),
+            serde_json::json!({"model": "x", "messages": [], "stream": "true"}),
+            serde_json::json!({"model": "x", "messages": [], "stream": 1}),
+            serde_json::json!({"model": "x", "messages": []}),
+        ] {
+            let (url, captured) = spawn_mock(
+                "HTTP/1.1 200 OK",
+                "Content-Type: application/json\r\n",
+                "{}",
+                0,
+            )
+            .await;
+            let mut request = sample_request(url);
+            request.payload = payload;
+            client.request(request).await.unwrap();
+            let head = captured
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("captured request")
+                .head
+                .to_ascii_lowercase();
+            assert!(
+                head.contains("accept: application/json"),
+                "非 boolean true 应保持 JSON Accept：{head}"
+            );
+            assert!(
+                !head.contains("text/event-stream"),
+                "非 boolean true 不应声明 SSE Accept：{head}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn reads_chunked_sse_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let chunks = [
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你",
+            "好\"}}]}\n\n",
+        ];
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let mut wire = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in chunks {
+                wire.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            wire.push_str("0\r\n\r\n");
+            let _ = socket.write_all(wire.as_bytes()).await;
+            let _ = socket.shutdown().await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        let response = client.request(request).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/event-stream");
+        assert_eq!(response.body, chunks.concat());
+    }
+
+    #[tokio::test]
+    async fn returns_on_framed_done_without_chunked_terminator() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let text_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\n\n";
+            let usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n";
+            let done_chunk = "data: [DONE]\n\n";
+            let mut wire = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in [text_chunk, usage_chunk, done_chunk] {
+                wire.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            let _ = socket.write_all(wire.as_bytes()).await;
+            // 保持响应体打开，不发送零长度结束块。
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        let response = tokio::time::timeout(Duration::from_millis(1_000), client.request(request))
+            .await
+            .expect("收到完整 [DONE] 帧后应立即返回，无需等待响应体关闭")
+            .unwrap();
+        server.abort();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_type, "text/event-stream");
+        assert!(response.body.contains("你好"));
+        assert!(response.body.contains("\"total_tokens\":7"));
+        assert!(response.body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn detects_done_split_across_chunks_with_bom_and_crlf() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let full = "\u{feff}event: message\r\ndata: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}]}\r\n\r\ndata: [DONE]\r\n\r\n";
+        let bytes = full.as_bytes().to_vec();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let mut wire = Vec::from(
+                b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n" as &[u8],
+            );
+            // 故意用不规则小片切分，覆盖 BOM、UTF-8 多字节与 \r\n 被拆到不同 chunk。
+            let sizes = [1usize, 2, 3, 5, 4];
+            let mut offset = 0usize;
+            let mut index = 0usize;
+            while offset < bytes.len() {
+                let end = (offset + sizes[index % sizes.len()]).min(bytes.len());
+                let part = &bytes[offset..end];
+                wire.extend_from_slice(format!("{:x}\r\n", part.len()).as_bytes());
+                wire.extend_from_slice(part);
+                wire.extend_from_slice(b"\r\n");
+                offset = end;
+                index += 1;
+            }
+            let _ = socket.write_all(&wire).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        let response = tokio::time::timeout(Duration::from_millis(1_000), client.request(request))
+            .await
+            .expect("跨 chunk 拆分的 [DONE] 帧也应立即完成请求")
+            .unwrap();
+        server.abort();
+        assert_eq!(response.body, full);
+
+        // 确定性检测器反例：终态空行 CRLF 在 `\r` 后切块、独立 CR 在 `\r` 后切块与事件名规范化。
+        let terminal = "data: [DONE]\r\n\r\n";
+        let trailing = "data: {not-json}\r\n\r\n";
+        let combined = format!("{terminal}{trailing}");
+        let mut detector = SseTerminalDetector::new();
+        assert_eq!(detector.feed(combined.as_bytes()), Some(terminal.len()));
+
+        let split_at_cr = "data: [DONE]\r\n\r";
+        let after_cr = format!("\n{trailing}");
+        let mut detector = SseTerminalDetector::new();
+        assert_eq!(detector.feed(split_at_cr.as_bytes()), None);
+        assert_eq!(detector.feed(b""), None);
+        assert_eq!(detector.feed(after_cr.as_bytes()), Some(1));
+
+        let cr_only_first = "data: [DONE]\r\r";
+        let cr_only_second = "data: {not-json}\r\r";
+        let mut detector = SseTerminalDetector::new();
+        assert_eq!(detector.feed(cr_only_first.as_bytes()), None);
+        assert_eq!(detector.feed(cr_only_second.as_bytes()), Some(0));
+
+        for frame in [
+            "event: error \ndata: {\"status\":403}\n\n",
+            "event: response.failed \n\n",
+            "event: response.failed \ndata: [DONE]\n\n",
+            "event: response.failed\ndata: {\"type\":\"message\",\"message\":\"boom\"}\n\n",
+            "event: response.completed\ndata: {\"type\":\"message\",\"response\":{\"output_text\":\"ok\"}}\n\n",
+        ] {
+            let with_trailing = format!("{frame}data: {{not-json}}\n\n");
+            let mut detector = SseTerminalDetector::new();
+            assert_eq!(
+                detector.feed(with_trailing.as_bytes()),
+                Some(frame.len()),
+                "应当在完整终态帧边界精确停止：{frame:?}"
+            );
+        }
+        let mut detector = SseTerminalDetector::new();
+        assert_eq!(
+            detector.feed(b"event: error\nevent: \ndata: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n"),
+            None
+        );
+
+        // 集成反例：HTTP 200 长连接不关闭，整块喂入与在终态最后一个 `\r` 后切块
+        // 均应精确返回 `data: [DONE]\r\n\r\n`，不丢 `\n` 也不吞入尾部垃圾。
+        for split_after_cr in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = read_captured_request(&mut socket).await;
+                let mut wire = String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                if split_after_cr {
+                    for part in ["data: [DONE]\r\n\r", "\ndata: {not-json}\r\n\r\n"] {
+                        wire.push_str(&format!("{:x}\r\n{part}\r\n", part.len()));
+                    }
+                } else {
+                    let payload = "data: [DONE]\r\n\r\ndata: {not-json}\r\n\r\n";
+                    wire.push_str(&format!("{:x}\r\n{payload}\r\n", payload.len()));
+                }
+                let _ = socket.write_all(wire.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+
+            let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+            let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+            request.payload = serde_json::json!({
+                "model": "x",
+                "messages": [],
+                "stream": true
+            });
+            let response =
+                tokio::time::timeout(Duration::from_millis(1_000), client.request(request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("CRLF 终态空行在 \\r 后切块也应立即完成（split_after_cr={split_after_cr}）")
+                    })
+                    .unwrap();
+            server.abort();
+            assert_eq!(response.body, "data: [DONE]\r\n\r\n");
+        }
+    }
+
+    #[tokio::test]
+    async fn waits_for_usage_after_finish_reason_before_done() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let finish_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"hi\"},\"finish_reason\":\"stop\"}]}\n\n";
+            let usage_chunk = "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\n\n";
+            let done_chunk = "data: [DONE]\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{finish_chunk}\r\n",
+                finish_chunk.len()
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            // finish_reason 之后仍可能有 usage 帧，不能提前终止读取。
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let tail = format!(
+                "{:x}\r\n{usage_chunk}\r\n{:x}\r\n{done_chunk}\r\n",
+                usage_chunk.len(),
+                done_chunk.len()
+            );
+            let _ = socket.write_all(tail.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        let started = Instant::now();
+        let response = tokio::time::timeout(Duration::from_millis(1_500), client.request(request))
+            .await
+            .expect("应在后续 usage 与 [DONE] 到达后返回")
+            .unwrap();
+        let elapsed = started.elapsed();
+        server.abort();
+        assert!(
+            elapsed >= Duration::from_millis(150),
+            "不应在 finish_reason 处提前返回，实际耗时 {elapsed:?}"
+        );
+        assert!(response.body.contains("finish_reason"));
+        assert!(response.body.contains("\"total_tokens\":3"));
+        assert!(response.body.ends_with("data: [DONE]\n\n"));
+    }
+
+    #[tokio::test]
+    async fn returns_on_responses_api_terminal_event_without_chunked_terminator() {
+        let delta_chunk =
+            "event: response.output_text.delta\r\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\r\n\r\n";
+        let completed_chunk = "event: response.completed\r\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":1,\"output_tokens\":2}}}\r\n\r\n";
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let mut wire = String::from(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+            );
+            for chunk in [delta_chunk, completed_chunk] {
+                wire.push_str(&format!("{:x}\r\n{chunk}\r\n", chunk.len()));
+            }
+            let _ = socket.write_all(wire.as_bytes()).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/responses"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "input": "hi",
+            "stream": true
+        });
+        let response = tokio::time::timeout(Duration::from_millis(1_000), client.request(request))
+            .await
+            .expect("收到完整 response.completed 帧后应立即返回")
+            .unwrap();
+        server.abort();
+        assert!(response.body.contains("\"delta\":\"ok\""));
+        assert!(response.body.contains("response.completed"));
+
+        let terminal = "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"ok\",\"usage\":{\"total_tokens\":3}}}\n\n";
+        let trailing = "data: {not-json}\n\n";
+        for split_chunks in [false, true] {
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let server = tokio::spawn(async move {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let _ = read_captured_request(&mut socket).await;
+                let mut wire = String::from(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n",
+                );
+                if split_chunks {
+                    for frame in [terminal, trailing] {
+                        wire.push_str(&format!("{:x}\r\n{frame}\r\n", frame.len()));
+                    }
+                } else {
+                    let combined = format!("{terminal}{trailing}");
+                    wire.push_str(&format!("{:x}\r\n{combined}\r\n", combined.len()));
+                }
+                let _ = socket.write_all(wire.as_bytes()).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            });
+
+            let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+            let mut request = sample_request(format!("http://127.0.0.1:{port}/responses"));
+            request.payload = serde_json::json!({
+                "model": "x",
+                "input": "hi",
+                "stream": true
+            });
+            let response =
+                tokio::time::timeout(Duration::from_millis(1_000), client.request(request))
+                    .await
+                    .unwrap_or_else(|_| {
+                        panic!("终态帧后紧跟尾部垃圾时也应立即返回（split_chunks={split_chunks}）")
+                    })
+                    .unwrap();
+            server.abort();
+            assert_eq!(response.body, terminal);
+            let (text, usage) =
+                crate::ai_jobs::protocol::extract_llm_text_and_usage_from_response(
+                    &response.body,
+                    Some(response.content_type.as_str()),
+                    false,
+                )
+                .unwrap();
+            assert_eq!(text, "ok");
+            assert_eq!(usage.total_tokens, 3);
+        }
+    }
+
+    #[tokio::test]
+    async fn send_request_with_cancel_aborts_mid_stream_response_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (started_tx, started_rx) = oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                return;
+            };
+            let _ = read_captured_request(&mut socket).await;
+            let first_chunk = "data: {\"choices\":[{\"delta\":{\"content\":\"a\"}}]}\n\n";
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n{first_chunk}\r\n",
+                first_chunk.len()
+            );
+            if socket.write_all(head.as_bytes()).await.is_err() {
+                return;
+            }
+            let _ = started_tx.send(());
+            tokio::time::sleep(Duration::from_secs(3)).await;
+        });
+
+        let client = LlmClient::new(5_000, 1024 * 1024).unwrap();
+        let (tx, rx) = oneshot::channel();
+        let cancel_task = tokio::spawn(async move {
+            if started_rx.await.is_ok() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let _ = tx.send(());
+            }
+        });
+        let mut request = sample_request(format!("http://127.0.0.1:{port}/chat/completions"));
+        request.payload = serde_json::json!({
+            "model": "x",
+            "messages": [],
+            "stream": true
+        });
+        let result = tokio::time::timeout(
+            Duration::from_millis(1_000),
+            client.send_request_with_cancel(request, rx),
+        )
+        .await
+        .expect("SSE 读取阶段取消应立即返回")
+        .unwrap_err();
+        cancel_task.await.unwrap();
+        server.abort();
+        assert_eq!(result.status, 499);
+        assert_eq!(result.code, "ABORTED");
     }
 }

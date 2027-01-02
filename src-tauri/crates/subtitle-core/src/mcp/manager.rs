@@ -3038,6 +3038,7 @@ mod tests {
             max_tokens: 2048,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
             revision: 1,
         };
         ai_jobs
@@ -5741,6 +5742,7 @@ mod tests {
                         max_tokens: 2048,
                         send_system_prompt: true,
                         low_latency_mode: None,
+                        stream_keep_alive: None,
                     },
                 }],
                 cleaner_config: crate::vault::VaultLlmConfig::default(),

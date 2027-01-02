@@ -334,6 +334,14 @@ function validateLlmConfigStrict(raw: unknown, label: string): LlmConfig {
             `${label}的 lowLatencyMode`,
           ),
         }),
+    ...(config.streamKeepAlive === undefined
+      ? {}
+      : {
+          streamKeepAlive: requireBoolean(
+            config.streamKeepAlive,
+            `${label}的 streamKeepAlive`,
+          ),
+        }),
   };
 }
 

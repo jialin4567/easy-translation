@@ -121,6 +121,7 @@ export function buildLlmPayload(
     maxTokens?: number;
     sendSystemPrompt?: boolean;
     lowLatencyMode?: boolean;
+    streamKeepAlive?: boolean;
   },
 ): Record<string, unknown> {
   const sendSystem = options.sendSystemPrompt ?? true;
@@ -157,13 +158,16 @@ export function buildLlmPayload(
       // /responses 端点使用结构化 reasoning 字段，不发送顶层 reasoning_effort。
       payload.reasoning = { effort: 'low' };
     }
+    if (options.streamKeepAlive === true) {
+      payload.stream = true;
+    }
     return payload;
   }
 
   const payload: Record<string, unknown> = {
     model: options.model,
     messages: effectiveMessages.map((m) => ({ role: m.role, content: m.content })),
-    stream: false,
+    stream: options.streamKeepAlive === true,
   };
   if (typeof options.temperature === 'number') {
     payload.temperature = options.temperature;
@@ -185,7 +189,7 @@ export function buildLlmPayload(
  */
 export function estimateProxyRequestBytes(
   config: Pick<LlmConfig, 'apiUrl' | 'apiKey' | 'model' | 'temperature'> &
-    Partial<Pick<LlmConfig, 'maxTokens' | 'sendSystemPrompt' | 'lowLatencyMode'>>,
+    Partial<Pick<LlmConfig, 'maxTokens' | 'sendSystemPrompt' | 'lowLatencyMode' | 'streamKeepAlive'>>,
   messages: readonly LlmChatMessage[],
 ): number {
   const targetUrl = normalizeLlmApiUrl(config.apiUrl);
@@ -195,6 +199,7 @@ export function estimateProxyRequestBytes(
     maxTokens: config.maxTokens && config.maxTokens > 0 ? config.maxTokens : undefined,
     sendSystemPrompt: config.sendSystemPrompt ?? true,
     lowLatencyMode: config.lowLatencyMode ?? false,
+    streamKeepAlive: config.streamKeepAlive === true,
   });
   const wrapper = JSON.stringify({
     targetUrl,
@@ -223,19 +228,19 @@ function extractTextFromContentField(content: unknown): string {
   return '';
 }
 
-/**
- * 从 /chat/completions 或 /responses 返回 JSON 中提取纯文本内容。
- */
-export function extractLlmResponseText(data: unknown): string {
-  if (!data || typeof data !== 'object') {
-    throw new LlmRequestError(502, 'INVALID_RESPONSE', '模型返回了非 JSON 对象响应');
-  }
-  const obj = data as Record<string, unknown>;
-
+function tryExtractLlmResponseText(obj: Record<string, unknown>): string | undefined {
   // 1. Standard /chat/completions
   if (Array.isArray(obj.choices) && obj.choices.length > 0) {
-    const first = obj.choices[0] as Record<string, unknown> | undefined;
-    const message = first?.message as Record<string, unknown> | undefined;
+    const firstRaw = obj.choices[0];
+    const first =
+      firstRaw && typeof firstRaw === 'object'
+        ? (firstRaw as Record<string, unknown>)
+        : undefined;
+    const messageRaw = first?.message;
+    const message =
+      messageRaw && typeof messageRaw === 'object'
+        ? (messageRaw as Record<string, unknown>)
+        : undefined;
     if (message && message.content !== undefined) {
       const text = extractTextFromContentField(message.content);
       if (text.trim()) return text;
@@ -266,6 +271,18 @@ export function extractLlmResponseText(data: unknown): string {
     if (chunks.join('').trim()) return chunks.join('');
   }
 
+  return undefined;
+}
+
+/**
+ * 从 /chat/completions 或 /responses 返回 JSON 中提取纯文本内容。
+ */
+export function extractLlmResponseText(data: unknown): string {
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '模型返回了非 JSON 对象响应');
+  }
+  const text = tryExtractLlmResponseText(data as Record<string, unknown>);
+  if (text !== undefined) return text;
   throw new LlmRequestError(502, 'INVALID_RESPONSE', '无法从模型响应中解析文本内容');
 }
 
@@ -315,6 +332,1231 @@ export function extractLlmUsage(data: unknown): LlmUsage | undefined {
   if (reasoningTokens !== undefined) usage.reasoningTokens = reasoningTokens;
   if (cachedTokens !== undefined) usage.cachedTokens = cachedTokens;
   return Object.keys(usage).length > 0 ? usage : undefined;
+}
+
+function stripLeadingBom(body: string): string {
+  return body.startsWith('\uFEFF') ? body.slice(1) : body;
+}
+
+function normalizeSseNewlines(body: string): string {
+  return body.replace(/\r\n/g, '\n').replace(/\r/g, '\n');
+}
+
+function splitLogicalLines(normalized: string): string[] {
+  const lines = normalized.split('\n');
+  if (normalized.endsWith('\n')) lines.pop();
+  return lines;
+}
+
+function parseSseFieldLine(line: string): [string, string] {
+  const index = line.indexOf(':');
+  if (index === -1) return [line, ''];
+  const field = line.slice(0, index);
+  let value = line.slice(index + 1);
+  if (value.startsWith(' ')) value = value.slice(1);
+  return [field, value];
+}
+
+function isSseContentType(contentType: string | null | undefined): boolean {
+  return typeof contentType === 'string' && contentType.toLowerCase().includes('text/event-stream');
+}
+
+/**
+ * 与 Rust `sniff_sse_body` 对齐：仅在规范化后的首个逻辑 SSE 行域为 data/event 时判定为 SSE，
+ * 允许 BOM、空行与注释 / id / retry 前导行；其他首行（如 JSON `{`）一律返回 false。
+ */
+function sniffSseBody(responseBody: string): boolean {
+  const normalized = normalizeSseNewlines(stripLeadingBom(responseBody));
+  for (const line of splitLogicalLines(normalized)) {
+    if (line === '') continue;
+    if (line.startsWith(':')) continue;
+    const [field] = parseSseFieldLine(line);
+    if (field === 'data' || field === 'event') return true;
+    if (field === 'id' || field === 'retry') continue;
+    return false;
+  }
+  return false;
+}
+
+interface UpstreamSseError {
+  status?: number;
+  code?: string;
+  errorType?: string;
+  message?: string;
+}
+
+function asRecord(value: unknown): Record<string, unknown> | undefined {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  return value as Record<string, unknown>;
+}
+
+function readSseStatusCode(value: unknown): number | undefined {
+  if (typeof value === 'number') {
+    if (Number.isFinite(value) && Number.isInteger(value) && value >= 0 && value <= 65535) {
+      return value;
+    }
+    return undefined;
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim();
+    if (/^\d+$/.test(trimmed)) {
+      const parsed = Number.parseInt(trimmed, 10);
+      if (parsed >= 0 && parsed <= 65535) return parsed;
+    }
+  }
+  return undefined;
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function mergeUpstreamSseErrorFields(
+  obj: Record<string, unknown>,
+  info: UpstreamSseError,
+): void {
+  if (info.status === undefined) {
+    for (const key of ['status', 'status_code', 'statusCode']) {
+      const status = readSseStatusCode(obj[key]);
+      if (status !== undefined) {
+        info.status = status;
+        break;
+      }
+    }
+  }
+  if (info.code === undefined) {
+    for (const key of ['code', 'error_code']) {
+      const code = readNonEmptyString(obj[key]);
+      if (code !== undefined) {
+        info.code = code;
+        break;
+      }
+    }
+  }
+  if (info.errorType === undefined) {
+    for (const key of ['type', 'error_type']) {
+      const errorType = readNonEmptyString(obj[key]);
+      if (errorType !== undefined) {
+        info.errorType = errorType;
+        break;
+      }
+    }
+  }
+  if (info.message === undefined) {
+    for (const key of ['message', 'detail']) {
+      const message = readNonEmptyString(obj[key]);
+      if (message !== undefined) {
+        info.message = message;
+        break;
+      }
+    }
+  }
+}
+
+function sseErrorMessageFromValue(value: unknown): string | undefined {
+  if (typeof value === 'string') return readNonEmptyString(value);
+  const obj = asRecord(value);
+  if (!obj) return undefined;
+  for (const key of ['message', 'detail', 'error']) {
+    const found = sseErrorMessageFromValue(obj[key]);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function extractSseErrorMessage(obj: Record<string, unknown>): string | undefined {
+  for (const key of ['error', 'message', 'detail']) {
+    const found = sseErrorMessageFromValue(obj[key]);
+    if (found !== undefined) return found;
+  }
+  const responseObj = asRecord(obj.response);
+  if (responseObj) {
+    for (const key of ['error', 'message', 'detail']) {
+      const found = sseErrorMessageFromValue(responseObj[key]);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+function extractUpstreamSseError(value: unknown): UpstreamSseError {
+  const info: UpstreamSseError = {};
+  const root = asRecord(value);
+  if (!root) return info;
+
+  const errorValue = root.error;
+  if (errorValue !== undefined && errorValue !== null) {
+    const errorObj = asRecord(errorValue);
+    if (errorObj) {
+      mergeUpstreamSseErrorFields(errorObj, info);
+    } else if (info.message === undefined) {
+      info.message = readNonEmptyString(errorValue);
+    }
+  }
+
+  const responseObj = asRecord(root.response);
+  if (responseObj) {
+    const responseError = asRecord(responseObj.error);
+    if (responseError) {
+      mergeUpstreamSseErrorFields(responseError, info);
+    }
+    if (info.status === undefined) {
+      for (const key of ['status', 'status_code', 'statusCode']) {
+        const status = readSseStatusCode(responseObj[key]);
+        if (status !== undefined) {
+          info.status = status;
+          break;
+        }
+      }
+    }
+    if (info.code === undefined) {
+      for (const key of ['code', 'error_code']) {
+        const code = readNonEmptyString(responseObj[key]);
+        if (code !== undefined) {
+          info.code = code;
+          break;
+        }
+      }
+    }
+  }
+
+  mergeUpstreamSseErrorFields(root, info);
+  return info;
+}
+
+function upstreamSseErrorFromParsed(
+  parsed: unknown,
+  fallbackMessage: string,
+): UpstreamSseError {
+  const info = extractUpstreamSseError(parsed);
+  if (info.message === undefined) info.message = fallbackMessage;
+  return info;
+}
+
+const SSE_AUTH_401_CODES = new Set([
+  'INVALID_API_KEY',
+  'AUTHENTICATION_ERROR',
+  'AUTH_ERROR',
+  'UNAUTHORIZED',
+]);
+const SSE_AUTH_403_CODES = new Set([
+  'FORBIDDEN',
+  'PERMISSION_ERROR',
+  'PERMISSION_DENIED',
+  'INSUFFICIENT_QUOTA',
+]);
+const SSE_RATE_LIMIT_CODES = new Set([
+  'RATE_LIMIT',
+  'RATE_LIMIT_ERROR',
+  'RATE_LIMIT_EXCEEDED',
+  'TOO_MANY_REQUESTS',
+  'RESOURCE_EXHAUSTED',
+]);
+const SSE_TIMEOUT_CODES = new Set([
+  'GATEWAY_TIMEOUT',
+  'GATEWAY_TIMEOUT_ERROR',
+  'REQUEST_TIMEOUT',
+  'TIMEOUT',
+  'TIMEOUT_ERROR',
+]);
+const SSE_PAYLOAD_TOO_LARGE_CODES = new Set([
+  'PAYLOAD_TOO_LARGE',
+  'RESPONSE_TOO_LARGE',
+]);
+const SSE_ABORTED_CODES = new Set(['ABORTED', 'CANCELLED', 'CANCELED']);
+const MAX_STREAMING_RESPONSE_BYTES = 20 * 1024 * 1024;
+const DEFAULT_SSE_ERROR_MESSAGE = '上游返回流式错误';
+
+function normalizeSseErrorToken(value: string | undefined): string {
+  return value ? value.trim().toUpperCase() : '';
+}
+
+function resolveSseErrorStatus(upstream: UpstreamSseError): {
+  status: number;
+  code: LlmErrorCode;
+} {
+  const rawStatus = upstream.status;
+  const codeToken = normalizeSseErrorToken(upstream.code);
+  const typeToken = normalizeSseErrorToken(upstream.errorType);
+  const hasCode = (set: ReadonlySet<string>): boolean =>
+    set.has(codeToken) || set.has(typeToken);
+
+  if (
+    rawStatus === 401 ||
+    rawStatus === 403 ||
+    hasCode(SSE_AUTH_401_CODES) ||
+    hasCode(SSE_AUTH_403_CODES)
+  ) {
+    const status =
+      rawStatus === 401 || rawStatus === 403
+        ? rawStatus
+        : hasCode(SSE_AUTH_403_CODES)
+          ? 403
+          : 401;
+    return { status, code: mapStatusToErrorCode(status) };
+  }
+
+  if (rawStatus === 429 || hasCode(SSE_RATE_LIMIT_CODES)) {
+    return { status: 429, code: mapStatusToErrorCode(429) };
+  }
+
+  if (
+    rawStatus === 408 ||
+    rawStatus === 504 ||
+    hasCode(SSE_TIMEOUT_CODES)
+  ) {
+    const status = rawStatus === 408 ? 408 : 504;
+    return { status, code: 'GATEWAY_TIMEOUT' };
+  }
+
+  if (rawStatus === 413 || hasCode(SSE_PAYLOAD_TOO_LARGE_CODES)) {
+    return { status: 413, code: mapStatusToErrorCode(413) };
+  }
+
+  if (rawStatus === 499 || hasCode(SSE_ABORTED_CODES)) {
+    return { status: 499, code: 'ABORTED' };
+  }
+
+  if (rawStatus !== undefined && rawStatus >= 0 && rawStatus <= 599) {
+    return { status: rawStatus, code: mapStatusToErrorCode(rawStatus) };
+  }
+
+  return { status: 502, code: 'INVALID_RESPONSE' };
+}
+
+const MAX_JSON_SCAN_STEPS = 50_000;
+
+type BalancedJsonScanResult = 'found' | 'clean' | 'unverified';
+
+function containsBalancedJsonContainer(
+  text: string,
+  depth: number,
+): BalancedJsonScanResult {
+  let steps = 0;
+
+  for (let start = 0; start < text.length; start += 1) {
+    const opener = text[start];
+    if (opener === '{' || opener === '[') {
+      const stack: Array<'}' | ']'> = [opener === '{' ? '}' : ']'];
+      let inString = false;
+      let escaped = false;
+      for (let i = start + 1; i < text.length; i += 1) {
+        if (++steps > MAX_JSON_SCAN_STEPS) return 'unverified';
+        const ch = text[i];
+        if (inString) {
+          if (escaped) {
+            escaped = false;
+          } else if (ch === '\\') {
+            escaped = true;
+          } else if (ch === '"') {
+            inString = false;
+          }
+          continue;
+        }
+        if (ch === '"') {
+          inString = true;
+        } else if (ch === '{') {
+          stack.push('}');
+        } else if (ch === '[') {
+          stack.push(']');
+        } else if (ch === '}' || ch === ']') {
+          if (stack[stack.length - 1] !== ch) break;
+          stack.pop();
+          if (stack.length === 0) {
+            const candidate = text.slice(start, i + 1);
+            try {
+              const parsed = JSON.parse(candidate) as unknown;
+              if (parsed !== null && typeof parsed === 'object') {
+                return 'found';
+              }
+            } catch {
+              // 非法 JSON 片段继续向后扫描更内层或后续容器。
+            }
+            break;
+          }
+        }
+      }
+      continue;
+    }
+
+    if (opener === '"') {
+      if (depth >= 3) return 'unverified';
+      let escaped = false;
+      for (let i = start + 1; i < text.length; i += 1) {
+        if (++steps > MAX_JSON_SCAN_STEPS) return 'unverified';
+        const ch = text[i];
+        if (escaped) {
+          escaped = false;
+        } else if (ch === '\\') {
+          escaped = true;
+        } else if (ch === '"') {
+          const candidate = text.slice(start, i + 1);
+          try {
+            const parsed = JSON.parse(candidate) as unknown;
+            if (
+              typeof parsed === 'string' &&
+              looksLikeSerializedUpstreamJson(parsed, depth + 1)
+            ) {
+              return 'found';
+            }
+          } catch {
+            // 非法 JSON 字符串字面量，忽略。
+          }
+          break;
+        }
+      }
+    }
+  }
+
+  return 'clean';
+}
+
+function looksLikeSerializedUpstreamJson(message: string, depth = 0): boolean {
+  const trimmed = message.trim();
+  if (!trimmed) return false;
+  if (/^[[{]/.test(trimmed)) return true;
+  if (/^"/.test(trimmed)) {
+    if (depth >= 3) return true;
+    try {
+      const parsed = JSON.parse(trimmed) as unknown;
+      if (
+        typeof parsed === 'string' &&
+        looksLikeSerializedUpstreamJson(parsed, depth + 1)
+      ) {
+        return true;
+      }
+      if (parsed && typeof parsed === 'object') return true;
+    } catch {
+      // 非法 JSON 引号开头文本继续走下方内嵌 JSON 特征检测。
+    }
+  }
+  if (/[[{]\s*["[\]{}]/.test(trimmed)) return true;
+  if (/\\"[^"\\]+\\"\s*:/.test(trimmed)) return true;
+  if (/(?:^|[\s:=(])\{[^{}]*"[^"]+"\s*:/.test(trimmed)) return true;
+  if (/(?:^|[\s:=(])\[[^[\]]*\{/.test(trimmed)) return true;
+  if (/(?:^|[\s:=(])\{[^{}]*\\"/.test(trimmed)) return true;
+  if (containsBalancedJsonContainer(trimmed, depth) !== 'clean') return true;
+  try {
+    const parsed = JSON.parse(trimmed) as unknown;
+    if (parsed && typeof parsed === 'object') return true;
+  } catch {
+    // 普通短错误文本不是 JSON。
+  }
+  return false;
+}
+
+function sanitizeSseUserMessage(raw: string | undefined): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  if (looksLikeSerializedUpstreamJson(trimmed)) return undefined;
+  return trimmed.slice(0, 300) || undefined;
+}
+
+function throwSseUpstreamError(upstream: UpstreamSseError, fallbackMessage: string): never {
+  const message =
+    sanitizeSseUserMessage(upstream.message) ??
+    sanitizeSseUserMessage(fallbackMessage) ??
+    DEFAULT_SSE_ERROR_MESSAGE;
+  const resolved = resolveSseErrorStatus(upstream);
+  throw new LlmRequestError(resolved.status, resolved.code, message);
+}
+
+interface SseParseState {
+  text: string;
+  usage?: LlmUsage;
+  sawDone: boolean;
+  sawFinishReason: boolean;
+  sawResponseCompleted: boolean;
+}
+
+function createSseParseState(): SseParseState {
+  return {
+    text: '',
+    sawDone: false,
+    sawFinishReason: false,
+    sawResponseCompleted: false,
+  };
+}
+
+function parseSseJsonData(
+  data: string,
+): { ok: true; value: unknown } | { ok: false } {
+  try {
+    return { ok: true, value: JSON.parse(data) };
+  } catch {
+    return { ok: false };
+  }
+}
+
+/**
+ * 处理单个已按空行完整分帧的 SSE 事件；返回值表示是否到达确定性终态事件。
+ * 与 Rust `ai_jobs/protocol.rs::handle_sse_event` 保持严格顺序与语义一致。
+ */
+function handleSseEvent(
+  eventNameRaw: string | undefined,
+  data: string,
+  state: SseParseState,
+): boolean {
+  const eventName = eventNameRaw?.trim() || undefined;
+  const dataTrimmed = data.trim();
+
+  if (eventName === 'error' || eventName === 'response.failed') {
+    const emptyFallback = `上游返回了 SSE ${eventName} 事件`;
+    if (dataTrimmed === '') {
+      throwSseUpstreamError({}, emptyFallback);
+    }
+    const parsedResult = parseSseJsonData(dataTrimmed);
+    if (!parsedResult.ok) {
+      // 无法结构化解析的显式失败帧永远不回显原始 data，避免上游 JSON 进入用户可见错误。
+      throwSseUpstreamError({ message: emptyFallback }, emptyFallback);
+    }
+    const parsedObj = asRecord(parsedResult.value);
+    const fallback = parsedObj
+      ? extractSseErrorMessage(parsedObj) ?? emptyFallback
+      : emptyFallback;
+    const upstream = upstreamSseErrorFromParsed(parsedResult.value, fallback);
+    throwSseUpstreamError(upstream, fallback);
+  }
+
+  if (dataTrimmed === '') {
+    return false;
+  }
+
+  if (dataTrimmed === '[DONE]') {
+    state.sawDone = true;
+    return true;
+  }
+
+  const parsedResult = parseSseJsonData(data);
+  if (!parsedResult.ok) {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', 'SSE 事件数据不是合法 JSON');
+  }
+  const parsedObj = asRecord(parsedResult.value);
+  if (!parsedObj) {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', 'SSE 事件数据不是 JSON 对象');
+  }
+
+  if (parsedObj.error !== undefined && parsedObj.error !== null) {
+    const fallback =
+      sseErrorMessageFromValue(parsedObj.error) ??
+      extractSseErrorMessage(parsedObj) ??
+      '上游返回了错误信息';
+    const upstream = upstreamSseErrorFromParsed(parsedObj, fallback);
+    throwSseUpstreamError(upstream, fallback);
+  }
+
+  const jsonTypeRaw = typeof parsedObj.type === 'string' ? parsedObj.type.trim() : '';
+  const jsonType = jsonTypeRaw || undefined;
+  const effectiveType = jsonType ?? eventName;
+  if (jsonType === 'error' || jsonType === 'response.failed' || eventName === 'response.failed') {
+    const fallback =
+      extractSseErrorMessage(parsedObj) ??
+      `上游返回错误事件：${effectiveType ?? 'error'}`;
+    const upstream = upstreamSseErrorFromParsed(parsedObj, fallback);
+    throwSseUpstreamError(upstream, fallback);
+  }
+
+  const usageValue = parsedObj.usage;
+  if (usageValue && typeof usageValue === 'object' && !Array.isArray(usageValue)) {
+    const nextUsage = extractLlmUsage(parsedObj);
+    if (nextUsage) state.usage = nextUsage;
+  }
+
+  const choices = parsedObj.choices;
+  if (Array.isArray(choices) && choices.length > 0) {
+    const first = asRecord(choices[0]);
+    if (first) {
+      const delta = first.delta;
+      const deltaObj = asRecord(delta);
+      if (deltaObj) {
+        if (deltaObj.content !== undefined) {
+          state.text += extractTextFromContentField(deltaObj.content);
+        }
+      } else if (delta === undefined || delta === null) {
+        const message = asRecord(first.message);
+        if (message && message.content !== undefined) {
+          state.text += extractTextFromContentField(message.content);
+        }
+      }
+      if (
+        typeof first.finish_reason === 'string' &&
+        first.finish_reason.trim() !== ''
+      ) {
+        state.sawFinishReason = true;
+      }
+    }
+  }
+
+  if (
+    effectiveType === 'response.output_text.delta' &&
+    typeof parsedObj.delta === 'string'
+  ) {
+    state.text += parsedObj.delta;
+  }
+
+  const isCompletedType =
+    jsonType === 'response.completed' || jsonType === 'response.incomplete';
+  const isCompletedEvent =
+    eventName === 'response.completed' || eventName === 'response.incomplete';
+  if (isCompletedType || isCompletedEvent) {
+    state.sawResponseCompleted = true;
+    const responseObj = asRecord(parsedObj.response);
+    if (responseObj) {
+      const responseUsage = responseObj.usage;
+      if (
+        responseUsage &&
+        typeof responseUsage === 'object' &&
+        !Array.isArray(responseUsage)
+      ) {
+        const nextUsage = extractLlmUsage(responseObj);
+        if (nextUsage) state.usage = nextUsage;
+      }
+      if (state.text.trim() === '') {
+        const fallback = tryExtractLlmResponseText(responseObj);
+        if (fallback !== undefined) state.text += fallback;
+      }
+    }
+    if (state.text.trim() === '') {
+      const fallback = tryExtractLlmResponseText(parsedObj);
+      if (fallback !== undefined) state.text += fallback;
+    }
+    return true;
+  }
+
+  return false;
+}
+
+function extractLlmTextAndUsageSse(
+  responseBody: string,
+): { text: string; usage?: LlmUsage } {
+  const normalized = normalizeSseNewlines(stripLeadingBom(responseBody));
+  const state = createSseParseState();
+  let currentEvent: string | undefined;
+  let currentData: string[] = [];
+  let stopped = false;
+
+  for (const line of splitLogicalLines(normalized)) {
+    if (line === '') {
+      if (currentEvent !== undefined || currentData.length > 0) {
+        const eventName = currentEvent;
+        const data = currentData.join('\n');
+        currentEvent = undefined;
+        currentData = [];
+        if (handleSseEvent(eventName, data, state)) {
+          stopped = true;
+          break;
+        }
+      }
+      continue;
+    }
+    if (line.startsWith(':')) continue;
+    const [field, value] = parseSseFieldLine(line);
+    if (field === 'data') {
+      currentData.push(value);
+    } else if (field === 'event') {
+      const trimmed = value.trim();
+      currentEvent = trimmed === '' ? undefined : trimmed;
+    }
+  }
+
+  if (!stopped && (currentEvent !== undefined || currentData.length > 0)) {
+    // EOF 处未以空行结束的事件属于不完整分帧：不写入文本、usage 或完成标志，
+    // 但仍上报其中明确携带的上游错误（与 Rust protocol.rs 一致）。
+    handleSseEvent(currentEvent, currentData.join('\n'), createSseParseState());
+  }
+
+  if (!state.sawDone && !state.sawFinishReason && !state.sawResponseCompleted) {
+    throw new LlmRequestError(
+      502,
+      'INVALID_RESPONSE',
+      '流式响应在收到结束标记前中断，输出可能被截断',
+    );
+  }
+  if (state.text.trim() === '') {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '无法从模型响应中解析文本内容');
+  }
+  return {
+    text: state.text,
+    ...(state.usage ? { usage: state.usage } : {}),
+  };
+}
+
+interface ParsedLlmResponseBody {
+  text: string;
+  usage?: LlmUsage;
+  raw?: unknown;
+}
+
+function extractLlmTextAndUsageFromResponse(
+  responseBody: string,
+  contentType: string | undefined,
+  allowSseSniff: boolean,
+): ParsedLlmResponseBody {
+  const withoutBom = stripLeadingBom(responseBody);
+  const trimmedStart = withoutBom.trimStart();
+  const startsWithJsonObject = trimmedStart.startsWith('{');
+  const soundsSse =
+    isSseContentType(contentType) || (allowSseSniff && sniffSseBody(responseBody));
+  if (!startsWithJsonObject && soundsSse) {
+    return extractLlmTextAndUsageSse(responseBody);
+  }
+
+  let data: unknown;
+  try {
+    data = JSON.parse(withoutBom.trim());
+  } catch {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '上游返回的响应不是合法 JSON');
+  }
+  if (!data || typeof data !== 'object' || Array.isArray(data)) {
+    throw new LlmRequestError(502, 'INVALID_RESPONSE', '模型返回了非 JSON 对象响应');
+  }
+  const text = extractLlmResponseText(data);
+  const usage = extractLlmUsage(data);
+  return {
+    text,
+    ...(usage ? { usage } : {}),
+    raw: data,
+  };
+}
+
+const UTF8_BOM = [0xef, 0xbb, 0xbf] as const;
+
+function isAsciiWhitespaceByte(byte: number): boolean {
+  return (
+    byte === 0x20 ||
+    byte === 0x09 ||
+    byte === 0x0a ||
+    byte === 0x0d ||
+    byte === 0x0c
+  );
+}
+
+/**
+ * 按顺序扫描尚未拼接的原始字节片段；返回 `null` 表示当前字节不足
+ * （例如 BOM 被拆开或仅有空白），需要继续等待。
+ */
+function bodyStartsLikeSse(
+  priorChunks: readonly Uint8Array[],
+  nextChunk: Uint8Array,
+): boolean | null {
+  const head: number[] = [];
+  let bodyByteIndexAfterHead = 0;
+  const allChunks = [...priorChunks, nextChunk];
+
+  for (const chunk of allChunks) {
+    for (let i = 0; i < chunk.length; i += 1) {
+      const byte = chunk[i];
+      if (head.length < UTF8_BOM.length) {
+        head.push(byte);
+        continue;
+      }
+      if (bodyByteIndexAfterHead === 0) {
+        const hasBom = UTF8_BOM.every((b, idx) => head[idx] === b);
+        if (!hasBom) {
+          for (const headByte of head) {
+            if (!isAsciiWhitespaceByte(headByte)) {
+              return headByte !== 0x7b && headByte !== 0x5b;
+            }
+          }
+        }
+      }
+      bodyByteIndexAfterHead += 1;
+      if (!isAsciiWhitespaceByte(byte)) {
+        return byte !== 0x7b && byte !== 0x5b;
+      }
+    }
+  }
+
+  if (head.length < UTF8_BOM.length) {
+    const matchesBomPrefix = head.every((b, idx) => b === UTF8_BOM[idx]);
+    if (matchesBomPrefix) return null;
+    for (const headByte of head) {
+      if (!isAsciiWhitespaceByte(headByte)) {
+        return headByte !== 0x7b && headByte !== 0x5b;
+      }
+    }
+    return null;
+  }
+
+  if (bodyByteIndexAfterHead === 0) {
+    const hasBom = UTF8_BOM.every((b, idx) => head[idx] === b);
+    if (!hasBom) {
+      for (const headByte of head) {
+        if (!isAsciiWhitespaceByte(headByte)) {
+          return headByte !== 0x7b && headByte !== 0x5b;
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export type SseTerminalFeedResult =
+  | { status: 'continue' }
+  | { status: 'terminal'; end: number }
+  | { status: 'exceeded' };
+
+/**
+ * 流式读取原始字节时的确定性终态检测器：仅观察以真实空行完整分帧的事件，
+ * 直接在 UTF-8 原始字节上按剩余预算上限判定 BOM、跨块 CRLF 与终态空行偏移，
+ * 不会因 finish_reason 提前停止（与 Rust SseTerminalDetector 对齐）。
+ */
+export class SseTerminalStreamDetector {
+  private lineChunks: Uint8Array[] = [];
+  private lineByteLength = 0;
+  private dataLines: string[] = [];
+  private eventName: string | undefined;
+  private afterCr = false;
+  private pendingTerminalCr = false;
+  private bomPending: number[] = [];
+  private bomDone = false;
+  private totalScannedBytes = 0;
+  private readonly lineDecoder = new TextDecoder();
+
+  get scannedBytes(): number {
+    return this.totalScannedBytes;
+  }
+
+  get bufferedLineBytes(): number {
+    return this.lineByteLength;
+  }
+
+  /**
+   * 喂入任意边界的原始字节并受 `remainingBudgetBytes` 严格约束：
+   * 超过预算的字节不会进入行缓冲或解码（仅在终态 CR 恰好落于预算末字节时探测 1 字节是否为 LF）。
+   */
+  feed(
+    bytes: Uint8Array,
+    remainingBudgetBytes = Number.POSITIVE_INFINITY,
+  ): SseTerminalFeedResult {
+    const budgetLimit = Number.isFinite(remainingBudgetBytes)
+      ? Math.max(0, Math.floor(remainingBudgetBytes))
+      : bytes.length;
+
+    if (this.pendingTerminalCr) {
+      if (bytes.length === 0) return { status: 'continue' };
+      this.pendingTerminalCr = false;
+      this.afterCr = false;
+      this.totalScannedBytes += 1;
+      // 上一块恰好在终态空行的 `\r` 处结束：只有看到下一字节才能区分 CRLF
+      // （紧随 `\n`，纳入该字节）与独立 CR（非 `\n`，不吞入下一帧任何字节）。
+      if (bytes[0] === 0x0a) {
+        return budgetLimit < 1
+          ? { status: 'exceeded' }
+          : { status: 'terminal', end: 1 };
+      }
+      return { status: 'terminal', end: 0 };
+    }
+
+    const scanLimit = Math.min(bytes.length, budgetLimit);
+    let start = 0;
+    if (!this.bomDone) {
+      const pendingBefore = this.bomPending.length;
+      let index = 0;
+      while (index < scanLimit) {
+        this.bomPending.push(bytes[index]);
+        this.totalScannedBytes += 1;
+        index += 1;
+        const matchesBomPrefix = this.bomPending.every(
+          (b, idx) => b === UTF8_BOM[idx],
+        );
+        if (!matchesBomPrefix) {
+          this.bomDone = true;
+          const pending = this.bomPending;
+          this.bomPending = [];
+          for (
+            let pendingIndex = 0;
+            pendingIndex < pending.length;
+            pendingIndex += 1
+          ) {
+            const pendingByte = pending[pendingIndex];
+            if (pendingByte === 0x0d) {
+              this.afterCr = true;
+              if (this.finishCurrentLine()) {
+                const currentIndex = Math.max(0, pendingIndex - pendingBefore);
+                const nextIndex = Math.min(currentIndex, index - 1) + 1;
+                return this.finishTerminalCr(bytes, nextIndex, scanLimit);
+              }
+            } else if (pendingByte === 0x0a) {
+              if (this.afterCr) {
+                this.afterCr = false;
+              } else if (this.finishCurrentLine()) {
+                const currentIndex = Math.max(0, pendingIndex - pendingBefore);
+                const nextIndex = Math.min(currentIndex, index - 1) + 1;
+                return { status: 'terminal', end: nextIndex };
+              }
+            } else {
+              this.afterCr = false;
+              this.appendLineChunk(Uint8Array.of(pendingByte));
+            }
+          }
+          break;
+        }
+        if (this.bomPending.length === UTF8_BOM.length) {
+          this.bomDone = true;
+          this.bomPending = [];
+          break;
+        }
+      }
+      if (!this.bomDone) {
+        return bytes.length > scanLimit
+          ? { status: 'exceeded' }
+          : { status: 'continue' };
+      }
+      start = index;
+    }
+
+    let lineStart = start;
+    for (let index = start; index < scanLimit; index += 1) {
+      const byte = bytes[index];
+      this.totalScannedBytes += 1;
+      if (byte === 0x0d) {
+        const segment = bytes.subarray(lineStart, index);
+        lineStart = index + 1;
+        this.afterCr = true;
+        if (this.finishCurrentLine(segment)) {
+          return this.finishTerminalCr(bytes, index + 1, scanLimit);
+        }
+      } else if (byte === 0x0a) {
+        if (this.afterCr) {
+          this.afterCr = false;
+          lineStart = index + 1;
+        } else {
+          const segment = bytes.subarray(lineStart, index);
+          lineStart = index + 1;
+          if (this.finishCurrentLine(segment)) {
+            return { status: 'terminal', end: index + 1 };
+          }
+        }
+      } else {
+        this.afterCr = false;
+      }
+    }
+
+    if (bytes.length > scanLimit) {
+      return { status: 'exceeded' };
+    }
+    if (lineStart < scanLimit) {
+      this.appendLineChunk(bytes.slice(lineStart, scanLimit));
+    }
+    return { status: 'continue' };
+  }
+
+  private finishTerminalCr(
+    bytes: Uint8Array,
+    nextIndex: number,
+    scanLimit: number,
+  ): SseTerminalFeedResult {
+    if (nextIndex < scanLimit) {
+      this.afterCr = false;
+      return {
+        status: 'terminal',
+        end: bytes[nextIndex] === 0x0a ? nextIndex + 1 : nextIndex,
+      };
+    }
+    if (scanLimit < bytes.length) {
+      // 终态 CR 恰好落在预算末字节且同分片还有后续字节：仅做 1 字节边界探测以区分 CRLF 与独立 CR。
+      this.totalScannedBytes += 1;
+      this.afterCr = false;
+      return bytes[nextIndex] === 0x0a
+        ? { status: 'exceeded' }
+        : { status: 'terminal', end: nextIndex };
+    }
+    // 块在终态空行末尾 `\r` 处结束时等待下一字节或 EOF，确保原始字节
+    // 与未拆块完全一致；若连接保持打开且无后续字节，独立 CR 会等至 EOF。
+    this.pendingTerminalCr = true;
+    return { status: 'continue' };
+  }
+
+  private appendLineChunk(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    this.lineChunks.push(chunk);
+    this.lineByteLength += chunk.byteLength;
+  }
+
+  private finishCurrentLine(segment?: Uint8Array): boolean {
+    const segLen = segment?.byteLength ?? 0;
+    let rawLine: string;
+    if (this.lineChunks.length === 0) {
+      rawLine = segLen === 0 ? '' : this.lineDecoder.decode(segment);
+    } else {
+      const combined = new Uint8Array(this.lineByteLength + segLen);
+      let offset = 0;
+      for (const chunk of this.lineChunks) {
+        combined.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      if (segment && segLen > 0) {
+        combined.set(segment, offset);
+      }
+      this.lineChunks = [];
+      this.lineByteLength = 0;
+      rawLine = this.lineDecoder.decode(combined);
+    }
+    if (rawLine === '') return this.dispatchEvent();
+    if (rawLine.startsWith(':')) return false;
+    const [field, value] = parseSseFieldLine(rawLine);
+    if (field === 'event') {
+      const trimmed = value.trim();
+      this.eventName = trimmed === '' ? undefined : trimmed;
+    } else if (field === 'data') {
+      this.dataLines.push(value);
+    }
+    return false;
+  }
+
+  private dispatchEvent(): boolean {
+    const eventName = this.eventName?.trim() || undefined;
+    this.eventName = undefined;
+    const dataLines = this.dataLines;
+    this.dataLines = [];
+
+    if (eventName === 'error' || eventName === 'response.failed') return true;
+    if (dataLines.length === 0) return false;
+    const dataTrimmed = dataLines.join('\n').trim();
+    if (dataTrimmed === '') return false;
+    if (dataTrimmed === '[DONE]') return true;
+
+    const parsedResult = parseSseJsonData(dataTrimmed);
+    if (!parsedResult.ok) return false;
+    const obj = asRecord(parsedResult.value);
+    if (!obj) return false;
+    if (obj.error !== undefined && obj.error !== null) return true;
+
+    const jsonType = typeof obj.type === 'string' ? obj.type.trim() : '';
+    return (
+      jsonType === 'error' ||
+      jsonType === 'response.failed' ||
+      jsonType === 'response.completed' ||
+      jsonType === 'response.incomplete' ||
+      eventName === 'response.failed' ||
+      eventName === 'response.completed' ||
+      eventName === 'response.incomplete'
+    );
+  }
+}
+
+function readChunkWithAbort(
+  reader: ReadableStreamDefaultReader<Uint8Array>,
+  signal: AbortSignal | undefined,
+  onAbort: () => void,
+): Promise<ReadableStreamReadResult<Uint8Array>> {
+  if (!signal) return Promise.resolve(reader.read());
+  if (signal.aborted) {
+    onAbort();
+    return Promise.reject(new LlmRequestError(0, 'ABORTED', '请求已取消'));
+  }
+  return new Promise<ReadableStreamReadResult<Uint8Array>>((resolve, reject) => {
+    let settled = false;
+    const cleanup = () => signal.removeEventListener('abort', onAbortListener);
+    const onAbortListener = () => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      onAbort();
+      reject(new LlmRequestError(0, 'ABORTED', '请求已取消'));
+    };
+    signal.addEventListener('abort', onAbortListener, { once: true });
+    Promise.resolve(reader.read()).then(
+      (result) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        resolve(result);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        cleanup();
+        reject(error);
+      },
+    );
+  });
+}
+
+function parsePositiveContentLength(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+}
+
+function payloadTooLargeError(): LlmRequestError {
+  return new LlmRequestError(413, 'PAYLOAD_TOO_LARGE', '上游响应体超出大小限制');
+}
+
+async function readStreamingResponseText(
+  response: Response,
+  signal?: AbortSignal,
+): Promise<string> {
+  const body = response.body;
+  const declaredLength = parsePositiveContentLength(
+    response.headers.get('content-length'),
+  );
+  if (
+    declaredLength !== undefined &&
+    declaredLength > MAX_STREAMING_RESPONSE_BYTES
+  ) {
+    try {
+      const cancelResult = body?.cancel();
+      if (cancelResult) void Promise.resolve(cancelResult).catch(() => {});
+    } catch {
+      // 忽略取消阶段异常，确保始终抛出 413。
+    }
+    throw payloadTooLargeError();
+  }
+  if (!body || typeof body.getReader !== 'function') {
+    return response.text();
+  }
+
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  const encoder = new TextEncoder();
+  const responseIsSse = isSseContentType(response.headers.get('content-type'));
+  let detector: SseTerminalStreamDetector | undefined = responseIsSse
+    ? new SseTerminalStreamDetector()
+    : undefined;
+  let sseUndecided = !responseIsSse;
+  const undecidedChunks: Uint8Array[] = [];
+  let accumulated = '';
+  let totalBytes = 0;
+  let cancelRequested = false;
+  const cancelReader = () => {
+    if (cancelRequested) return;
+    cancelRequested = true;
+    try {
+      void Promise.resolve(reader.cancel()).catch(() => {});
+    } catch {
+      // 忽略取消阶段异常，避免掩盖原始流读取结果或错误。
+    }
+  };
+
+  try {
+    if (signal?.aborted) {
+      cancelReader();
+      throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+    }
+    for (;;) {
+      const result = await readChunkWithAbort(reader, signal, cancelReader);
+      if (result.done) break;
+      const value = result.value as unknown;
+      const chunkBytes =
+        value instanceof Uint8Array
+          ? value
+          : typeof value === 'string'
+            ? encoder.encode(value)
+            : new Uint8Array(0);
+
+      const remainingBudget = MAX_STREAMING_RESPONSE_BYTES - totalBytes;
+      let terminalEnd = -1;
+      if (detector) {
+        const feedResult = detector.feed(chunkBytes, remainingBudget);
+        if (feedResult.status === 'exceeded') {
+          cancelReader();
+          throw payloadTooLargeError();
+        }
+        if (feedResult.status === 'terminal') {
+          terminalEnd = feedResult.end;
+        }
+      } else if (sseUndecided) {
+        const decisionSlice =
+          chunkBytes.byteLength > remainingBudget
+            ? chunkBytes.subarray(0, Math.max(0, remainingBudget))
+            : chunkBytes;
+        const decision = bodyStartsLikeSse(undecidedChunks, decisionSlice);
+        if (decision === true) {
+          sseUndecided = false;
+          detector = new SseTerminalStreamDetector();
+          for (const prior of undecidedChunks) {
+            const priorResult = detector.feed(prior);
+            if (prior.byteLength > 0) {
+              accumulated += decoder.decode(prior, { stream: true });
+            }
+            if (priorResult.status === 'terminal') {
+              // 仅含 BOM 与空白的前导分片不会触发终态；此处作为防御分支。
+              cancelReader();
+              accumulated += decoder.decode();
+              if (signal?.aborted) {
+                throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+              }
+              return accumulated;
+            }
+          }
+          undecidedChunks.length = 0;
+          const feedResult = detector.feed(chunkBytes, remainingBudget);
+          if (feedResult.status === 'exceeded') {
+            cancelReader();
+            throw payloadTooLargeError();
+          }
+          if (feedResult.status === 'terminal') {
+            terminalEnd = feedResult.end;
+          }
+        } else if (decision === false) {
+          sseUndecided = false;
+          for (const prior of undecidedChunks) {
+            if (prior.byteLength > 0) {
+              accumulated += decoder.decode(prior, { stream: true });
+            }
+          }
+          undecidedChunks.length = 0;
+        } else {
+          if (totalBytes + chunkBytes.byteLength > MAX_STREAMING_RESPONSE_BYTES) {
+            cancelReader();
+            throw payloadTooLargeError();
+          }
+          totalBytes += chunkBytes.byteLength;
+          if (chunkBytes.byteLength > 0) {
+            undecidedChunks.push(chunkBytes);
+          }
+          continue;
+        }
+      }
+
+      const retained =
+        terminalEnd >= 0 && terminalEnd < chunkBytes.byteLength
+          ? chunkBytes.subarray(0, terminalEnd)
+          : chunkBytes;
+      if (totalBytes + retained.byteLength > MAX_STREAMING_RESPONSE_BYTES) {
+        cancelReader();
+        throw payloadTooLargeError();
+      }
+      totalBytes += retained.byteLength;
+      if (retained.byteLength > 0) {
+        accumulated += decoder.decode(retained, { stream: true });
+      }
+      if (terminalEnd >= 0) {
+        cancelReader();
+        break;
+      }
+    }
+    if (undecidedChunks.length > 0) {
+      for (const prior of undecidedChunks) {
+        if (prior.byteLength > 0) {
+          accumulated += decoder.decode(prior, { stream: true });
+        }
+      }
+      undecidedChunks.length = 0;
+    }
+    accumulated += decoder.decode();
+    if (signal?.aborted) {
+      cancelReader();
+      throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+    }
+    return accumulated;
+  } catch (error) {
+    cancelReader();
+    if (error instanceof LlmRequestError) throw error;
+    if (isAbortError(error) || signal?.aborted) {
+      throw new LlmRequestError(0, 'ABORTED', '请求已取消');
+    }
+    const detail = error instanceof Error ? error.message : '读取响应内容失败';
+    throw new LlmRequestError(0, 'NETWORK_ERROR', `读取上游响应失败：${detail}`);
+  }
 }
 
 function isAbortError(error: unknown): boolean {
@@ -893,6 +2135,7 @@ export async function completeLlmText(
 
   const effectiveMaxTokens =
     options.maxTokens ?? (config.maxTokens > 0 ? config.maxTokens : undefined);
+  const streamKeepAlive = config.streamKeepAlive === true;
 
   const payload = buildLlmPayload(targetUrl, messages, {
     model,
@@ -900,6 +2143,7 @@ export async function completeLlmText(
     maxTokens: effectiveMaxTokens,
     sendSystemPrompt: config.sendSystemPrompt,
     lowLatencyMode: config.lowLatencyMode === true,
+    streamKeepAlive,
   });
 
   const startedAt = Date.now();
@@ -956,7 +2200,7 @@ export async function completeLlmText(
     let response: Response;
     const headers: Record<string, string> = {
       'Content-Type': 'application/json',
-      Accept: 'application/json',
+      Accept: payload.stream === true ? 'text/event-stream, application/json' : 'application/json',
     };
     const apiKey = config.apiKey.trim();
     if (apiKey) {
@@ -984,10 +2228,18 @@ export async function completeLlmText(
 
     // 读响应体阶段同样可能因用户点「停止」而触发 AbortError：
     // 必须与 fetch 阶段一致映射为 ABORTED，避免误报「审阅出错」。
+    const browserContentType = response.headers.get('content-type') ?? '';
+    const shouldReadStream =
+      response.ok &&
+      typeof response.body?.getReader === 'function' &&
+      (isSseContentType(browserContentType) || streamKeepAlive);
     let responseText: string;
     try {
-      responseText = await response.text();
+      responseText = shouldReadStream
+        ? await readStreamingResponseText(response, options.signal)
+        : await response.text();
     } catch (error) {
+      if (error instanceof LlmRequestError) throw error;
       if (isAbortError(error) || options.signal?.aborted) {
         throw new LlmRequestError(0, 'ABORTED', '请求已取消');
       }
@@ -1036,20 +2288,17 @@ export async function completeLlmText(
     throw new LlmRequestError(response.status, code, msg, retryAfterMs);
   }
 
-  let data: unknown;
-  try {
-    data = JSON.parse(responseText);
-  } catch {
-    throw new LlmRequestError(502, 'INVALID_RESPONSE', '上游返回的响应不是合法 JSON');
-  }
-
-  const text = extractLlmResponseText(data);
-  const usage = extractLlmUsage(data);
+  const contentType = response.headers.get('content-type') ?? '';
+  const parsed = extractLlmTextAndUsageFromResponse(
+    responseText,
+    contentType,
+    streamKeepAlive,
+  );
   return {
-    text,
-    raw: data,
+    text: parsed.text,
+    ...(parsed.raw !== undefined ? { raw: parsed.raw } : {}),
     latencyMs: Date.now() - startedAt,
-    ...(usage ? { usage } : {}),
+    ...(parsed.usage ? { usage: parsed.usage } : {}),
   };
 }
 

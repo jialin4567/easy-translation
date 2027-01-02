@@ -1072,36 +1072,79 @@ fn describe_failure(error: &PgsEngineError) -> FailureInfo {
 
 fn summarize_engine_detail(detail: Option<&str>) -> Option<String> {
     let detail = detail?;
-    let missing_font_re =
-        Regex::new(r#"(?i)Missing the font:\s*"([^"\r\n]+)""#).expect("valid missing font regex");
-    if detail
-        .to_lowercase()
-        .contains("failed to parse the ass file")
-    {
+    summarize_engine_detail_text(detail).map(truncate_summary)
+}
+
+fn summarize_engine_detail_text(detail: &str) -> Option<String> {
+    let normalized = detail.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<&str> = normalized.lines().collect();
+    let diagnostics: Vec<String> = lines.iter().map(|line| diagnostic_body(line)).collect();
+    let has_phrase = |phrases: &[&str]| {
+        diagnostics
+            .iter()
+            .any(|line| phrases.iter().any(|phrase| line.contains(phrase)))
+    };
+
+    if has_phrase(&["failed to parse the ass file"]) {
         return Some("ASS 样式解析失败".to_string());
     }
 
-    let mut fonts: Vec<String> = Vec::new();
-    for captures in missing_font_re.captures_iter(detail) {
-        let name = captures
-            .get(1)
-            .map(|item| item.as_str().trim().to_string())
-            .unwrap_or_default();
-        if !name.is_empty() && !fonts.contains(&name) {
-            fonts.push(name);
+    let has_legacy_missing_font = diagnostics
+        .iter()
+        .any(|line| line.contains("missing the font"));
+    let has_variant_missing_font = diagnostics
+        .iter()
+        .any(|line| is_variant_missing_font_line(line));
+    if has_legacy_missing_font || has_variant_missing_font {
+        let fonts = extract_missing_font_names(&normalized);
+        if has_variant_missing_font {
+            return Some(missing_font_summary(&fonts, true));
         }
-        if fonts.len() >= 3 {
-            break;
+        if !fonts.is_empty() {
+            return Some(missing_font_summary(&fonts, false));
         }
+        return Some(missing_font_summary(&fonts, true));
     }
-    if !fonts.is_empty() {
-        return Some(format!("缺失字体 {}", fonts.join("、")));
+
+    if has_phrase(&["no dialogue", "no events", "empty subtitle"]) {
+        return Some("ASS 中没有可渲染的对白事件，请检查 [Events] 区块与 Dialogue 行".to_string());
+    }
+    if has_phrase(&["invalid timestamp"]) {
+        return Some("ASS 时间戳无效，请检查 Dialogue 的 Start/End 时间格式".to_string());
+    }
+
+    let bad_resolution = has_phrase(&["invalid resolution", "unsupported resolution"]);
+    let bad_framerate = has_phrase(&[
+        "invalid framerate",
+        "unsupported framerate",
+        "invalid frame rate",
+        "unsupported frame rate",
+    ]);
+    if bad_resolution && bad_framerate {
+        return Some("不支持的分辨率或帧率，请重新选择受支持的输出参数后重试".to_string());
+    }
+    if bad_resolution {
+        return Some("不支持的分辨率，请重新选择受支持的输出分辨率后重试".to_string());
+    }
+    if bad_framerate {
+        return Some("不支持的帧率，请重新选择受支持的输出帧率后重试".to_string());
+    }
+
+    let permission_denied = has_phrase(&["permission denied", "access is denied"]);
+    let disk_full = has_phrase(&["no space left on device", "disk full"]);
+    if disk_full && permission_denied {
+        return Some("权限不足或磁盘空间不足，请检查目录权限并清理磁盘空间后重试".to_string());
+    }
+    if permission_denied {
+        return Some("权限不足，请检查输出目录与临时目录的读写权限后重试".to_string());
+    }
+    if disk_full {
+        return Some("磁盘空间不足，请清理磁盘空间后重试".to_string());
     }
 
     let noise = Regex::new(r"(?i)Missing dependency|Not found item in the ass file")
         .expect("valid noise regex");
-    let flattened = detail.replace("\r\n", "\n").replace('\r', "\n");
-    let meaningful: Vec<&str> = flattened
+    let meaningful: Vec<&str> = normalized
         .split('\n')
         .map(str::trim)
         .filter(|line| !line.is_empty())
@@ -1116,7 +1159,476 @@ fn summarize_engine_detail(detail: Option<&str>) -> Option<String> {
         .find(|line| error_line_re.is_match(line))
         .copied()
         .or_else(|| meaningful.last().copied());
-    error_line.map(|line| line.chars().take(160).collect())
+    error_line.map(str::to_string)
+}
+
+fn is_variant_missing_font_line(diagnostic_lower: &str) -> bool {
+    diagnostic_lower.contains("failed to find font")
+        || diagnostic_lower.contains("cannot find font")
+        || diagnostic_lower.contains("can't find font")
+        || diagnostic_lower.contains("no font found")
+        || has_fontselect_failure_signal(diagnostic_lower)
+}
+
+fn has_fontselect_failure_signal(diagnostic_lower: &str) -> bool {
+    let success_re = Regex::new(
+        r"^\s*(?:using default font\s*:\s*)?\((?:[^()\r\n;]+|\([^()\r\n;]*\))*\)\s*->",
+    )
+    .expect("valid fontselect success regex");
+    let starts: Vec<usize> = diagnostic_lower
+        .match_indices("fontselect:")
+        .map(|(idx, _)| idx)
+        .collect();
+    if starts.is_empty() {
+        return false;
+    }
+    for (pos, &start) in starts.iter().enumerate() {
+        let end = starts
+            .get(pos + 1)
+            .copied()
+            .unwrap_or(diagnostic_lower.len());
+        let after_prefix = &diagnostic_lower[start + "fontselect:".len()..end];
+        if success_re.is_match(after_prefix) {
+            continue;
+        }
+        let body = after_prefix.split(';').next().unwrap_or(after_prefix);
+        if [
+            "failed to",
+            "cannot",
+            "can't",
+            "unable to",
+            "missing",
+            "error",
+            "not found",
+            "no font",
+            "no fallback",
+        ]
+        .iter()
+        .any(|signal| body.contains(signal))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn diagnostic_body(line: &str) -> String {
+    mask_diagnostic_noise(line).to_ascii_lowercase()
+}
+
+fn mask_span_with_spaces(bytes: &mut [u8], start: usize, end: usize) {
+    for byte in &mut bytes[start..end] {
+        *byte = b' ';
+    }
+}
+
+/// 遮罩引号内容、正常的 `fontselect: (...) -> ...` 记录与路径片段，同时严格保持与原文一致的字节偏移。
+fn mask_diagnostic_noise(line: &str) -> String {
+    let mut bytes = line.as_bytes().to_vec();
+    let chars: Vec<(usize, char)> = line.char_indices().collect();
+    let mut index = 0;
+    while index < chars.len() {
+        let (byte_start, ch) = chars[index];
+        let closing = match ch {
+            '"' => Some('"'),
+            '“' => Some('”'),
+            '‘' => Some('’'),
+            '\'' => {
+                let prev_alnum = index > 0 && chars[index - 1].1.is_alphanumeric();
+                let next_alnum = index + 1 < chars.len() && chars[index + 1].1.is_alphanumeric();
+                if prev_alnum && next_alnum {
+                    None
+                } else {
+                    Some('\'')
+                }
+            }
+            _ => None,
+        };
+        if let Some(close) = closing {
+            let mut j = index + 1;
+            while j < chars.len() && chars[j].1 != close {
+                j += 1;
+            }
+            let byte_end = if j < chars.len() {
+                if j + 1 < chars.len() {
+                    chars[j + 1].0
+                } else {
+                    line.len()
+                }
+            } else {
+                line.len()
+            };
+            mask_span_with_spaces(&mut bytes, byte_start, byte_end);
+            index = if j < chars.len() { j + 1 } else { chars.len() };
+        } else {
+            index += 1;
+        }
+    }
+
+    let fontselect_success_re = Regex::new(
+        r"(?i)\bfontselect\s*:\s*(?:using default font\s*:\s*)?\((?:[^()\r\n;]+|\([^()\r\n;]*\))*\)\s*->[^\r\n;]*",
+    )
+    .expect("valid fontselect success regex");
+    let step1 = std::str::from_utf8(&bytes)
+        .expect("valid utf8 after quote mask")
+        .to_string();
+    for m in fontselect_success_re.find_iter(&step1) {
+        mask_span_with_spaces(&mut bytes, m.start(), m.end());
+    }
+
+    // 对带路径的错误行，先按 `:\s+` 诊断分隔符定位段边界，遮罩路径部分后再做短语匹配。
+    let sep_re = Regex::new(r":\s+").expect("valid diagnostic separator regex");
+    let anchor_re = Regex::new(
+        r"(?i)(?:^|[\s(\[])(?P<path>(?:<[^>\s]+>|[A-Za-z]:|~|\.\.?)[\\/]|[\\/])",
+    )
+    .expect("valid path anchor regex");
+    let ext_end_re = Regex::new(r"(?i)\.(?:ttf|otf|ttc|ass|sup|mkv|mp4)\s*$")
+        .expect("valid extension end regex");
+    let ext_inline_re = Regex::new(r"(?i)\.(?:ttf|otf|ttc|ass|sup|mkv|mp4)\b")
+        .expect("valid inline extension regex");
+
+    let step2 = std::str::from_utf8(&bytes)
+        .expect("valid utf8 after fontselect mask")
+        .to_string();
+    let mut seg_ranges: Vec<(usize, usize, bool)> = Vec::new();
+    let mut cursor = 0;
+    for sep in sep_re.find_iter(&step2) {
+        seg_ranges.push((cursor, sep.start(), true));
+        cursor = sep.end();
+    }
+    seg_ranges.push((cursor, step2.len(), false));
+
+    for (seg_start, seg_end, has_colon_after) in seg_ranges {
+        let seg = &step2[seg_start..seg_end];
+        if let Some(caps) = anchor_re.captures(seg) {
+            if let Some(path_anchor) = caps.name("path") {
+                let abs_path_start = seg_start + path_anchor.start();
+                if has_colon_after {
+                    mask_span_with_spaces(&mut bytes, abs_path_start, seg_end);
+                } else {
+                    let tail = &step2[abs_path_start..seg_end];
+                    let end_offset = ext_inline_re
+                        .find(tail)
+                        .map(|m| m.end())
+                        .or_else(|| tail.find(';'))
+                        .unwrap_or(tail.len());
+                    mask_span_with_spaces(&mut bytes, abs_path_start, abs_path_start + end_offset);
+                }
+                continue;
+            }
+        }
+        if has_colon_after && ext_end_re.is_match(seg) {
+            mask_span_with_spaces(&mut bytes, seg_start, seg_end);
+        }
+    }
+
+    let step3 = std::str::from_utf8(&bytes)
+        .expect("valid utf8 after segment path mask")
+        .to_string();
+    let path_mask_re = Regex::new(
+        r#"(?i)\S*[\\/]\S*|\S*<[^>\s]+>\S*|\S+\.(?:ttf|otf|ttc|ass|sup|mkv|mp4)\b"#,
+    )
+    .expect("valid path mask regex");
+    for m in path_mask_re.find_iter(&step3) {
+        mask_span_with_spaces(&mut bytes, m.start(), m.end());
+    }
+
+    String::from_utf8(bytes).expect("valid utf8 masked diagnostic")
+}
+
+fn truncate_summary(summary: String) -> String {
+    const MAX_SUMMARY_CHARS: usize = 160;
+    if summary.chars().count() <= MAX_SUMMARY_CHARS {
+        summary
+    } else {
+        summary.chars().take(MAX_SUMMARY_CHARS).collect()
+    }
+}
+
+fn missing_font_summary(fonts: &[String], include_hint: bool) -> String {
+    let base = if fonts.is_empty() {
+        "缺失字体".to_string()
+    } else {
+        format!("缺失字体 {}", fonts.join("、"))
+    };
+    if include_hint {
+        format!("{base}，请在自定义字体目录中放入 ttf/otf/ttc 字体文件或设置 fallbackFont")
+    } else {
+        base
+    }
+}
+
+fn extract_missing_font_names(normalized: &str) -> Vec<String> {
+    let mut fonts: Vec<String> = Vec::new();
+    let legacy_marker_re = Regex::new(r"(?i)missing the font\b").expect("valid missing font regex");
+    let legacy_field_re =
+        Regex::new(r#"^\s*:\s*"([^"\r\n]+)""#).expect("valid missing font field regex");
+    let marker_re = Regex::new(
+        r"(?i)failed to find font|cannot find font|can't find font|no font found(?:\s+for)?",
+    )
+    .expect("valid font failure marker regex");
+    let fontselect_re = Regex::new(r"(?i)\bfontselect:").expect("valid fontselect regex");
+    let font_field_re = Regex::new(r"(?i)\bfont\s*[:=]").expect("valid font field regex");
+
+    for line in normalized.lines() {
+        let masked = mask_diagnostic_noise(line);
+        let diagnostic = masked.to_ascii_lowercase();
+        let legacy_line = diagnostic.contains("missing the font");
+        let marker_line = diagnostic.contains("failed to find font")
+            || diagnostic.contains("cannot find font")
+            || diagnostic.contains("can't find font")
+            || diagnostic.contains("no font found");
+        let fontselect_line = has_fontselect_failure_signal(&diagnostic);
+        if !(legacy_line || marker_line || fontselect_line) {
+            continue;
+        }
+
+        if legacy_line {
+            for marker in legacy_marker_re.find_iter(&masked) {
+                if let Some(captures) = legacy_field_re.captures(&line[marker.end()..]) {
+                    if let Some(name) = captures
+                        .get(1)
+                        .and_then(|item| clean_font_name(item.as_str()))
+                    {
+                        push_unique_font(&mut fonts, name);
+                    }
+                }
+                if fonts.len() >= 3 {
+                    return fonts;
+                }
+            }
+        }
+
+        if marker_line {
+            for marker in marker_re.find_iter(&masked) {
+                if let Some(name) = parse_font_field(&line[marker.end()..]) {
+                    push_unique_font(&mut fonts, name);
+                }
+                if fonts.len() >= 3 {
+                    return fonts;
+                }
+            }
+        }
+
+        if fontselect_line {
+            let select_matches: Vec<regex::Match<'_>> = fontselect_re.find_iter(&masked).collect();
+            for (pos, select) in select_matches.iter().enumerate() {
+                let next_end = select_matches
+                    .get(pos + 1)
+                    .map(|m| m.start())
+                    .unwrap_or(masked.len());
+                let segment_lower = masked[select.start()..next_end].to_ascii_lowercase();
+                if !has_fontselect_failure_signal(&segment_lower) {
+                    continue;
+                }
+                let masked_remainder = &masked[select.end()..next_end];
+                let field_offset = font_field_re
+                    .find(masked_remainder)
+                    .map(|field| select.end() + field.end())
+                    .unwrap_or(select.end());
+                if let Some(name) = parse_font_field(&line[field_offset..]) {
+                    push_unique_font(&mut fonts, name);
+                }
+                if fonts.len() >= 3 {
+                    return fonts;
+                }
+            }
+        }
+    }
+    fonts.truncate(3);
+    fonts
+}
+
+fn find_paren_field_end(after: &str) -> usize {
+    let mut depth = 0usize;
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return idx;
+                }
+                depth -= 1;
+            }
+            ',' if depth == 0 => return idx,
+            '\r' | '\n' => return idx,
+            _ => {}
+        }
+    }
+    after.len()
+}
+
+fn find_unquoted_field_end(rest: &str) -> usize {
+    let mut paren_depth = 0usize;
+    let mut bracket_depth = 0usize;
+    let mut brace_depth = 0usize;
+    for (idx, ch) in rest.char_indices() {
+        match ch {
+            '(' => paren_depth += 1,
+            ')' => {
+                if paren_depth == 0 {
+                    return idx;
+                }
+                paren_depth -= 1;
+            }
+            '[' => bracket_depth += 1,
+            ']' => {
+                if bracket_depth == 0 {
+                    return idx;
+                }
+                bracket_depth -= 1;
+            }
+            '{' => brace_depth += 1,
+            '}' => {
+                if brace_depth == 0 {
+                    return idx;
+                }
+                brace_depth -= 1;
+            }
+            ',' if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => return idx,
+            ';' | '"' | '\'' | '“' | '”' | '‘' | '’' | '\r' | '\n' => return idx,
+            _ => {}
+        }
+    }
+    rest.len()
+}
+
+fn parse_font_field(remainder: &str) -> Option<String> {
+    let rest = remainder
+        .trim_start()
+        .trim_start_matches([':', '='])
+        .trim_start();
+    let first = rest.chars().next()?;
+    let raw = match first {
+        '"' | '\'' => {
+            let after = &rest[first.len_utf8()..];
+            let end = after.find(first)?;
+            &after[..end]
+        }
+        '“' => {
+            let after = &rest[first.len_utf8()..];
+            let end = after.find('”').unwrap_or(after.len());
+            &after[..end]
+        }
+        '‘' => {
+            let after = &rest[first.len_utf8()..];
+            let end = after.find('’').unwrap_or(after.len());
+            &after[..end]
+        }
+        '(' => {
+            let after = &rest[1..];
+            let end = find_paren_field_end(after);
+            &after[..end]
+        }
+        _ => {
+            let end = find_unquoted_field_end(rest);
+            strip_font_field_suffix(&rest[..end])
+        }
+    };
+    clean_font_name(raw)
+}
+
+fn strip_font_field_suffix(text: &str) -> &str {
+    let suffix_re = Regex::new(r"(?i)\s+(?:in|from|at|for)\s+").expect("valid suffix regex");
+    if let Some(index) = suffix_re.find(text) {
+        return &text[..index.start()];
+    }
+    let trimmed = text.trim_end();
+    let trailing_re = Regex::new(r"(?i)\s+(?:in|from|at|for)$").expect("valid suffix regex");
+    if let Some(index) = trailing_re.find(trimmed) {
+        return &trimmed[..index.start()];
+    }
+    trimmed
+}
+
+fn push_unique_font(fonts: &mut Vec<String>, name: String) {
+    if fonts.len() < 3 && !name.is_empty() && !fonts.contains(&name) {
+        fonts.push(name);
+    }
+}
+
+fn is_path_or_placeholder_field(text: &str) -> bool {
+    let ext_re =
+        Regex::new(r"(?i)\.(?:ttf|otf|ttc|woff2?|ass|srt|sup|mkv|mp4)\b").expect("valid ext regex");
+    let drive_re = Regex::new(r"^[a-zA-Z]:[\\/]").expect("valid drive regex");
+    text.contains('/')
+        || text.contains('\\')
+        || text.contains('<')
+        || text.contains('>')
+        || text.contains("${")
+        || drive_re.is_match(text)
+        || ext_re.is_match(text)
+}
+
+fn clean_font_name(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .trim_matches(|ch: char| {
+            matches!(
+                ch,
+                '"' | '\'' | '`' | '“' | '”' | '‘' | '’' | '[' | ']' | '{' | '}'
+            )
+        })
+        .trim();
+    if trimmed.is_empty() || is_path_or_placeholder_field(trimmed) {
+        return None;
+    }
+    let cut = trimmed
+        .find(|ch: char| {
+            matches!(
+                ch,
+                ',' | ';' | '(' | ')' | '[' | ']' | '{' | '}' | '\r' | '\n'
+            )
+        })
+        .unwrap_or(trimmed.len());
+    let mut candidate = trimmed[..cut]
+        .trim()
+        .trim_matches(|ch: char| matches!(ch, '"' | '\'' | '`' | '“' | '”' | '‘' | '’'))
+        .trim();
+    if let Some(position) = candidate.find("->") {
+        candidate = candidate[..position].trim();
+    }
+    if candidate.is_empty() || is_path_or_placeholder_field(candidate) {
+        return None;
+    }
+    let lower = candidate.to_lowercase();
+    let rejected = lower.starts_with("failed")
+        || lower.starts_with("cannot")
+        || lower.starts_with("can't")
+        || lower.starts_with("unable")
+        || lower.starts_with("no ")
+        || lower.starts_with("missing")
+        || lower.starts_with("requested")
+        || lower.starts_with("any ")
+        || lower.starts_with("for ")
+        || lower.starts_with("in ")
+        || lower.starts_with("from ")
+        || lower.starts_with("the ")
+        || lower.starts_with("a ")
+        || lower.starts_with("an ")
+        || lower.starts_with("with ")
+        || lower.starts_with("using ")
+        || lower.starts_with("font ")
+        || matches!(
+            lower.as_str(),
+            "any"
+                | "font"
+                | "fallback"
+                | "the"
+                | "for"
+                | "in"
+                | "from"
+                | "no"
+                | "none"
+                | "null"
+                | "unknown"
+                | "placeholder"
+                | "error"
+        );
+    if rejected {
+        return None;
+    }
+    Some(candidate.to_string())
 }
 
 fn issue_to_usage(issue: &PgsFontIssue) -> AssFontUsage {
@@ -1857,6 +2369,191 @@ mod tests {
             Some("last meaningful hint")
         );
         assert_eq!(summarize_engine_detail(None), None);
+    }
+
+    #[test]
+    fn summarizes_missing_font_variants_with_guidance() {
+        let fontselect = summarize_engine_detail(Some(
+            "fontselect: failed to find any fallback for font: (微软雅黑, 400, 0)",
+        ))
+        .expect("fontselect summary");
+        assert!(fontselect.contains("缺失字体 微软雅黑"));
+        assert!(fontselect.contains("ttf/otf/ttc"));
+        assert!(fontselect.contains("fallbackFont"));
+
+        let failed = summarize_engine_detail(Some("failed to find font: \"Arial Black\""))
+            .expect("failed-to-find summary");
+        assert!(failed.contains("缺失字体 Arial Black"));
+        assert!(failed.contains("ttf/otf/ttc"));
+        assert!(failed.contains("fallbackFont"));
+
+        let cannot = summarize_engine_detail(Some("cannot find font '思源黑体 CN'"))
+            .expect("cannot-find summary");
+        assert!(cannot.contains("缺失字体 思源黑体 CN"));
+        assert!(cannot.contains("ttf/otf/ttc"));
+
+        let no_font = summarize_engine_detail(Some("No font found")).expect("no-font summary");
+        assert!(no_font.contains("缺失字体"));
+        assert!(no_font.contains("ttf/otf/ttc"));
+        assert!(no_font.contains("fallbackFont"));
+
+        // 旧版 `Missing the font:` 保持既有输出（既有断言依赖精确字符串）。
+        assert_eq!(
+            summarize_engine_detail(Some("Missing the font: \"Arial Narrow\"")).as_deref(),
+            Some("缺失字体 Arial Narrow")
+        );
+    }
+
+    #[test]
+    fn summarizes_font_extraction_excludes_paths_and_caps_length() {
+        let with_path = summarize_engine_detail(Some(
+            "cannot find font \"宋体\" in \"<workdir>/private.ttf\"",
+        ))
+        .expect("font summary with path");
+        assert!(with_path.contains("缺失字体 宋体"));
+        assert!(!with_path.contains("<workdir>"));
+        assert!(!with_path.contains("private.ttf"));
+
+        let quoted_note = summarize_engine_detail(Some(
+            "cannot find font \"宋体\"; source label \"cannot find font: 假字体\"",
+        ))
+        .expect("font summary ignores quoted note");
+        assert!(quoted_note.contains("缺失字体 宋体"));
+        assert!(!quoted_note.contains("假字体"));
+
+        let relative_path =
+            summarize_engine_detail(Some("cannot find font \"Cache (old)/private.ttf\""))
+                .expect("generic missing font summary for relative path");
+        assert!(relative_path.contains("缺失字体"));
+        assert!(relative_path.contains("ttf/otf/ttc"));
+        assert!(relative_path.contains("fallbackFont"));
+        assert!(!relative_path.contains("Cache"));
+        assert!(!relative_path.contains("private.ttf"));
+
+        let unicode_case_expansion = summarize_engine_detail(Some(
+            "fontselect: failed to find any fallback for font: (İ, 400, 0) 宋",
+        ))
+        .expect("unicode lowercase expansion should not panic");
+        assert!(unicode_case_expansion.contains("缺失字体 İ"));
+        assert!(!unicode_case_expansion.contains('宋'));
+
+        let long_name = "宋".repeat(161);
+        let long_summary =
+            summarize_engine_detail(Some(&format!("Missing the font: \"{long_name}\"")))
+                .expect("long legacy font summary");
+        assert!(long_summary.contains("缺失字体"));
+        assert!(long_summary.chars().count() <= 160);
+    }
+
+    #[test]
+    fn summarizes_ass_empty_events_and_timestamp_failures() {
+        let empty = "ASS 中没有可渲染的对白事件，请检查 [Events] 区块与 Dialogue 行";
+        assert_eq!(
+            summarize_engine_detail(Some("No dialogue events found")).as_deref(),
+            Some(empty)
+        );
+        assert_eq!(
+            summarize_engine_detail(Some("ERROR: no events in subtitle")).as_deref(),
+            Some(empty)
+        );
+        assert_eq!(
+            summarize_engine_detail(Some("empty subtitle file")).as_deref(),
+            Some(empty)
+        );
+        assert_eq!(
+            summarize_engine_detail(Some("Invalid timestamp at line 12")).as_deref(),
+            Some("ASS 时间戳无效，请检查 Dialogue 的 Start/End 时间格式")
+        );
+    }
+
+    #[test]
+    fn summarizes_unsupported_resolution_and_framerate() {
+        for detail in ["invalid resolution", "Unsupported resolution: 100x100"] {
+            let summary = summarize_engine_detail(Some(detail)).expect("resolution summary");
+            assert!(summary.contains("分辨率"));
+        }
+        for detail in ["invalid framerate", "UNSUPPORTED FRAMERATE: 100"] {
+            let summary = summarize_engine_detail(Some(detail)).expect("framerate summary");
+            assert!(summary.contains("帧率"));
+        }
+        let both = summarize_engine_detail(Some("unsupported resolution and invalid framerate"))
+            .expect("combined summary");
+        assert!(both.contains("分辨率"));
+        assert!(both.contains("帧率"));
+
+        let with_successful_fontselect = summarize_engine_detail(Some(
+            "fontselect: (宋体, 400, 0) -> Song.ttf, 0, Song\nERROR: unsupported resolution and invalid framerate",
+        ))
+        .expect("resolution and framerate after successful fontselect");
+        assert!(with_successful_fontselect.contains("分辨率"));
+        assert!(with_successful_fontselect.contains("帧率"));
+        assert!(!with_successful_fontselect.contains("缺失字体"));
+    }
+
+    #[test]
+    fn summarizes_permission_and_disk_full_failures() {
+        for detail in ["permission denied", "Access is denied"] {
+            let summary = summarize_engine_detail(Some(detail)).expect("permission summary");
+            assert!(summary.contains("权限"));
+        }
+        for detail in ["No space left on device", "disk full"] {
+            let summary = summarize_engine_detail(Some(detail)).expect("disk summary");
+            assert!(summary.contains("磁盘"));
+        }
+        let both = summarize_engine_detail(Some("permission denied: disk full"))
+            .expect("combined summary");
+        assert!(both.contains("权限"));
+        assert!(both.contains("磁盘"));
+
+        let with_successful_fontselect = summarize_engine_detail(Some(
+            "fontselect: (Arial, 400, 0) -> Arial.ttf, 0, Arial\nERROR: Permission denied",
+        ))
+        .expect("permission after successful fontselect");
+        assert!(with_successful_fontselect.contains("权限"));
+        assert!(!with_successful_fontselect.contains("缺失字体"));
+
+        let with_error_font_family = summarize_engine_detail(Some(
+            "fontselect: (Error Sans, 400, 0) -> ErrorSans.ttf, 0, Error Sans\nERROR: Permission denied",
+        ))
+        .expect("permission after fontselect with Error in family name");
+        assert!(with_error_font_family.contains("权限"));
+        assert!(!with_error_font_family.contains("缺失字体"));
+
+        let with_spaced_path = summarize_engine_detail(Some(
+            "<workdir>/episode no events here.ass: Permission denied",
+        ))
+        .expect("permission with spaced path containing no events");
+        assert!(with_spaced_path.contains("权限"));
+        assert!(!with_spaced_path.contains("对白事件"));
+    }
+
+    #[test]
+    fn new_failure_summaries_do_not_leak_redacted_temp_paths() {
+        let raw = "/tmp/subtitle-pipeline-pgs-4242/job-abc/EP01.ass: Permission denied";
+        let sanitized = crate::pgs::sanitize_detail(raw).expect("sanitized detail");
+        assert!(sanitized.contains("<workdir>/EP01.ass"));
+        let summary = summarize_engine_detail(Some(&sanitized)).expect("permission summary");
+        assert!(summary.contains("权限"));
+        assert!(!summary.contains("subtitle-pipeline-pgs"));
+        assert!(!summary.contains("<workdir>"));
+        assert!(!summary.contains("EP01.ass"));
+
+        let raw_disk =
+            "/tmp/subtitle-pipeline-pgs-4242/job-abc/out.sup: No space left on device";
+        let sanitized = crate::pgs::sanitize_detail(raw_disk).expect("sanitized detail");
+        let summary = summarize_engine_detail(Some(&sanitized)).expect("disk summary");
+        assert!(summary.contains("磁盘"));
+        assert!(!summary.contains("subtitle-pipeline-pgs"));
+        assert!(!summary.contains("<workdir>"));
+
+        let raw_font =
+            "/tmp/subtitle-pipeline-pgs-4242/job-abc/fonts: cannot find font \"宋体\"";
+        let sanitized = crate::pgs::sanitize_detail(raw_font).expect("sanitized detail");
+        let summary = summarize_engine_detail(Some(&sanitized)).expect("font summary");
+        assert!(summary.contains("缺失字体 宋体"));
+        assert!(summary.contains("ttf/otf/ttc"));
+        assert!(!summary.contains("subtitle-pipeline-pgs"));
+        assert!(!summary.contains("<workdir>"));
     }
 
     #[tokio::test]

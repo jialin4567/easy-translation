@@ -31,6 +31,7 @@ use super::types::{
 pub enum AiProtocolError {
     InvalidJson(String),
     InvalidResponseShape(String),
+    StreamError(String),
     MissingResponseText,
     InvalidReviewJson(String),
     ReviewTopLevelNotArray,
@@ -43,6 +44,7 @@ impl fmt::Display for AiProtocolError {
         match self {
             Self::InvalidJson(detail) => write!(f, "上游响应不是合法 JSON：{detail}"),
             Self::InvalidResponseShape(detail) => write!(f, "模型返回了非法响应结构：{detail}"),
+            Self::StreamError(detail) => write!(f, "上游流式响应错误：{detail}"),
             Self::MissingResponseText => write!(f, "无法从模型响应中解析文本内容"),
             Self::InvalidReviewJson(detail) => {
                 write!(f, "模型返回的 AI 审阅结果不是合法 JSON 数组：{detail}")
@@ -55,6 +57,45 @@ impl fmt::Display for AiProtocolError {
 }
 
 impl std::error::Error for AiProtocolError {}
+
+/// 上游 SSE 事件中携带的结构化错误字段（只保留明确字段，不猜测自由文本）。
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct UpstreamSseError {
+    pub status: Option<u16>,
+    pub code: Option<String>,
+    pub error_type: Option<String>,
+    pub message: Option<String>,
+}
+
+/// 响应提取失败：保留底层协议错误及可选的结构化上游错误信息。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LlmResponseExtractError {
+    pub protocol: AiProtocolError,
+    pub upstream: Option<UpstreamSseError>,
+}
+
+impl LlmResponseExtractError {
+    pub fn is_upstream_error(&self) -> bool {
+        self.upstream.is_some()
+    }
+}
+
+impl fmt::Display for LlmResponseExtractError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}", self.protocol)
+    }
+}
+
+impl std::error::Error for LlmResponseExtractError {}
+
+impl From<AiProtocolError> for LlmResponseExtractError {
+    fn from(protocol: AiProtocolError) -> Self {
+        Self {
+            protocol,
+            upstream: None,
+        }
+    }
+}
 
 impl From<TranslationParseError> for AiProtocolError {
     fn from(value: TranslationParseError) -> Self {
@@ -182,6 +223,9 @@ pub fn build_llm_payload(
         if low_latency && low_latency_strip_level == 0 {
             payload.insert("reasoning".to_string(), json!({ "effort": "low" }));
         }
+        if config.stream_keep_alive == Some(true) {
+            payload.insert("stream".to_string(), json!(true));
+        }
         return Value::Object(payload);
     }
 
@@ -194,7 +238,10 @@ pub fn build_llm_payload(
     let mut payload = Map::new();
     payload.insert("model".to_string(), json!(config.model));
     payload.insert("messages".to_string(), Value::Array(messages));
-    payload.insert("stream".to_string(), json!(false));
+    payload.insert(
+        "stream".to_string(),
+        json!(config.stream_keep_alive.unwrap_or(false)),
+    );
     if temperature.is_finite() {
         payload.insert("temperature".to_string(), json!(temperature));
     }
@@ -330,11 +377,14 @@ fn extract_usage(root: &Map<String, Value>) -> AiUsageSummary {
     }
 }
 
-/// 从上游响应 JSON 文本中提取纯文本内容与 usage 摘要。
-pub fn extract_llm_text_and_usage(
+fn extract_llm_text_and_usage_json(
     response_body: &str,
 ) -> Result<(String, AiUsageSummary), AiProtocolError> {
-    let parsed: Value = serde_json::from_str(response_body.trim())
+    let trimmed = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(response_body)
+        .trim();
+    let parsed: Value = serde_json::from_str(trimmed)
         .map_err(|err| AiProtocolError::InvalidJson(err.to_string()))?;
     let Some(root) = parsed.as_object() else {
         return Err(AiProtocolError::InvalidResponseShape(
@@ -344,6 +394,553 @@ pub fn extract_llm_text_and_usage(
     let text = extract_response_text(root).ok_or(AiProtocolError::MissingResponseText)?;
     let usage = extract_usage(root);
     Ok((text, usage))
+}
+
+/// 从上游响应 JSON 文本中提取纯文本内容与 usage 摘要。
+pub fn extract_llm_text_and_usage(
+    response_body: &str,
+) -> Result<(String, AiUsageSummary), AiProtocolError> {
+    extract_llm_text_and_usage_json(response_body)
+}
+
+fn is_sse_content_type(content_type: Option<&str>) -> bool {
+    content_type
+        .map(|value| value.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false)
+}
+
+fn parse_sse_field_line(line: &str) -> (&str, &str) {
+    match line.find(':') {
+        Some(index) => {
+            let field = &line[..index];
+            let raw_value = &line[index + 1..];
+            let value = raw_value.strip_prefix(' ').unwrap_or(raw_value);
+            (field, value)
+        }
+        None => (line, ""),
+    }
+}
+
+fn error_message_from_value(value: &Value) -> Option<String> {
+    match value {
+        Value::Null => None,
+        Value::String(text) => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        }
+        Value::Object(map) => {
+            for key in ["message", "detail", "error"] {
+                if let Some(found) = map.get(key).and_then(error_message_from_value) {
+                    return Some(found);
+                }
+            }
+            Some(value.to_string())
+        }
+        other => Some(other.to_string()),
+    }
+}
+
+fn extract_sse_error_message(obj: &Map<String, Value>) -> Option<String> {
+    for key in ["error", "message", "detail"] {
+        if let Some(found) = obj.get(key).and_then(error_message_from_value) {
+            return Some(found);
+        }
+    }
+    if let Some(response) = obj.get("response").and_then(Value::as_object) {
+        for key in ["error", "message", "detail"] {
+            if let Some(found) = response.get(key).and_then(error_message_from_value) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
+fn read_status_code(value: Option<&Value>) -> Option<u16> {
+    match value? {
+        Value::Number(number) => number
+            .as_u64()
+            .and_then(|raw| u16::try_from(raw).ok())
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|raw| raw.is_finite() && *raw >= 0.0 && raw.fract() == 0.0)
+                    .and_then(|raw| u16::try_from(raw as u64).ok())
+            }),
+        Value::String(text) => text.trim().parse::<u16>().ok(),
+        _ => None,
+    }
+}
+
+fn read_non_empty_string(value: Option<&Value>) -> Option<String> {
+    let text = value?.as_str()?.trim();
+    if text.is_empty() {
+        None
+    } else {
+        Some(text.to_string())
+    }
+}
+
+fn merge_upstream_error_fields(obj: &Map<String, Value>, info: &mut UpstreamSseError) {
+    if info.status.is_none() {
+        info.status = ["status", "status_code", "statusCode"]
+            .iter()
+            .find_map(|key| read_status_code(obj.get(*key)));
+    }
+    if info.code.is_none() {
+        info.code = ["code", "error_code"]
+            .iter()
+            .find_map(|key| read_non_empty_string(obj.get(*key)));
+    }
+    if info.error_type.is_none() {
+        info.error_type = ["type", "error_type"]
+            .iter()
+            .find_map(|key| read_non_empty_string(obj.get(*key)));
+    }
+    if info.message.is_none() {
+        info.message = ["message", "detail"]
+            .iter()
+            .find_map(|key| read_non_empty_string(obj.get(*key)));
+    }
+}
+
+fn extract_upstream_sse_error(value: &Value) -> UpstreamSseError {
+    let mut info = UpstreamSseError::default();
+    let Some(obj) = value.as_object() else {
+        return info;
+    };
+    if let Some(error_value) = obj.get("error").filter(|value| !value.is_null()) {
+        if let Some(error_obj) = error_value.as_object() {
+            merge_upstream_error_fields(error_obj, &mut info);
+        } else if info.message.is_none() {
+            info.message = read_non_empty_string(Some(error_value));
+        }
+    }
+    if let Some(response_obj) = obj.get("response").and_then(Value::as_object) {
+        if let Some(error_obj) = response_obj.get("error").and_then(Value::as_object) {
+            merge_upstream_error_fields(error_obj, &mut info);
+        }
+        if info.status.is_none() {
+            info.status = ["status", "status_code", "statusCode"]
+                .iter()
+                .find_map(|key| read_status_code(response_obj.get(*key)));
+        }
+        if info.code.is_none() {
+            info.code = ["code", "error_code"]
+                .iter()
+                .find_map(|key| read_non_empty_string(response_obj.get(*key)));
+        }
+    }
+    merge_upstream_error_fields(obj, &mut info);
+    info
+}
+
+fn upstream_error_from_parsed(
+    parsed: &Value,
+    fallback_message: Option<String>,
+) -> UpstreamSseError {
+    let mut info = extract_upstream_sse_error(parsed);
+    if info.message.is_none() {
+        info.message = fallback_message;
+    }
+    info
+}
+
+fn upstream_stream_error(message: String, upstream: UpstreamSseError) -> LlmResponseExtractError {
+    LlmResponseExtractError {
+        protocol: AiProtocolError::StreamError(message),
+        upstream: Some(upstream),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_sse_event(
+    event_name: Option<&str>,
+    data: &str,
+    text: &mut String,
+    usage: &mut Option<AiUsageSummary>,
+    saw_done: &mut bool,
+    saw_finish_reason: &mut bool,
+    saw_response_completed: &mut bool,
+) -> Result<bool, LlmResponseExtractError> {
+    let event_name = event_name.map(str::trim).filter(|name| !name.is_empty());
+    let data_trimmed = data.trim();
+
+    if matches!(event_name, Some("error") | Some("response.failed")) {
+        if data_trimmed.is_empty() {
+            return Err(upstream_stream_error(
+                format!(
+                    "上游返回了 SSE {} 事件",
+                    event_name.unwrap_or("error")
+                ),
+                UpstreamSseError::default(),
+            ));
+        }
+        if let Ok(parsed) = serde_json::from_str::<Value>(data_trimmed) {
+            let fallback = parsed
+                .as_object()
+                .and_then(extract_sse_error_message)
+                .unwrap_or_else(|| data_trimmed.to_string());
+            let upstream = upstream_error_from_parsed(&parsed, Some(fallback.clone()));
+            let message = upstream.message.clone().unwrap_or(fallback);
+            return Err(upstream_stream_error(message, upstream));
+        }
+        let message = data_trimmed.to_string();
+        let upstream = UpstreamSseError {
+            message: Some(message.clone()),
+            ..UpstreamSseError::default()
+        };
+        return Err(upstream_stream_error(message, upstream));
+    }
+
+    if data_trimmed.is_empty() {
+        return Ok(false);
+    }
+
+    if data_trimmed == "[DONE]" {
+        *saw_done = true;
+        return Ok(true);
+    }
+
+    let parsed: Value = serde_json::from_str(data).map_err(|err| {
+        AiProtocolError::InvalidJson(format!("SSE 事件数据不是合法 JSON：{err}"))
+    })?;
+    let Some(obj) = parsed.as_object() else {
+        return Err(AiProtocolError::InvalidResponseShape(
+            "SSE 事件数据不是 JSON 对象".to_string(),
+        )
+        .into());
+    };
+
+    if let Some(error_value) = obj.get("error").filter(|value| !value.is_null()) {
+        let message = error_message_from_value(error_value)
+            .unwrap_or_else(|| "上游返回了错误信息".to_string());
+        let upstream = upstream_error_from_parsed(&parsed, Some(message.clone()));
+        return Err(upstream_stream_error(message, upstream));
+    }
+
+    let json_type = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let effective_type = json_type.or(event_name);
+    if matches!(json_type, Some("error") | Some("response.failed"))
+        || event_name == Some("response.failed")
+    {
+        let message = extract_sse_error_message(obj)
+            .unwrap_or_else(|| format!("上游返回错误事件：{}", effective_type.unwrap_or("error")));
+        let upstream = upstream_error_from_parsed(&parsed, Some(message.clone()));
+        return Err(upstream_stream_error(message, upstream));
+    }
+
+    if let Some(usage_value) = obj.get("usage").filter(|value| !value.is_null()) {
+        if usage_value.is_object() {
+            *usage = Some(extract_usage(obj));
+        }
+    }
+
+    if let Some(choices) = obj.get("choices").and_then(Value::as_array) {
+        if let Some(first) = choices.first().and_then(Value::as_object) {
+            let delta = first.get("delta");
+            if let Some(delta_obj) = delta.and_then(Value::as_object) {
+                if let Some(content) = delta_obj.get("content") {
+                    text.push_str(&extract_text_from_content_field(content));
+                }
+            } else if delta.is_none() || delta.is_some_and(Value::is_null) {
+                if let Some(message) = first.get("message").and_then(Value::as_object) {
+                    if let Some(content) = message.get("content") {
+                        text.push_str(&extract_text_from_content_field(content));
+                    }
+                }
+            }
+            if let Some(reason) = first.get("finish_reason").and_then(Value::as_str) {
+                if !reason.trim().is_empty() {
+                    *saw_finish_reason = true;
+                }
+            }
+        }
+    }
+
+    if effective_type == Some("response.output_text.delta") {
+        if let Some(delta) = obj.get("delta").and_then(Value::as_str) {
+            text.push_str(delta);
+        }
+    }
+
+    if matches!(
+        json_type,
+        Some("response.completed") | Some("response.incomplete")
+    ) || matches!(
+        event_name,
+        Some("response.completed") | Some("response.incomplete")
+    ) {
+        *saw_response_completed = true;
+        if let Some(response_obj) = obj.get("response").and_then(Value::as_object) {
+            if let Some(usage_value) = response_obj.get("usage").filter(|value| !value.is_null()) {
+                if usage_value.is_object() {
+                    *usage = Some(extract_usage(response_obj));
+                }
+            }
+            if text.trim().is_empty() {
+                if let Some(fallback) = extract_response_text(response_obj) {
+                    text.push_str(&fallback);
+                }
+            }
+        }
+        if text.trim().is_empty() {
+            if let Some(fallback) = extract_response_text(obj) {
+                text.push_str(&fallback);
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+fn sniff_sse_body(response_body: &str) -> bool {
+    let body = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(response_body);
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+    for line in normalized.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, _) = parse_sse_field_line(line);
+        match field {
+            "data" | "event" => return true,
+            "id" | "retry" => continue,
+            _ => return false,
+        }
+    }
+    false
+}
+
+fn extract_llm_text_and_usage_sse_detailed(
+    response_body: &str,
+) -> Result<(String, AiUsageSummary), LlmResponseExtractError> {
+    let body = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(response_body);
+    let normalized = body.replace("\r\n", "\n").replace('\r', "\n");
+
+    let mut text = String::new();
+    let mut usage: Option<AiUsageSummary> = None;
+    let mut saw_done = false;
+    let mut saw_finish_reason = false;
+    let mut saw_response_completed = false;
+
+    let mut current_event: Option<String> = None;
+    let mut current_data: Vec<String> = Vec::new();
+    let mut stopped = false;
+
+    for line in normalized.lines() {
+        if line.is_empty() {
+            if current_event.is_some() || !current_data.is_empty() {
+                let event_name = current_event.take();
+                let data = current_data.join("\n");
+                current_data.clear();
+                if handle_sse_event(
+                    event_name.as_deref(),
+                    &data,
+                    &mut text,
+                    &mut usage,
+                    &mut saw_done,
+                    &mut saw_finish_reason,
+                    &mut saw_response_completed,
+                )? {
+                    stopped = true;
+                    break;
+                }
+            }
+            continue;
+        }
+        if line.starts_with(':') {
+            continue;
+        }
+        let (field, value) = parse_sse_field_line(line);
+        match field {
+            "data" => current_data.push(value.to_string()),
+            "event" => {
+                let trimmed = value.trim();
+                if trimmed.is_empty() {
+                    current_event = None;
+                } else {
+                    current_event = Some(trimmed.to_string());
+                }
+            }
+            "id" | "retry" => {}
+            _ => {}
+        }
+    }
+
+    if !stopped && (current_event.is_some() || !current_data.is_empty()) {
+        let event_name = current_event.take();
+        let data = current_data.join("\n");
+        // EOF 处未由空行结束的事件属于不完整分帧，不得写入文本、usage 或完成标志；
+        // 但仍上报其中明确携带的上游错误，便于按结构化字段分类。
+        let mut ignored_text = String::new();
+        let mut ignored_usage: Option<AiUsageSummary> = None;
+        let mut ignored_done = false;
+        let mut ignored_finish_reason = false;
+        let mut ignored_response_completed = false;
+        let _ = handle_sse_event(
+            event_name.as_deref(),
+            &data,
+            &mut ignored_text,
+            &mut ignored_usage,
+            &mut ignored_done,
+            &mut ignored_finish_reason,
+            &mut ignored_response_completed,
+        )?;
+    }
+
+    if !saw_done && !saw_finish_reason && !saw_response_completed {
+        return Err(AiProtocolError::StreamError(
+            "流式响应在收到结束标记前中断，输出可能被截断".to_string(),
+        )
+        .into());
+    }
+    if text.trim().is_empty() {
+        return Err(AiProtocolError::MissingResponseText.into());
+    }
+    let usage = usage.unwrap_or(AiUsageSummary {
+        request_count: 1,
+        ..AiUsageSummary::default()
+    });
+    Ok((text, usage))
+}
+
+/// 解析上游响应文本并保留结构化错误信息；按 `Content-Type` 或 SSE 嗅探决定走 SSE 或 JSON 提取。
+pub fn extract_llm_text_and_usage_from_response_detailed(
+    response_body: &str,
+    content_type: Option<&str>,
+    allow_sse_sniff: bool,
+) -> Result<(String, AiUsageSummary), LlmResponseExtractError> {
+    let without_bom = response_body
+        .strip_prefix('\u{feff}')
+        .unwrap_or(response_body);
+    let trimmed = without_bom.trim_start();
+    let starts_with_json_object = trimmed.starts_with('{');
+    let sounds_sse = is_sse_content_type(content_type)
+        || (allow_sse_sniff && sniff_sse_body(response_body));
+    if !starts_with_json_object && sounds_sse {
+        extract_llm_text_and_usage_sse_detailed(response_body)
+    } else {
+        extract_llm_text_and_usage_json(response_body).map_err(LlmResponseExtractError::from)
+    }
+}
+
+/// 解析上游响应文本；按 `Content-Type` 或 SSE 嗅探决定走 SSE 或 JSON 提取。
+pub fn extract_llm_text_and_usage_from_response(
+    response_body: &str,
+    content_type: Option<&str>,
+    allow_sse_sniff: bool,
+) -> Result<(String, AiUsageSummary), AiProtocolError> {
+    extract_llm_text_and_usage_from_response_detailed(
+        response_body,
+        content_type,
+        allow_sse_sniff,
+    )
+    .map_err(|error| error.protocol)
+}
+
+/// 将响应提取错误归类为稳定错误类别；仅依据结构化状态码 / 错误码，不猜测自由文本。
+pub fn classify_llm_extract_error(error: &LlmResponseExtractError) -> AiErrorClass {
+    let Some(upstream) = error.upstream.as_ref() else {
+        return AiErrorClass::ProtocolError;
+    };
+    let code = upstream
+        .code
+        .as_deref()
+        .map(|value| value.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+    let error_type = upstream
+        .error_type
+        .as_deref()
+        .map(|value| value.trim().to_ascii_uppercase())
+        .unwrap_or_default();
+
+    if matches!(upstream.status, Some(401) | Some(403))
+        || matches!(
+            code.as_str(),
+            "INVALID_API_KEY"
+                | "AUTHENTICATION_ERROR"
+                | "AUTH_ERROR"
+                | "UNAUTHORIZED"
+                | "FORBIDDEN"
+                | "INSUFFICIENT_QUOTA"
+        )
+        || matches!(
+            error_type.as_str(),
+            "AUTHENTICATION_ERROR"
+                | "INVALID_API_KEY"
+                | "PERMISSION_ERROR"
+                | "INSUFFICIENT_QUOTA"
+        )
+    {
+        return AiErrorClass::FatalAuthOrForbidden;
+    }
+    if upstream.status == Some(429)
+        || matches!(
+            code.as_str(),
+            "RATE_LIMIT"
+                | "RATE_LIMIT_EXCEEDED"
+                | "TOO_MANY_REQUESTS"
+                | "RESOURCE_EXHAUSTED"
+        )
+        || matches!(
+            error_type.as_str(),
+            "RATE_LIMIT_ERROR"
+                | "RATE_LIMIT_EXCEEDED"
+                | "TOO_MANY_REQUESTS"
+                | "RESOURCE_EXHAUSTED"
+        )
+    {
+        return AiErrorClass::TransientRateOr5xx;
+    }
+    if matches!(upstream.status, Some(408) | Some(504))
+        || matches!(
+            code.as_str(),
+            "GATEWAY_TIMEOUT" | "REQUEST_TIMEOUT" | "TIMEOUT"
+        )
+        || matches!(
+            error_type.as_str(),
+            "TIMEOUT_ERROR" | "GATEWAY_TIMEOUT_ERROR"
+        )
+    {
+        return AiErrorClass::GatewayTimeout504;
+    }
+    if upstream.status == Some(413)
+        || matches!(code.as_str(), "PAYLOAD_TOO_LARGE" | "RESPONSE_TOO_LARGE")
+    {
+        return if code == "RESPONSE_TOO_LARGE" {
+            AiErrorClass::ResponseTooLarge
+        } else {
+            AiErrorClass::PayloadTooLarge413
+        };
+    }
+    if upstream.status == Some(499)
+        || matches!(code.as_str(), "ABORTED" | "CANCELLED" | "CANCELED")
+    {
+        return AiErrorClass::Aborted;
+    }
+    if upstream
+        .status
+        .is_some_and(|status| (500..=599).contains(&status))
+    {
+        return AiErrorClass::TransientRateOr5xx;
+    }
+    AiErrorClass::ProtocolError
 }
 
 /// 将 HTTP 状态码与本地错误码归类为稳定错误类别。
@@ -1305,6 +1902,7 @@ mod tests {
             max_tokens: 2048,
             send_system_prompt: true,
             low_latency_mode: None,
+            stream_keep_alive: None,
             revision: 1,
         }
     }
@@ -1447,6 +2045,389 @@ mod tests {
         );
         assert_eq!(
             extract_llm_text_and_usage(r#"{"choices":[]}"#),
+            Err(AiProtocolError::MissingResponseText)
+        );
+    }
+
+    #[test]
+    fn build_llm_payload_stream_keep_alive_flags() {
+        let mut chat = test_config("https://api.example.com/v1/chat/completions");
+        chat.stream_keep_alive = None;
+        let none_payload = build_llm_payload(&chat, "sys", "usr", None, 0);
+        assert_eq!(none_payload["stream"], false);
+        assert!(none_payload.get("stream_options").is_none());
+
+        chat.stream_keep_alive = Some(false);
+        let false_payload = build_llm_payload(&chat, "sys", "usr", None, 0);
+        assert_eq!(false_payload["stream"], false);
+        assert!(false_payload.get("stream_options").is_none());
+
+        chat.stream_keep_alive = Some(true);
+        let true_payload = build_llm_payload(&chat, "sys", "usr", None, 0);
+        assert_eq!(true_payload["stream"], true);
+        assert!(true_payload.get("stream_options").is_none());
+
+        let mut responses = test_config("https://api.example.com/v1/responses");
+        responses.stream_keep_alive = None;
+        assert!(build_llm_payload(&responses, "sys", "usr", None, 0)
+            .get("stream")
+            .is_none());
+        responses.stream_keep_alive = Some(false);
+        assert!(build_llm_payload(&responses, "sys", "usr", None, 0)
+            .get("stream")
+            .is_none());
+        responses.stream_keep_alive = Some(true);
+        assert_eq!(
+            build_llm_payload(&responses, "sys", "usr", None, 0)["stream"],
+            true
+        );
+    }
+
+    #[test]
+    fn extract_sse_chat_deltas_usage_and_done() {
+        let body = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"你好\"}}],\"usage\":{\"prompt_tokens\":1,\"completion_tokens\":1,\"total_tokens\":2}}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"世界\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15,\"completion_tokens_details\":{\"reasoning_tokens\":2},\"prompt_tokens_details\":{\"cached_tokens\":1}}}\n\n",
+            "data: {\"choices\":[{\"delta\":{}}],\"usage\":null}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let (text, usage) = extract_llm_text_and_usage_from_response(
+            body,
+            Some("TEXT/EVENT-STREAM; charset=utf-8"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "你好世界");
+        assert_eq!(usage.prompt_tokens, 10);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 15);
+        assert_eq!(usage.reasoning_tokens, 2);
+        assert_eq!(usage.cached_tokens, 1);
+        assert_eq!(usage.request_count, 1);
+    }
+
+    #[test]
+    fn extract_sse_responses_events_and_fallback_usage() {
+        let body = concat!(
+            "event: response.output_text.delta\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+            "event: response.completed\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":7,\"output_tokens\":3,\"total_tokens\":10,\"input_tokens_details\":{\"cached_tokens\":2}}}}\n\n",
+        );
+        let (text, usage) =
+            extract_llm_text_and_usage_from_response(body, None, true).unwrap();
+        assert_eq!(text, "Hello world");
+        assert_eq!(usage.prompt_tokens, 7);
+        assert_eq!(usage.completion_tokens, 3);
+        assert_eq!(usage.total_tokens, 10);
+        assert_eq!(usage.cached_tokens, 2);
+
+        let fallback = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"fallback text\",\"usage\":{\"input_tokens\":1,\"output_tokens\":2,\"total_tokens\":3}}}\n\n";
+        let (text, usage) = extract_llm_text_and_usage_from_response(
+            fallback,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "fallback text");
+        assert_eq!(usage.prompt_tokens, 1);
+        assert_eq!(usage.completion_tokens, 2);
+        assert_eq!(usage.total_tokens, 3);
+
+        let incomplete = "data: {\"type\":\"response.incomplete\",\"usage\":{\"input_tokens\":4,\"output_tokens\":5,\"total_tokens\":9},\"response\":{\"output\":[{\"content\":[{\"type\":\"output_text\",\"text\":\"partial\"}]}]}}\n\n";
+        let (text, usage) = extract_llm_text_and_usage_from_response(
+            incomplete,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "partial");
+        assert_eq!(usage.prompt_tokens, 4);
+        assert_eq!(usage.completion_tokens, 5);
+        assert_eq!(usage.total_tokens, 9);
+    }
+
+    #[test]
+    fn extract_sse_stops_at_first_terminal_frame() {
+        let body = concat!(
+            "data: {\"type\":\"response.completed\",\"response\":{\"output_text\":\"ok\",\"usage\":{\"total_tokens\":3}}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"trailing\"}\n\n",
+            "data: {\"usage\":{\"total_tokens\":999}}\n\n",
+            "data: {not-json}\n\n",
+        );
+        let (text, usage) =
+            extract_llm_text_and_usage_from_response(body, None, true).unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(usage.total_tokens, 3);
+    }
+
+    #[test]
+    fn extract_sse_handles_comments_crlf_bom_and_multiline_data() {
+        let body = "\u{feff}: keep-alive\r\n\r\nid: 42\r\nretry: 1000\r\nevent: message\r\ndata: {\"choices\":[{\"delta\":\r\ndata: {\"content\":\"Hi\"}}]}\r\n\r\ndata: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\r\n\r\n";
+        let (text, usage) =
+            extract_llm_text_and_usage_from_response(body, None, true).unwrap();
+        assert_eq!(text, "Hi");
+        assert_eq!(usage.request_count, 1);
+    }
+
+    #[test]
+    fn extract_sse_requires_blank_line_to_complete_done_frame() {
+        let delta = "data: {\"choices\":[{\"delta\":{\"content\":\"[]\"}}]}\n\n";
+        for (tail, should_succeed) in [
+            ("data: [DONE]", false),
+            ("data: [DONE]\n", false),
+            ("data: [DONE]\n\n", true),
+            ("data: [DONE]\r\r", true),
+        ] {
+            let body = format!("{delta}{tail}");
+            let result =
+                extract_llm_text_and_usage_from_response(&body, None, true);
+            if should_succeed {
+                let (text, _) = result.unwrap();
+                assert_eq!(text, "[]");
+            } else {
+                assert!(
+                    matches!(result, Err(AiProtocolError::StreamError(_))),
+                    "未由空行结束的 [DONE] 必须判定为截断：{result:?}"
+                );
+            }
+        }
+
+        let unframed_finish = format!(
+            "{delta}{}",
+            "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}"
+        );
+        assert!(matches!(
+            extract_llm_text_and_usage_from_response(
+                &unframed_finish,
+                Some("text/event-stream"),
+                false
+            ),
+            Err(AiProtocolError::StreamError(_))
+        ));
+    }
+
+    #[test]
+    fn sniff_sse_accepts_valid_preamble_fields_before_data() {
+        let body = "id: 42\rretry: 1000\rdata: {\"choices\":[{\"delta\":{\"content\":\"lead\"},\"finish_reason\":\"stop\"}]}\r\r";
+        let (text, _) = extract_llm_text_and_usage_from_response(
+            body,
+            Some("application/json"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(text, "lead");
+
+        let err = extract_llm_text_and_usage_from_response(
+            body,
+            Some("application/json"),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AiProtocolError::InvalidJson(_)));
+    }
+
+    #[test]
+    fn classify_llm_extract_error_uses_only_structured_fields() {
+        let body = "data: {\"error\":{\"status\":429,\"code\":\"rate_limit_exceeded\",\"message\":\"quota text\"}}\n\n";
+        let err = extract_llm_text_and_usage_from_response_detailed(
+            body,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.is_upstream_error());
+        assert_eq!(err.upstream.as_ref().unwrap().status, Some(429));
+        assert_eq!(classify_llm_extract_error(&err), AiErrorClass::TransientRateOr5xx);
+
+        let auth_body = "event: error\ndata: {\"error\":{\"status\":401,\"code\":\"invalid_api_key\",\"message\":\"bad key\"}}\n\n";
+        let err = extract_llm_text_and_usage_from_response_detailed(
+            auth_body,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(
+            classify_llm_extract_error(&err),
+            AiErrorClass::FatalAuthOrForbidden
+        );
+
+        let free_text = "data: {\"error\":{\"message\":\"rate limited but unstructured\"}}\n\n";
+        let err = extract_llm_text_and_usage_from_response_detailed(
+            free_text,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(classify_llm_extract_error(&err), AiErrorClass::ProtocolError);
+    }
+
+    #[test]
+    fn extract_llm_response_falls_back_to_json_for_plain_json_body() {
+        let json_body = r#"{"choices":[{"message":{"content":"plain"}}],"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}}"#;
+        for (content_type, allow_sse_sniff) in [
+            (Some("application/json"), false),
+            (Some("text/event-stream"), false),
+            (None, true),
+        ] {
+            let (text, usage) =
+                extract_llm_text_and_usage_from_response(json_body, content_type, allow_sse_sniff)
+                    .unwrap();
+            assert_eq!(text, "plain");
+            assert_eq!(usage.total_tokens, 5);
+        }
+
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":\"stop\"}]}\n\n";
+        assert!(extract_llm_text_and_usage_from_response(body, None, false).is_err());
+    }
+
+    #[test]
+    fn extract_sse_chat_accepts_finish_reason_without_done_and_message_fallback() {
+        let body = "data: {\"choices\":[{\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (text, _) =
+            extract_llm_text_and_usage_from_response(body, Some("text/event-stream"), false)
+                .unwrap();
+        assert_eq!(text, "done");
+
+        let message_absent_delta = "data: {\"choices\":[{\"message\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (text, _) = extract_llm_text_and_usage_from_response(
+            message_absent_delta,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "full");
+
+        let message_null_delta = "data: {\"choices\":[{\"delta\":null,\"message\":{\"content\":\"full\"},\"finish_reason\":\"stop\"}]}\n\n";
+        let (text, _) = extract_llm_text_and_usage_from_response(
+            message_null_delta,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "full");
+    }
+
+    #[test]
+    fn extract_sse_reports_embedded_errors_invalid_json_and_truncation() {
+        let cases = [
+            (
+                "event: error\ndata: {\"message\":\"upstream boom\"}\n\n",
+                "upstream boom",
+            ),
+            (
+                "event: error \ndata: {\"message\":\"trimmed boom\"}\n\n",
+                "trimmed boom",
+            ),
+            (
+                "data: {\"error\":{\"message\":\"rate limited\"}}\n\n",
+                "rate limited",
+            ),
+            (
+                "data: {\"type\":\"error\",\"message\":\"bad event\"}\n\n",
+                "bad event",
+            ),
+            (
+                "data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"response failed\"}}}\n\n",
+                "response failed",
+            ),
+            (
+                "event: response.failed \ndata: {\"type\":\"message\",\"message\":\"shadowed failed\"}\n\n",
+                "shadowed failed",
+            ),
+            (
+                "event: response.failed\ndata: {\"type\":\"response.completed\",\"error\":{\"message\":\"error wins over completed\"}}\n\n",
+                "error wins over completed",
+            ),
+        ];
+        for (body, expected) in cases {
+            let err = extract_llm_text_and_usage_from_response(
+                body,
+                Some("text/event-stream"),
+                false,
+            )
+            .unwrap_err();
+            assert!(
+                matches!(err, AiProtocolError::StreamError(_)),
+                "应当识别嵌入错误：{err:?}"
+            );
+            assert!(
+                err.to_string().contains(expected),
+                "错误信息应包含 {expected}：{err}"
+            );
+        }
+
+        let completed_shadowed = "event: response.completed \ndata: {\"type\":\"message\",\"response\":{\"output_text\":\"ok\",\"usage\":{\"total_tokens\":3}}}\n\n";
+        let (text, usage) = extract_llm_text_and_usage_from_response(
+            completed_shadowed,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "ok");
+        assert_eq!(usage.total_tokens, 3);
+
+        // 反例 ①：`event: response.failed` 与 `data: [DONE]` 同帧时仍应判为带上游错误的 StreamError。
+        let failed_with_done =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[]\"}}]}\n\nevent: response.failed \ndata: [DONE]\n\n";
+        let err = extract_llm_text_and_usage_from_response_detailed(
+            failed_with_done,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.is_upstream_error());
+        assert!(matches!(err.protocol, AiProtocolError::StreamError(_)));
+
+        // 反例 ②：无数据的 `event: response.failed` 也必须立即判为带上游错误的 StreamError。
+        let err = extract_llm_text_and_usage_from_response_detailed(
+            "event: response.failed \n\n",
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert!(err.is_upstream_error());
+        assert!(matches!(err.protocol, AiProtocolError::StreamError(_)));
+
+        // 空 `event:` 仍会重置之前的 `event: response.failed`，使后续 `[DONE]` 正常成功。
+        let reset_event_done =
+            "data: {\"choices\":[{\"delta\":{\"content\":\"[]\"}}]}\n\nevent: response.failed\nevent: \ndata: [DONE]\n\n";
+        let (text, _) = extract_llm_text_and_usage_from_response(
+            reset_event_done,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap();
+        assert_eq!(text, "[]");
+
+        let invalid_json = "data: {not valid json}\n\n";
+        assert!(matches!(
+            extract_llm_text_and_usage_from_response(
+                invalid_json,
+                Some("text/event-stream"),
+                false,
+            ),
+            Err(AiProtocolError::InvalidJson(_))
+        ));
+
+        let truncated = "data: {\"choices\":[{\"delta\":{\"content\":\"partial\"}}]}\n\ndata: {\"choices\":[{\"delta\":{\"content\":\" tail\",\"finish_reason\":null}}]}\n\n";
+        let err = extract_llm_text_and_usage_from_response(
+            truncated,
+            Some("text/event-stream"),
+            false,
+        )
+        .unwrap_err();
+        assert!(matches!(err, AiProtocolError::StreamError(_)));
+
+        let no_text = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n";
+        assert_eq!(
+            extract_llm_text_and_usage_from_response(
+                no_text,
+                Some("text/event-stream"),
+                false,
+            ),
             Err(AiProtocolError::MissingResponseText)
         );
     }

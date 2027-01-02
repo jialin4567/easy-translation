@@ -1134,4 +1134,106 @@ Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\c&H0000FF&}hi
         );
         assert_eq!(normalize_ass_text("\u{feff}a\r\nb"), "a\nb");
     }
+
+    #[test]
+    fn supports_cjk_font_names_vertical_prefix_and_inline_fallback() {
+        let ass = r#"[Script Info]
+Title: 中文字体
+
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: 正文,思源黑体 CN,40
+Style: 竖排,@思源宋体,40
+Style: 标题,微软雅黑,40
+
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,正文,,0,0,0,,{\an8\fn苹方-简}你好，{\fn@宋体测试\an8}世界
+"#;
+        let fonts = extract_ass_fonts(ass);
+        assert_eq!(
+            usage(&fonts, false, "思源黑体 CN").usages.styles,
+            vec!["正文"]
+        );
+        let vertical = usage(&fonts, true, "思源宋体");
+        assert_eq!(vertical.name, "@思源宋体");
+        assert_eq!(vertical.usages.styles, vec!["竖排"]);
+        assert_eq!(usage(&fonts, false, "微软雅黑").usages.styles, vec!["标题"]);
+        assert_eq!(usage(&fonts, false, "苹方-简").usages.inline_count, 1);
+        let inline_vertical = usage(&fonts, true, "宋体测试");
+        assert_eq!(inline_vertical.name, "@宋体测试");
+        assert_eq!(inline_vertical.usages.inline_count, 1);
+
+        let patched = apply_fallback_fonts(ass, &fonts, "回退字体");
+        assert!(patched.contains("Style: 正文,回退字体,40"));
+        assert!(patched.contains("Style: 竖排,@回退字体,40"));
+        assert!(patched.contains("Style: 标题,回退字体,40"));
+        assert!(patched.contains("{\\an8\\fn回退字体}你好，{\\fn@回退字体\\an8}世界"));
+    }
+
+    #[test]
+    fn normalizes_bom_mixed_crlf_and_cr_newlines_with_spaced_case_insensitive_sections() {
+        let raw = "\u{feff}[ script info ] \r\nTitle: 测试\r\r[ v4+ STYLES ]\r\nFormat: Name, Fontname, Fontsize\rStyle: Default,宋体,40\r\n[ EvEnTs ]\rDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\fn楷体}你好\r";
+        let result = validate_ass_content(Some(raw), 1024 * 1024);
+        let text = result.ok_text().expect("应当通过校验");
+        assert!(!text.contains('\u{feff}'));
+        assert!(!text.contains('\r'));
+        assert!(text.starts_with("[ script info ]"));
+
+        let fonts = extract_ass_fonts(raw);
+        assert_eq!(usage(&fonts, false, "宋体").usages.styles, vec!["Default"]);
+        assert_eq!(usage(&fonts, false, "楷体").usages.inline_count, 1);
+        let patched = apply_fallback_fonts(raw, &fonts, "FB");
+        assert!(patched.contains("Style: Default,FB,40"));
+        assert!(patched.contains("{\\fnFB}你好"));
+    }
+
+    #[test]
+    fn decodes_gb18030_ass_with_cjk_fonts_and_newlines() {
+        let source = "[Script Info]\r\nTitle: 中文字幕𠀀\r\n[V4+ Styles]\r\nFormat: Name, Fontname, Fontsize\r\nStyle: 默认,黑体,40\r\n[Events]\r\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\r\nDialogue: 0,0:00:00.00,0:00:01.00,默认,,0,0,0,,{\\fn楷体}你好\r\n";
+        let (encoded, _, had_errors) = encoding_rs::GB18030.encode(source);
+        assert!(!had_errors);
+        let decoded = decode_ass_bytes(&encoded);
+        assert_eq!(decoded, source);
+        let text = validate_ass_content(Some(&decoded), 1024 * 1024)
+            .ok_text()
+            .expect("GB18030 ASS 应当通过校验");
+        assert!(!text.contains('\r'));
+        let fonts = extract_ass_fonts(&decoded);
+        assert_eq!(usage(&fonts, false, "黑体").usages.styles, vec!["默认"]);
+        assert_eq!(usage(&fonts, false, "楷体").usages.inline_count, 1);
+    }
+
+    #[test]
+    fn cleans_trailing_color_ampersands_in_lowercase_spaced_v4_plus_section() {
+        let source = "[ script info ]\rTitle: &H00FFFFFF&\r\r[ v4+ styles ]\rStyle: Default,宋体,20,&H00FFFFFF&, &H000000FF&,&H00000000&,&H80000000&\r\r[Events]\rDialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\\c&H0000FF&}hi\r";
+        let cleaned = normalize_style_colors(source);
+        assert!(
+            cleaned.contains("Style: Default,宋体,20,&H00FFFFFF,&H000000FF,&H00000000,&H80000000")
+        );
+        assert!(cleaned.contains("Title: &H00FFFFFF&"));
+        assert!(cleaned.contains("{\\c&H0000FF&}hi"));
+        assert!(!cleaned.contains('\r'));
+        assert_eq!(normalize_style_colors(&cleaned), cleaned);
+    }
+
+    #[test]
+    fn inline_fallback_preserves_other_override_tags_and_plain_text() {
+        let ass = r#"[Script Info]
+[V4+ Styles]
+Format: Name, Fontname, Fontsize
+Style: Default,Arial,40
+[Events]
+Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+Dialogue: 0,0:00:00.00,0:00:01.00,Default,,0,0,0,,{\an8}标题{\an8\fnArial\b1}上层{\fnArial Black\an8}另一行{\i1}Arial{\i0}
+"#;
+        let fonts = extract_ass_fonts(ass);
+        assert_eq!(usage(&fonts, false, "Arial").usages.inline_count, 1);
+        assert_eq!(usage(&fonts, false, "Arial Black").usages.inline_count, 1);
+        let patched = apply_fallback_fonts(ass, &fonts, "FB");
+        assert!(patched
+            .contains("{\\an8}标题{\\an8\\fnFB\\b1}上层{\\fnFB\\an8}另一行{\\i1}Arial{\\i0}"));
+        assert!(!patched.contains("{\\fnFB Black}"));
+        assert!(!patched.contains("{\\anFB"));
+    }
 }
